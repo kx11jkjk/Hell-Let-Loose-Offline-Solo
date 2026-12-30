@@ -52,7 +52,7 @@ constexpr float kAgentHeightM     = 1.76f;   // 176 cm soldier height
 constexpr float kAgentRadiusM     = 0.44f;   // 44 cm capsule radius
 constexpr float kWalkableSlopeCos = 0.72f;   // cos(43.95 deg) <= UE4 WalkableFloorAngle (44.7 deg, cos=0.7108)
 constexpr float kMaxSheerStepCm   = 42.0f;   // <= UE4 CMC MaxStepHeight (45cm) for flat vertical steps
-constexpr float kWallNormalMaxZ   = 0.58f;   // surfaces with normal.Z >= 0.58 are walkable/near-walkable slopes, never walls
+constexpr float kWallNormalMaxZ   = 0.71f;   // matches UE4 WalkableFloorAngle cos(44.7 deg)=0.7108 -> closes 44-56 deg trench slope dead zone
 
 constexpr int   kWalkableHeightVx = 9;       // ceil(1.76 / 0.20) = 9 (1.80m headroom)
 constexpr int   kWalkableClimbVx  = 3;       // 3 voxels (60cm across 64cm cell -> atan(60/64)=43.1 deg continuous slopes!)
@@ -70,13 +70,13 @@ constexpr float kMaxY             =  500.0f;
 
 constexpr int   kMaxTiles         = 1024;    // 10 bits
 constexpr int   kMaxPolysPerTile  = 1024;    // 10 bits (10+10=20 bits, 11 salt bits in 32-bit dtPolyRef)
-constexpr int   kMaxCrowdAgents   = 288;
-constexpr int   kMaxOffMeshPerTile= 16;
+constexpr int   kMaxCrowdAgents   = 2048;
+constexpr int   kMaxOffMeshPerTile= 48;
 
 // Persistent per-map binary NavMesh disk cache configuration
 constexpr uint32_t kCacheMagic           = 0x56414E48u; // 'HNAV'
-constexpr uint32_t kCacheVersion         = 2u;          // v2: slope-continuous 43 deg voxelization & step-up ledge links
-constexpr uint32_t kMaxCachedTiles       = 512u;
+constexpr uint32_t kCacheVersion         = 7u;          // v7: one-way POLYAREA_DROP_DOWN links for ledges & steep down-slopes (excluded for tanks)
+constexpr uint32_t kMaxCachedTiles       = 1024u;
 constexpr uint32_t kMaxTileDataBytes     = 4u * 1024u * 1024u;
 constexpr int      kAutoSaveMinNewTiles  = 16;
 constexpr double   kAutoSaveMinIntervalMs = 15000.0;
@@ -276,7 +276,9 @@ float NextRand01(uint32_t& state) {
 // ---------------------------------------------------------------------------
 // Globals
 // ---------------------------------------------------------------------------
-FnWorldTrace     g_traceFn    = nullptr;
+FnWorldTrace     g_traceFn        = nullptr;
+FnWorldTrace     g_vehicleTraceFn = nullptr;
+FnWaterCheck     g_waterCheckFn   = nullptr;
 void           (*g_logFn)(const char*, ...) = nullptr;
 rcContext*       g_rcCtx      = nullptr;
 dtNavMesh*       g_navMesh        = nullptr;
@@ -299,6 +301,8 @@ int64_t          g_lastSaveQpc         = 0;
 
 constexpr size_t kMaxExtraFocusPoints = 32;
 std::vector<Vec3> g_extraFocusPoints;
+constexpr size_t kMaxExtraRingPoints  = 16;
+std::vector<Vec3> g_extraRingPoints;
 
 struct LearnedObstacle {
     Vec3  uePos{};
@@ -364,6 +368,7 @@ struct ActiveTileBuild {
     std::array<float, kGridW * kGridW>   floorZCm{};
     std::array<Vec3, kGridW * kGridW>    floorNormal{};
     std::array<uint8_t, kGridW * kGridW> hasFloor{};
+    std::array<uint8_t, kGridW * kGridW> vehBlocked{};
 
     // Discovered Off-Mesh Vault Connections (fences, hedgerows, low stone walls, trench lips)
     float           offVerts[kMaxOffMeshPerTile * 6]{};
@@ -592,22 +597,32 @@ bool EnsureWorldObjects() {
         // Configure tactical area weights on crowd filter 0 & standalone query filter
         g_queryFilter.setIncludeFlags(POLYFLAGS_ALL);
         g_queryFilter.setExcludeFlags(0);
-        g_queryFilter.setAreaCost(POLYAREA_GROUND, 1.0f);
-        g_queryFilter.setAreaCost(POLYAREA_VAULT,  3.20f);
-        g_queryFilter.setAreaCost(POLYAREA_DANGER, 14.0f);
+        g_queryFilter.setAreaCost(POLYAREA_GROUND,          1.0f);
+        g_queryFilter.setAreaCost(POLYAREA_NARROW,          1.05f);
+        g_queryFilter.setAreaCost(POLYAREA_VEHICLE_BLOCKED, 1.05f);
+        g_queryFilter.setAreaCost(POLYAREA_DROP_DOWN,       1.45f);
+        g_queryFilter.setAreaCost(POLYAREA_VAULT,           3.20f);
+        g_queryFilter.setAreaCost(POLYAREA_CLIMB_DEEP,      4.60f);
+        g_queryFilter.setAreaCost(POLYAREA_DANGER,          14.0f);
 
         g_walkOnlyFilter.setIncludeFlags(POLYFLAGS_WALK);
-        g_walkOnlyFilter.setExcludeFlags(POLYFLAGS_VAULT);
-        g_walkOnlyFilter.setAreaCost(POLYAREA_GROUND, 1.0f);
-        g_walkOnlyFilter.setAreaCost(POLYAREA_DANGER, 14.0f);
+        g_walkOnlyFilter.setExcludeFlags(POLYFLAGS_VAULT | POLYFLAGS_CLIMB_DEEP | POLYFLAGS_DROP_DOWN);
+        g_walkOnlyFilter.setAreaCost(POLYAREA_GROUND,          1.0f);
+        g_walkOnlyFilter.setAreaCost(POLYAREA_NARROW,          1.05f);
+        g_walkOnlyFilter.setAreaCost(POLYAREA_VEHICLE_BLOCKED, 1.05f);
+        g_walkOnlyFilter.setAreaCost(POLYAREA_DANGER,          14.0f);
 
         dtQueryFilter* cf = g_crowd->getEditableFilter(0);
         if (cf) {
             cf->setIncludeFlags(POLYFLAGS_ALL);
             cf->setExcludeFlags(0);
-            cf->setAreaCost(POLYAREA_GROUND, 1.0f);
-            cf->setAreaCost(POLYAREA_VAULT,  3.20f);
-            cf->setAreaCost(POLYAREA_DANGER, 14.0f);
+            cf->setAreaCost(POLYAREA_GROUND,          1.0f);
+            cf->setAreaCost(POLYAREA_NARROW,          1.05f);
+            cf->setAreaCost(POLYAREA_VEHICLE_BLOCKED, 1.05f);
+            cf->setAreaCost(POLYAREA_DROP_DOWN,       1.45f);
+            cf->setAreaCost(POLYAREA_VAULT,           3.20f);
+            cf->setAreaCost(POLYAREA_CLIMB_DEEP,      4.60f);
+            cf->setAreaCost(POLYAREA_DANGER,          14.0f);
         }
 
         // High-quality UE4-matched velocity obstacle avoidance profile
@@ -686,6 +701,7 @@ bool StartNextQueuedTile() {
     g_job.stage    = 0;
     g_job.cursor   = 0;
     g_job.hasFloor.fill(0);
+    g_job.vehBlocked.fill(0);
 
     g_job.bmin[0] = kOriginX + static_cast<float>(rec.tx) * kTileSizeM;
     g_job.bmin[1] = kOriginY;
@@ -761,43 +777,58 @@ bool IsTraversableStepBetweenCells(int xA, int zA, int yA, int xB, int zB, int y
 }
 
 void TryRecordVaultLink(void* world, const Vec3& hitPt, const Vec3& hitNormal, float baseFloorZCm, int& budget) {
-    if (g_job.offCount >= kMaxOffMeshPerTile || budget < 6) return;
-    // Reject walkable slopes (normal.Z >= 0.58 -> <= 54.5 deg); allow vertical fences AND steep 55-90 deg embankments/rock ledges!
+    if (g_job.offCount >= kMaxOffMeshPerTile || budget < 7) return;
+    // Reject walkable slopes (normal.Z >= 0.71 -> <= 44.7 deg); allow vertical fences AND steep 45-90 deg trench walls/embankments!
     if (std::fabs(hitNormal.Z) > kWallNormalMaxZ) return;
     const float nLen = std::sqrt(hitNormal.X * hitNormal.X + hitNormal.Y * hitNormal.Y);
-    if (nLen < 0.55f) return;
+    if (nLen < 0.45f) return;
     const float nx = hitNormal.X / nLen;
     const float ny = hitNormal.Y / nLen;
 
     if (IsVaultSpotBlacklisted(hitPt)) return;
 
-    // Deduplicate nearby off-mesh vault/climb links (at least 5.0m apart; keeps Detour tile link pool safe even on 1-poly flat tiles)
+    // Deduplicate nearby off-mesh vault/climb links (3.6m spacing gives dense Kursk trench exits without flooding link pool)
+    // Ignore POLYAREA_DROP_DOWN links here so upward climbs & downward drops can coexist along the same rim!
     float rcMid[3];
     UE2RC(hitPt, rcMid);
     for (int i = 0; i < g_job.offCount; ++i) {
+        if (g_job.offAreas[i] == POLYAREA_DROP_DOWN) continue;
         const float* v = &g_job.offVerts[i * 6];
         const float mx = (v[0] + v[3]) * 0.5f;
         const float mz = (v[2] + v[5]) * 0.5f;
         const float dx = mx - rcMid[0], dz = mz - rcMid[2];
-        if (dx * dx + dz * dz < 5.0f * 5.0f) return;
+        if (dx * dx + dz * dz < 3.6f * 3.6f) return;
     }
 
-    // 1. Verify flat/walkable approach floor 96cm in front of barrier/ledge face (low side A)
-    const Vec3 sideA{ hitPt.X + nx * 96.0f, hitPt.Y + ny * 96.0f, baseFloorZCm + 215.0f };
+    // 1. Verify walkable approach floor right in front of barrier/trench face (low side A).
+    //    Prefer 62cm (comfortably inside UVaultingComponent::MaxDistanceToObstacle=85cm!), fallback to 92cm.
+    Vec3 sideA{};
     TraceHit floorA{};
-    budget--;
-    if (!g_traceFn(world, sideA, { sideA.X, sideA.Y, baseFloorZCm - 140.0f }, floorA) ||
-        !floorA.blocking || floorA.startPenetrating) {
-        return;
+    bool gotFloorA = false;
+    static constexpr float kSideADists[2] = { 62.0f, 92.0f };
+    for (float distA : kSideADists) {
+        if (budget < 5) break;
+        const Vec3 probeA{ hitPt.X + nx * distA, hitPt.Y + ny * distA, baseFloorZCm + 225.0f };
+        TraceHit candA{};
+        budget--;
+        if (g_traceFn(world, probeA, { probeA.X, probeA.Y, baseFloorZCm - 150.0f }, candA) &&
+            candA.blocking && !candA.startPenetrating &&
+            candA.impactNormal.Z >= kWalkableSlopeCos &&
+            std::fabs(candA.impactPoint.Z - baseFloorZCm) <= 55.0f) {
+            sideA     = probeA;
+            floorA    = candA;
+            gotFloorA = true;
+            break;
+        }
     }
-    if (floorA.impactNormal.Z < kWalkableSlopeCos) return;
-    if (std::fabs(floorA.impactPoint.Z - baseFloorZCm) > 45.0f) return;
+    if (!gotFloorA) return;
     const float lowZ = floorA.impactPoint.Z;
+    if (g_waterCheckFn && g_waterCheckFn(sideA.X, sideA.Y, lowZ)) return;
 
     // 2. Check top height of barrier/crest: probe 6cm inside first (catches thin 5-15cm wooden/wire fences!),
-    //    and also probe 22cm inside for thicker walls/sloped earth embankments, taking the higher crest.
-    const Vec3 insideNear{ hitPt.X - nx * 6.0f,  hitPt.Y - ny * 6.0f,  lowZ + 235.0f };
-    const Vec3 insideFar { hitPt.X - nx * 22.0f, hitPt.Y - ny * 22.0f, lowZ + 235.0f };
+    //    and also probe 24cm inside for thicker walls/sloped earth trench embankments, taking the higher crest.
+    const Vec3 insideNear{ hitPt.X - nx * 6.0f,  hitPt.Y - ny * 6.0f,  lowZ + 255.0f };
+    const Vec3 insideFar { hitPt.X - nx * 24.0f, hitPt.Y - ny * 24.0f, lowZ + 255.0f };
     TraceHit topHit{};
     budget--;
     if (!g_traceFn(world, insideNear, { insideNear.X, insideNear.Y, lowZ + 20.0f }, topHit) || !topHit.blocking) {
@@ -806,9 +837,9 @@ void TryRecordVaultLink(void* world, const Vec3& hitPt, const Vec3& hitNormal, f
             return;
         }
     }
-    if (topHit.startPenetrating) return; // Tall building wall / cliff (>2.35m) -> NOT vaultable/climbable!
+    if (topHit.startPenetrating) return; // Tall building wall / cliff (>2.55m) -> NOT vaultable/climbable!
     Vec3 inside = insideNear;
-    if (topHit.impactPoint.Z - lowZ < 45.0f && budget >= 5) {
+    if (topHit.impactPoint.Z - lowZ < 55.0f && budget >= 5) {
         TraceHit topHit2{};
         budget--;
         if (g_traceFn(world, insideFar, { insideFar.X, insideFar.Y, lowZ + 20.0f }, topHit2) &&
@@ -819,37 +850,43 @@ void TryRecordVaultLink(void* world, const Vec3& hitPt, const Vec3& hitNormal, f
     }
     const float crestZ   = topHit.impactPoint.Z;
     const float barrierH = crestZ - lowZ;
-    if (barrierH < 45.0f || barrierH > 155.0f) return;
+    if (barrierH < 44.0f || barrierH > 195.0f) return;
 
-    // 3. Sample far/top landing 96cm inside (and optionally 130cm for slightly sloped 55-68 deg earth banks)
+    // 3. Sample far/top landing 96cm inside (and 135cm / 170cm for sloped 45-68 deg trench walls)
     float sideBDist = 96.0f;
-    const float probeTopZ = std::max(crestZ, lowZ + 160.0f) + 95.0f;
+    const float probeTopZ = std::max(crestZ, lowZ + 200.0f) + 100.0f;
     Vec3 sideB{ hitPt.X - nx * sideBDist, hitPt.Y - ny * sideBDist, probeTopZ };
     TraceHit floorB{};
     budget--;
-    if (!g_traceFn(world, sideB, { sideB.X, sideB.Y, lowZ - 140.0f }, floorB) ||
-        !floorB.blocking || floorB.startPenetrating) {
-        return;
-    }
-    if (floorB.impactNormal.Z < kWalkableSlopeCos && budget >= 4) {
-        const Vec3 sideB2{ hitPt.X - nx * 130.0f, hitPt.Y - ny * 130.0f, probeTopZ };
-        TraceHit floorB2{};
-        budget--;
-        if (g_traceFn(world, sideB2, { sideB2.X, sideB2.Y, lowZ - 140.0f }, floorB2) &&
-            floorB2.blocking && !floorB2.startPenetrating &&
-            floorB2.impactNormal.Z >= kWalkableSlopeCos) {
-            sideBDist = 130.0f;
-            sideB     = sideB2;
-            floorB    = floorB2;
+    bool gotFloorB = (g_traceFn(world, sideB, { sideB.X, sideB.Y, lowZ - 150.0f }, floorB) &&
+                      floorB.blocking && !floorB.startPenetrating &&
+                      floorB.impactNormal.Z >= kWalkableSlopeCos);
+    if (!gotFloorB) {
+        static constexpr float kSideBAlts[2] = { 135.0f, 170.0f };
+        for (float altDist : kSideBAlts) {
+            if (budget < 4) break;
+            const Vec3 sideB2{ hitPt.X - nx * altDist, hitPt.Y - ny * altDist, probeTopZ };
+            TraceHit floorB2{};
+            budget--;
+            if (g_traceFn(world, sideB2, { sideB2.X, sideB2.Y, lowZ - 150.0f }, floorB2) &&
+                floorB2.blocking && !floorB2.startPenetrating &&
+                floorB2.impactNormal.Z >= kWalkableSlopeCos) {
+                sideBDist = altDist;
+                sideB     = sideB2;
+                floorB    = floorB2;
+                gotFloorB = true;
+                break;
+            }
         }
     }
-    if (floorB.impactNormal.Z < kWalkableSlopeCos) return;
+    if (!gotFloorB) return;
+    if (g_waterCheckFn && g_waterCheckFn(sideB.X, sideB.Y, floorB.impactPoint.Z)) return;
 
     const float stepDelta = floorB.impactPoint.Z - lowZ;
 
     // Classify:
     //   Type A: Flat fence / low wall bidirectional vault (both sides near ground level, clean vertical face)
-    //   Type B: Step-up / ledge-climb (embankment / rock ledge / trench lip: 45..155cm higher flat top landing)
+    //   Type B: Step-up / ledge-climb (embankment / rock ledge / trench lip: 44..195cm higher flat top landing)
     const bool isFlatFenceVault =
         (std::fabs(hitNormal.Z) <= 0.35f) &&
         (sideBDist <= 100.0f) &&
@@ -858,15 +895,16 @@ void TryRecordVaultLink(void* world, const Vec3& hitPt, const Vec3& hitNormal, f
         (std::fabs(floorA.impactPoint.Z - baseFloorZCm) <= 36.0f) &&
         (std::fabs(floorB.impactPoint.Z - baseFloorZCm) <= 36.0f) &&
         (std::fabs(stepDelta) <= 38.0f) &&
-        (crestZ - lowZ >= 45.0f && crestZ - lowZ <= 145.0f) &&
-        (crestZ - floorB.impactPoint.Z >= 45.0f && crestZ - floorB.impactPoint.Z <= 150.0f);
+        (crestZ - lowZ >= 44.0f && crestZ - lowZ <= 145.0f) &&
+        (crestZ - floorB.impactPoint.Z >= 44.0f && crestZ - floorB.impactPoint.Z <= 150.0f);
 
     const float climbTopZ = std::max(crestZ, floorB.impactPoint.Z);
+    const float climbH    = climbTopZ - lowZ;
     const bool isStepUpLedgeClimb =
         !isFlatFenceVault &&
-        (stepDelta >= 45.0f && stepDelta <= 155.0f) &&
-        (climbTopZ - lowZ >= 45.0f && climbTopZ - lowZ <= 155.0f) &&
-        (crestZ <= floorB.impactPoint.Z + 55.0f);
+        (stepDelta >= 44.0f && stepDelta <= 195.0f) &&
+        (climbH >= 44.0f && climbH <= 195.0f) &&
+        (crestZ <= floorB.impactPoint.Z + 75.0f);
 
     if (!isFlatFenceVault && !isStepUpLedgeClimb) return;
 
@@ -897,18 +935,13 @@ void TryRecordVaultLink(void* world, const Vec3& hitPt, const Vec3& hitNormal, f
     const bool aIn = (rcA[0] >= g_job.bmin[0] && rcA[0] <= g_job.bmax[0] && rcA[2] >= g_job.bmin[2] && rcA[2] <= g_job.bmax[2]);
     const bool bIn = (rcB[0] >= g_job.bmin[0] && rcB[0] <= g_job.bmax[0] && rcB[2] >= g_job.bmin[2] && rcB[2] <= g_job.bmax[2]);
 
-    // Detour stores an off-mesh connection ONLY in the tile containing its start vertex (dst[0..2]),
-    // while passing a connection whose end vertex (dst[3..5]) lies in this tile automatically reserves
-    // link slots in this tile's link pool without duplicating the connection!
-    // - Step-up ledges (unidirectional A->B): always A -> B, only needed in A's tile.
-    // - Flat fences (bidirectional): canonical lexicographic endpoint order so cross-tile fences
-    //   are owned by exactly ONE tile (no duplicates) while the neighbor tile reserves incoming link slots!
     if (isStepUpLedgeClimb) {
         if (!aIn) return;
     } else {
         if (!aIn && !bIn) return;
     }
 
+    const bool isDeepClimb = isStepUpLedgeClimb && (climbH > 155.0f || stepDelta > 155.0f);
     const int idx = g_job.offCount++;
     float* dst = &g_job.offVerts[idx * 6];
     if (isStepUpLedgeClimb) {
@@ -920,12 +953,168 @@ void TryRecordVaultLink(void* world, const Vec3& hitPt, const Vec3& hitNormal, f
         rcVcopy(&dst[3], aFirst ? rcB : rcA);
     }
     g_job.offRad[idx]   = isStepUpLedgeClimb ? 0.56f : 0.50f;
-    g_job.offFlags[idx] = POLYFLAGS_VAULT;
-    g_job.offAreas[idx] = POLYAREA_VAULT;
-    // Flat fences are bidirectional; step-up ledges are unidirectional climb-up (A->B) so bots
-    // walking downhill never call TryNativeVault facing empty air and falsely blacklist the link!
+    g_job.offFlags[idx] = isDeepClimb ? POLYFLAGS_CLIMB_DEEP : POLYFLAGS_VAULT;
+    g_job.offAreas[idx] = isDeepClimb ? POLYAREA_CLIMB_DEEP  : POLYAREA_VAULT;
     g_job.offDir[idx]   = isStepUpLedgeClimb ? 0u : static_cast<uint8_t>(DT_OFFMESH_CON_BIDIR);
     g_job.offId[idx]    = g_nextOffMeshId++;
+
+    // Companion one-way DROP-DOWN link (high -> low) for step-up ledges/trench rims without a tall parapet,
+    // so infantry can both climb UP and drop/step DOWN the same embankment!
+    if (isStepUpLedgeClimb && bIn && g_job.offCount < kMaxOffMeshPerTile &&
+        (crestZ <= floorB.impactPoint.Z + 44.0f) &&
+        !(g_waterCheckFn && g_waterCheckFn(sideA.X, sideA.Y, lowZ))) {
+        bool dupDrop = false;
+        const float dmx = (rcA[0] + rcB[0]) * 0.5f;
+        const float dmz = (rcA[2] + rcB[2]) * 0.5f;
+        for (int i = 0; i < g_job.offCount; ++i) {
+            if (g_job.offAreas[i] != POLYAREA_DROP_DOWN) continue;
+            const float* v = &g_job.offVerts[i * 6];
+            const float mx = (v[0] + v[3]) * 0.5f;
+            const float mz = (v[2] + v[5]) * 0.5f;
+            const float dx = mx - dmx, dz = mz - dmz;
+            if (dx * dx + dz * dz < 2.4f * 2.4f) {
+                dupDrop = true;
+                break;
+            }
+        }
+        if (!dupDrop) {
+            const int dIdx = g_job.offCount++;
+            float* dDst = &g_job.offVerts[dIdx * 6];
+            rcVcopy(&dDst[0], rcB); // high start
+            rcVcopy(&dDst[3], rcA); // low landing
+            g_job.offRad[dIdx]   = 0.85f;
+            g_job.offFlags[dIdx] = POLYFLAGS_DROP_DOWN;
+            g_job.offAreas[dIdx] = POLYAREA_DROP_DOWN;
+            g_job.offDir[dIdx]   = 0u; // strictly one-way downward!
+            g_job.offId[dIdx]    = g_nextOffMeshId++;
+        }
+    }
+}
+
+bool TryRecordDropDownLink(void* world, const Vec3& hiUE, const Vec3& lowUE, int& budget) {
+    if (g_job.offCount >= kMaxOffMeshPerTile || budget < 4) return false;
+    const float dropH = hiUE.Z - lowUE.Z;
+    if (dropH < 44.0f || dropH > 320.0f) return false;
+    if (g_waterCheckFn && g_waterCheckFn(lowUE.X, lowUE.Y, lowUE.Z)) return false;
+
+    float rcHi[3], rcLow[3];
+    UE2RC(hiUE, rcHi);
+    UE2RC(lowUE, rcLow);
+    // Start vertex of a one-way off-mesh link must reside inside this tile's inner bounds
+    if (rcHi[0] < g_job.bmin[0] || rcHi[0] > g_job.bmax[0] ||
+        rcHi[2] < g_job.bmin[2] || rcHi[2] > g_job.bmax[2]) {
+        return false;
+    }
+
+    // Deduplicate against nearby drop-down links (2.4m spacing)
+    const float dmx = (rcHi[0] + rcLow[0]) * 0.5f;
+    const float dmz = (rcHi[2] + rcLow[2]) * 0.5f;
+    for (int i = 0; i < g_job.offCount; ++i) {
+        if (g_job.offAreas[i] != POLYAREA_DROP_DOWN) continue;
+        const float* v = &g_job.offVerts[i * 6];
+        const float mx = (v[0] + v[3]) * 0.5f;
+        const float mz = (v[2] + v[5]) * 0.5f;
+        const float dx = mx - dmx, dz = mz - dmz;
+        if (dx * dx + dz * dz < 2.4f * 2.4f) return false;
+    }
+
+    // Verify open drop-off edge (waist +48cm and chest +125cm clear from hiUE out over lowUE)
+    // and clear standing headroom (>=175cm) above the lower landing!
+    TraceHit edgeLow{}, edgeHigh{}, headHit{};
+    budget -= 3;
+    if (g_traceFn(world, { hiUE.X, hiUE.Y, hiUE.Z + 48.0f },
+                  { lowUE.X, lowUE.Y, hiUE.Z + 48.0f }, edgeLow) && edgeLow.blocking) {
+        return false;
+    }
+    if (g_traceFn(world, { hiUE.X, hiUE.Y, hiUE.Z + 125.0f },
+                  { lowUE.X, lowUE.Y, hiUE.Z + 125.0f }, edgeHigh) && edgeHigh.blocking) {
+        return false;
+    }
+    if (g_traceFn(world, { lowUE.X, lowUE.Y, lowUE.Z + 18.0f },
+                  { lowUE.X, lowUE.Y, lowUE.Z + 185.0f }, headHit) && headHit.blocking) {
+        return false;
+    }
+
+    const int idx = g_job.offCount++;
+    float* dst = &g_job.offVerts[idx * 6];
+    rcVcopy(&dst[0], rcHi);
+    rcVcopy(&dst[3], rcLow);
+    g_job.offRad[idx]   = 0.90f; // comfortably spans ledge/wall erosion band so Detour always binds both ends
+    g_job.offFlags[idx] = POLYFLAGS_DROP_DOWN;
+    g_job.offAreas[idx] = POLYAREA_DROP_DOWN;
+    g_job.offDir[idx]   = 0u; // strictly one-way downward!
+    g_job.offId[idx]    = g_nextOffMeshId++;
+    return true;
+}
+
+void ProbeDropDownLedgeAt(void* world, bool alongX, int lineIdx, int hiCell, int stepDir, int& budget, int64_t deadline) {
+    if (g_job.offCount >= kMaxOffMeshPerTile || budget < 4 || QpcNow() >= deadline) return;
+    const int idxHi = alongX ? (lineIdx * kGridW + hiCell) : (hiCell * kGridW + lineIdx);
+    if (!g_job.hasFloor[idxHi]) return;
+
+    const int ixHi = alongX ? hiCell : lineIdx;
+    const int izHi = alongX ? lineIdx : hiCell;
+    const float hiZ = g_job.floorZCm[idxHi];
+
+    // Scan 1..5 cells (0.64m..3.20m) forward for a lower walkable landing across either sheer ledges
+    // (trenches, rubble, embankments, balconies) OR steep 44-68 deg slopes whose intermediate cells have hasFloor=0!
+    for (int dist = 1; dist <= 5; ++dist) {
+        const int lowCell = hiCell + stepDir * dist;
+        if (lowCell < 0 || lowCell >= kGridW) break;
+        const int idxLow = alongX ? (lineIdx * kGridW + lowCell) : (lowCell * kGridW + lineIdx);
+        if (!g_job.hasFloor[idxLow]) continue;
+
+        const float lowZ  = g_job.floorZCm[idxLow];
+        const float dropH = hiZ - lowZ;
+        if (dropH < 44.0f || dropH > 320.0f) break;
+
+        const int ixLow = alongX ? lowCell : lineIdx;
+        const int izLow = alongX ? lineIdx : lowCell;
+        // Skip if already smoothly connected as continuous walkable slope!
+        if (dist == 1 && IsTraversableStepBetweenCells(
+                ixHi,  izHi,  static_cast<int>(ClampSpanY(hiZ  * 0.01f)),
+                ixLow, izLow, static_cast<int>(ClampSpanY(lowZ * 0.01f)))) {
+            break;
+        }
+
+        // Inset start 1..2 cells back onto the uneroded high plateau (FilterLedgeSpans + rcErodeWalkableArea
+        // wipe the outermost cliff-lip cells!) and push landing 1 cell out onto the uneroded lower floor!
+        int startCell = hiCell;
+        float startZ  = hiZ;
+        for (int back = 1; back <= 2; ++back) {
+            const int bc = hiCell - stepDir * back;
+            if (bc < 0 || bc >= kGridW) break;
+            const int bIdx = alongX ? (lineIdx * kGridW + bc) : (bc * kGridW + lineIdx);
+            if (!g_job.hasFloor[bIdx] || std::fabs(g_job.floorZCm[bIdx] - hiZ) > 45.0f) break;
+            startCell = bc;
+            startZ    = g_job.floorZCm[bIdx];
+        }
+        int endCell = lowCell;
+        float endZ  = lowZ;
+        {
+            const int fc = lowCell + stepDir;
+            if (fc >= 0 && fc < kGridW) {
+                const int fIdx = alongX ? (lineIdx * kGridW + fc) : (fc * kGridW + lineIdx);
+                if (g_job.hasFloor[fIdx] && std::fabs(g_job.floorZCm[fIdx] - lowZ) <= 45.0f) {
+                    endCell = fc;
+                    endZ    = g_job.floorZCm[fIdx];
+                }
+            }
+        }
+
+        const int ixS = alongX ? startCell : lineIdx;
+        const int izS = alongX ? lineIdx   : startCell;
+        const int ixE = alongX ? endCell   : lineIdx;
+        const int izE = alongX ? lineIdx   : endCell;
+        const float rx0 = g_job.paddedMin[0] + (static_cast<float>(ixS) + 0.5f) * kCs;
+        const float rz0 = g_job.paddedMin[2] + (static_cast<float>(izS) + 0.5f) * kCs;
+        const float rx1 = g_job.paddedMin[0] + (static_cast<float>(ixE) + 0.5f) * kCs;
+        const float rz1 = g_job.paddedMin[2] + (static_cast<float>(izE) + 0.5f) * kCs;
+        const Vec3 hiUE { -rx0 * 100.0f, rz0 * 100.0f, startZ };
+        const Vec3 lowUE{ -rx1 * 100.0f, rz1 * 100.0f, endZ   };
+        TryRecordDropDownLink(world, hiUE, lowUE, budget);
+        break;
+    }
 }
 
 void InjectSingleCellWallAtUE(const Vec3& hitPt, float floorZCm, float heightCm) {
@@ -962,6 +1151,23 @@ void InjectWallVoxelAtUE(const Vec3& hitPt, float floorZCm, float heightCm) {
     if (fracX > 0.72f && ix + 1 < kGridW) rcAddSpan(g_rcCtx, *g_job.hf, ix + 1, iz, smin, smax, 0, 0);
     if (fracZ < 0.28f && iz > 0)          rcAddSpan(g_rcCtx, *g_job.hf, ix, iz - 1, smin, smax, 0, 0);
     if (fracZ > 0.72f && iz + 1 < kGridW) rcAddSpan(g_rcCtx, *g_job.hf, ix, iz + 1, smin, smax, 0, 0);
+}
+
+void MarkVehicleBlockedAtUE(const Vec3& hitPt) {
+    float rc[3];
+    UE2RC(hitPt, rc);
+    const int ix = static_cast<int>(std::floor((rc[0] - g_job.paddedMin[0]) / kCs));
+    const int iz = static_cast<int>(std::floor((rc[2] - g_job.paddedMin[2]) / kCs));
+    // 2-cell (1.28m) half-width buffer around hedgerows/bocage gives tanks genuine hull clearance!
+    for (int dz = -2; dz <= 2; ++dz) {
+        const int nz = iz + dz;
+        if (nz < 0 || nz >= kGridW) continue;
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int nx = ix + dx;
+            if (nx < 0 || nx >= kGridW) continue;
+            g_job.vehBlocked[nz * kGridW + nx] = 1;
+        }
+    }
 }
 
 void StepStage0_VerticalColumns(void* world, int& budget, int64_t deadline) {
@@ -1004,7 +1210,8 @@ void StepStage0_VerticalColumns(void* world, int& budget, int64_t deadline) {
             }
         }
 
-        const uint8_t area1 = (h1.impactNormal.Z >= kWalkableSlopeCos) ? RC_WALKABLE_AREA : 0;
+        const bool h1DeepWater = (g_waterCheckFn != nullptr) && g_waterCheckFn(ux, uy, h1.impactPoint.Z);
+        const uint8_t area1 = (!h1DeepWater && h1.impactNormal.Z >= kWalkableSlopeCos) ? RC_WALKABLE_AREA : 0;
         const uint16_t sy1  = ClampSpanY(h1.impactPoint.Z * 0.01f);
 
         // Multi-layer check: detect indoor 1st-floor rooms beneath roofs, bridges, or tree canopies!
@@ -1014,8 +1221,8 @@ void StepStage0_VerticalColumns(void* world, int& budget, int64_t deadline) {
             const float subStartZ = h1.impactPoint.Z - 38.0f;
             if (g_traceFn(world, { ux, uy, subStartZ }, { ux, uy, botZCm }, h2) && h2.blocking) {
                 if (h2.startPenetrating) {
-                    // Solid masonry / hill mass beneath top surface
-                    const uint16_t sBase = (sy1 > 3) ? static_cast<uint16_t>(sy1 - 3) : 0;
+                    // Solid masonry / hill mass beneath top surface (3.2m solid earth column prevents false trench-floor cliff wipes)
+                    const uint16_t sBase = (sy1 > 16) ? static_cast<uint16_t>(sy1 - 16) : 0;
                     if (sy1 > sBase) rcAddSpan(g_rcCtx, *g_job.hf, ix, iz, sBase, sy1, area1, kMaxSheerStepVx);
                     if (area1 != 0) {
                         g_job.floorZCm[idx]    = h1.impactPoint.Z;
@@ -1026,10 +1233,11 @@ void StepStage0_VerticalColumns(void* world, int& budget, int64_t deadline) {
                 }
                 const float headroomCm = h1.impactPoint.Z - h2.impactPoint.Z;
                 if (headroomCm >= 180.0f) {
-                    // Valid indoor floor / street under roof! Add BOTH ground floor span AND roof span!
-                    const uint8_t area2 = (h2.impactNormal.Z >= kWalkableSlopeCos) ? RC_WALKABLE_AREA : 0;
+                    // Valid indoor floor / street under roof (or submerged riverbed under bridge)!
+                    const bool h2DeepWater = (g_waterCheckFn != nullptr) && g_waterCheckFn(ux, uy, h2.impactPoint.Z);
+                    const uint8_t area2 = (!h2DeepWater && h2.impactNormal.Z >= kWalkableSlopeCos) ? RC_WALKABLE_AREA : 0;
                     const uint16_t sy2  = ClampSpanY(h2.impactPoint.Z * 0.01f);
-                    const uint16_t sb2  = (sy2 > 2) ? static_cast<uint16_t>(sy2 - 2) : 0;
+                    const uint16_t sb2  = (sy2 > 16) ? static_cast<uint16_t>(sy2 - 16) : 0;
                     if (sy2 > sb2) rcAddSpan(g_rcCtx, *g_job.hf, ix, iz, sb2, sy2, area2, kMaxSheerStepVx);
 
                     const uint16_t sr0 = std::max<uint16_t>(static_cast<uint16_t>(sy2 + 1),
@@ -1039,6 +1247,10 @@ void StepStage0_VerticalColumns(void* world, int& budget, int64_t deadline) {
                     if (area2 != 0) {
                         g_job.floorZCm[idx]    = h2.impactPoint.Z;
                         g_job.floorNormal[idx] = h2.impactNormal;
+                        g_job.hasFloor[idx]    = 1;
+                    } else if (area1 != 0) {
+                        g_job.floorZCm[idx]    = h1.impactPoint.Z;
+                        g_job.floorNormal[idx] = h1.impactNormal;
                         g_job.hasFloor[idx]    = 1;
                     }
                     continue;
@@ -1051,7 +1263,9 @@ void StepStage0_VerticalColumns(void* world, int& budget, int64_t deadline) {
             }
         }
 
-        const uint16_t sBase = (sy1 > 2) ? static_cast<uint16_t>(sy1 - 2) : 0;
+        // Solid 3.2m (16 voxels) earth base below outdoor terrain so deep 2.0-2.5m trenches adjacent to
+        // a raised rim never look like empty void under a 40cm pancake in FilterLedgeSpansSlopeAware!
+        const uint16_t sBase = (sy1 > 16) ? static_cast<uint16_t>(sy1 - 16) : 0;
         if (sy1 > sBase) {
             rcAddSpan(g_rcCtx, *g_job.hf, ix, iz, sBase, sy1, area1, kMaxSheerStepVx);
         }
@@ -1078,7 +1292,7 @@ void ProbeStepUpLedgeAt(void* world, bool alongX, int lineIdx, int lowCell, int 
     const int izLow = alongX ? lineIdx : lowCell;
     const float lowZ = g_job.floorZCm[idxLow];
 
-    for (int dist = 1; dist <= 2; ++dist) {
+    for (int dist = 1; dist <= 3; ++dist) {
         const int hiCell = lowCell + stepDir * dist;
         if (hiCell < 0 || hiCell >= kGridW) break;
         const int idxHi = alongX ? (lineIdx * kGridW + hiCell) : (hiCell * kGridW + lineIdx);
@@ -1086,7 +1300,7 @@ void ProbeStepUpLedgeAt(void* world, bool alongX, int lineIdx, int lowCell, int 
 
         const float hiZ = g_job.floorZCm[idxHi];
         const float dz  = hiZ - lowZ;
-        if (dz < 45.0f || dz > 155.0f) break;
+        if (dz < 44.0f || dz > 195.0f) break;
 
         const int ixHi = alongX ? hiCell : lineIdx;
         const int izHi = alongX ? lineIdx : hiCell;
@@ -1101,14 +1315,21 @@ void ProbeStepUpLedgeAt(void* world, bool alongX, int lineIdx, int lowCell, int 
         const float rz0 = g_job.paddedMin[2] + (static_cast<float>(izLow) + 0.5f) * kCs;
         const float rx1 = g_job.paddedMin[0] + (static_cast<float>(ixHi)  + 0.5f) * kCs;
         const float rz1 = g_job.paddedMin[2] + (static_cast<float>(izHi)  + 0.5f) * kCs;
-        const float probeZ = lowZ + std::min(43.0f, dz * 0.5f);
+        const float probeZs[2] = {
+            lowZ + std::min(55.0f, dz * 0.45f),
+            lowZ + std::min(108.0f, dz * 0.78f)
+        };
 
-        TraceHit hit{};
-        budget--;
-        if (g_traceFn(world, { -rx0 * 100.0f, rz0 * 100.0f, probeZ },
-                      { -rx1 * 100.0f, rz1 * 100.0f, probeZ }, hit) &&
-            hit.blocking && !hit.startPenetrating && hit.impactNormal.Z < kWallNormalMaxZ) {
-            TryRecordVaultLink(world, hit.impactPoint, hit.impactNormal, lowZ, budget);
+        bool hitWall = false;
+        for (int pi = 0; pi < 2 && budget >= 8 && !hitWall; ++pi) {
+            TraceHit hit{};
+            budget--;
+            if (g_traceFn(world, { -rx0 * 100.0f, rz0 * 100.0f, probeZs[pi] },
+                          { -rx1 * 100.0f, rz1 * 100.0f, probeZs[pi] }, hit) &&
+                hit.blocking && !hit.startPenetrating && hit.impactNormal.Z < kWallNormalMaxZ) {
+                TryRecordVaultLink(world, hit.impactPoint, hit.impactNormal, lowZ, budget);
+                hitWall = true;
+            }
         }
         break;
     }
@@ -1127,9 +1348,10 @@ bool SweepHorizontalLine(void* world, bool alongX, int lineIdx, int& budget, int
             continue;
         }
 
-        // Check backward step-up ledge at segment start (low cell i facing higher cell i-1 / i-2)
+        // Check backward step-up ledge AND backward drop-down ledge/steep-slope at segment start
         if (i > 0) {
             ProbeStepUpLedgeAt(world, alongX, lineIdx, i, -1, budget, deadline);
+            ProbeDropDownLedgeAt(world, alongX, lineIdx, i, -1, budget, deadline);
         }
 
         // Group contiguous walkable cells that follow a locally linear terrain slope!
@@ -1158,8 +1380,9 @@ bool SweepHorizontalLine(void* world, bool alongX, int lineIdx, int& budget, int
         }
 
         if (endCell <= i) {
-            // Single isolated cell or abrupt cliff edge: still probe forward for a 45..155cm step-up ledge!
+            // Single isolated cell or abrupt cliff/slope edge: probe forward for both step-up & drop-down!
             ProbeStepUpLedgeAt(world, alongX, lineIdx, i, +1, budget, deadline);
+            ProbeDropDownLedgeAt(world, alongX, lineIdx, i, +1, budget, deadline);
             i++;
             g_job.lineSubCursor = i;
             continue;
@@ -1232,8 +1455,51 @@ bool SweepHorizontalLine(void* world, bool alongX, int lineIdx, int& budget, int
             }
         }
 
-        // Probe forward step-up ledge at segment end (low cell endCell facing higher cell endCell+1 / +2)
+        // Vehicle-only hedgerow/bocage sweep (ECC_Vehicle at +95cm): marks POLYAREA_VEHICLE_BLOCKED
+        // so tanks automatically route around Carentan hedgerows while infantry still vault/walk freely!
+        if (g_vehicleTraceFn != nullptr && budget > 0 && QpcNow() < deadline) {
+            Vec3 curStart{ segStartX, segStartY, zStart + 95.0f };
+            const Vec3 segEnd{ segEndX, segEndY, zEnd + 95.0f };
+            int safety = 0;
+            while (budget > 0 && QpcNow() < deadline && safety++ < 6) {
+                const float dx = segEnd.X - curStart.X;
+                const float dy = segEnd.Y - curStart.Y;
+                const float dz = segEnd.Z - curStart.Z;
+                const float remLen2D = std::sqrt(dx * dx + dy * dy);
+                if (remLen2D < 35.0f) break;
+                const float remLen3D = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+                TraceHit hit{};
+                budget--;
+                if (!g_vehicleTraceFn(world, curStart, segEnd, hit) || !hit.blocking) {
+                    break;
+                }
+                if (hit.startPenetrating) {
+                    // Thick Normandy bocage hedgerow / vehicle blocker encapsulating sweep start -> still mark blocked!
+                    MarkVehicleBlockedAtUE(curStart);
+                } else {
+                    const float t = std::clamp(
+                        ((hit.impactPoint.X - segStartX) * segDx2D + (hit.impactPoint.Y - segStartY) * segDy2D) / segLen2DSq,
+                        0.0f, 1.0f);
+                    const float interpTerrainZ = zStart + (zEnd - zStart) * t;
+                    const float riseAboveTerrainCm = hit.impactPoint.Z - interpTerrainZ;
+                    // Catch both vertical hedgerows AND >32.8 deg sloped earthen bocage berms (normal.Z < 0.84)
+                    if (hit.impactNormal.Z < 0.84f && riseAboveTerrainCm >= 25.0f) {
+                        MarkVehicleBlockedAtUE(hit.impactPoint);
+                    }
+                }
+                const float step = std::max(64.0f, hit.distance + 64.0f);
+                if (step >= remLen3D) break;
+                const float invRem = 1.0f / remLen3D;
+                curStart.X += dx * invRem * step;
+                curStart.Y += dy * invRem * step;
+                curStart.Z += dz * invRem * step;
+            }
+        }
+
+        // Probe forward step-up AND forward drop-down ledge/steep-slope at segment end
         ProbeStepUpLedgeAt(world, alongX, lineIdx, endCell, +1, budget, deadline);
+        ProbeDropDownLedgeAt(world, alongX, lineIdx, endCell, +1, budget, deadline);
 
         i = endCell + 1;
         g_job.lineSubCursor = i;
@@ -1386,11 +1652,90 @@ void StepStage2_BuildRecastTile() {
         return;
     }
     PruneSheerStepConnections(*chf);
+
+    // Snapshot pre-erosion walkable areas so narrow trenches / doorways (1.28-1.92m wide) that
+    // would otherwise be completely wiped by bilateral 0.64m wall erosion can be rescued as POLYAREA_NARROW.
+    std::vector<uint8_t> preErodeArea(static_cast<size_t>(chf->spanCount));
+    if (chf->spanCount > 0) {
+        std::memcpy(preErodeArea.data(), chf->areas, static_cast<size_t>(chf->spanCount));
+    }
+
     if (!rcErodeWalkableArea(g_rcCtx, kWalkableRadiusVx, *chf)) {
         cleanupAll();
         return;
     }
-    if (!rcBuildLayerRegions(g_rcCtx, *chf, kBorderSize, 6 /*minRegionArea*/)) {
+
+    // Distance field BEFORE splitting wide/narrow areas measures exact clearance from solid obstacles/walls.
+    if (!rcBuildDistanceField(g_rcCtx, *chf)) {
+        cleanupAll();
+        return;
+    }
+
+    // 1) Rescue eroded spans inside narrow passages/trenches (those with NO surviving wide walkable neighbor
+    //    but connected to >=1 pre-erode walkable neighbor) as POLYAREA_NARROW so Kursk trenches stay meshed!
+    // 2) Tag surviving wall-hugging (<2.56m from true wall -> dist < 6) or steep (>28 deg) spans as POLYAREA_NARROW
+    //    so tanks (cost 24.0) stay on wide flat roads/fields while infantry (cost 1.05) walk freely!
+    {
+        const int xSize = chf->width;
+        const int zSize = chf->height;
+        std::vector<uint8_t> markNarrow(static_cast<size_t>(chf->spanCount), 0);
+        std::vector<uint8_t> markVehBlocked(static_cast<size_t>(chf->spanCount), 0);
+        for (int z = 0; z < zSize; ++z) {
+            for (int x = 0; x < xSize; ++x) {
+                const int cellIdx = x + z * xSize;
+                const rcCompactCell& cell = chf->cells[cellIdx];
+                const bool hasFloorN = (g_job.hasFloor[cellIdx] != 0);
+                const bool isVehBlk  = (g_job.vehBlocked[cellIdx] != 0);
+                const float floorNz  = hasFloorN ? g_job.floorNormal[cellIdx].Z : 1.0f;
+                const int floorVx    = hasFloorN ? static_cast<int>(ClampSpanY(g_job.floorZCm[cellIdx] * 0.01f)) : -9999;
+
+                for (int i = static_cast<int>(cell.index), ni = static_cast<int>(cell.index + cell.count); i < ni; ++i) {
+                    if (chf->areas[i] == RC_WALKABLE_AREA) {
+                        const bool nearWall  = (chf->dist && chf->dist[i] < 6u);
+                        const bool onFloor   = hasFloorN && (std::abs(static_cast<int>(chf->spans[i].y) - floorVx) <= 1);
+                        const bool steepBerm = onFloor && (floorNz < 0.84f); // >32.8 deg earthen bocage bank -> hard exclude tanks!
+                        const bool steepBank = onFloor && (floorNz < 0.88f);
+                        if ((isVehBlk && (!hasFloorN || std::abs(static_cast<int>(chf->spans[i].y) - floorVx) <= 2)) || steepBerm) {
+                            markVehBlocked[i] = 1;
+                        } else if (nearWall || steepBank) {
+                            markNarrow[i] = 1;
+                        }
+                    } else if (preErodeArea[i] == RC_WALKABLE_AREA) {
+                        const rcCompactSpan& s = chf->spans[i];
+                        bool hasSurvivingWideNb = false;
+                        int preWalkNb = 0;
+                        for (int dir = 0; dir < 4; ++dir) {
+                            const int con = rcGetCon(s, dir);
+                            if (con == RC_NOT_CONNECTED) continue;
+                            const int nx = x + rcGetDirOffsetX(dir);
+                            const int nz = z + rcGetDirOffsetY(dir);
+                            const int niSpan = static_cast<int>(chf->cells[nx + nz * xSize].index) + con;
+                            if (chf->areas[niSpan] == RC_WALKABLE_AREA) {
+                                hasSurvivingWideNb = true;
+                                break;
+                            }
+                            if (preErodeArea[niSpan] == RC_WALKABLE_AREA) {
+                                preWalkNb++;
+                            }
+                        }
+                        if (!hasSurvivingWideNb && preWalkNb >= 1) {
+                            if (isVehBlk) markVehBlocked[i] = 1;
+                            else          markNarrow[i] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < chf->spanCount; ++i) {
+            if (markVehBlocked[i]) {
+                chf->areas[i] = POLYAREA_VEHICLE_BLOCKED;
+            } else if (markNarrow[i]) {
+                chf->areas[i] = POLYAREA_NARROW;
+            }
+        }
+    }
+
+    if (!rcBuildLayerRegions(g_rcCtx, *chf, kBorderSize, 4 /*minRegionArea*/)) {
         cleanupAll();
         return;
     }
@@ -1422,6 +1767,11 @@ void StepStage2_BuildRecastTile() {
         if (pmesh->areas[i] == RC_WALKABLE_AREA) {
             pmesh->areas[i] = POLYAREA_GROUND;
             pmesh->flags[i] = POLYFLAGS_WALK;
+        } else if (pmesh->areas[i] == POLYAREA_NARROW) {
+            pmesh->flags[i] = POLYFLAGS_WALK;
+        } else if (pmesh->areas[i] == POLYAREA_VEHICLE_BLOCKED) {
+            // Infantry filters ignore POLYFLAGS_VEHICLE_BLOCKED (walk/vault freely); tanks hard-exclude it!
+            pmesh->flags[i] = POLYFLAGS_WALK | POLYFLAGS_VEHICLE_BLOCKED;
         }
     }
 
@@ -1575,6 +1925,18 @@ bool Init(FnWorldTrace traceFn, void (*logFn)(const char*, ...)) {
     return ok;
 }
 
+void SetWaterCheckCallback(FnWaterCheck waterFn) {
+    g_waterCheckFn = waterFn;
+}
+
+bool IsPointInDeepWater(const Vec3& uePos) {
+    return (g_waterCheckFn != nullptr) && g_waterCheckFn(uePos.X, uePos.Y, uePos.Z);
+}
+
+void SetVehicleTraceCallback(FnWorldTrace vehicleTraceFn) {
+    g_vehicleTraceFn = vehicleTraceFn;
+}
+
 void SetCacheDir(const char* dirUtf8) {
     if (!dirUtf8 || !dirUtf8[0]) return;
     std::string dir(dirUtf8);
@@ -1714,7 +2076,26 @@ void FlushDiskCache(bool waitForCompletion) {
         rec.dataSize = static_cast<uint32_t>(tile->dataSize);
         std::memcpy(job->payload.data() + writeOff, &rec, sizeof(rec));
         writeOff += sizeof(rec);
-        std::memcpy(job->payload.data() + writeOff, tile->data, rec.dataSize);
+        uint8_t* dstTile = job->payload.data() + writeOff;
+        std::memcpy(dstTile, tile->data, rec.dataSize);
+        // Sanitize disk copy so transient runtime POLYAREA_DANGER or disabled off-mesh links
+        // NEVER get persisted into .navcache files across matches!
+        auto* mh = reinterpret_cast<dtMeshHeader*>(dstTile);
+        const size_t polysOff =
+            static_cast<size_t>(dtAlign4(static_cast<int>(sizeof(dtMeshHeader)))) +
+            static_cast<size_t>(dtAlign4(static_cast<int>(sizeof(float) * 3 * mh->vertCount)));
+        if (polysOff + static_cast<size_t>(mh->polyCount) * sizeof(dtPoly) <= rec.dataSize) {
+            auto* polys = reinterpret_cast<dtPoly*>(dstTile + polysOff);
+            for (int pi = 0; pi < mh->polyCount; ++pi) {
+                dtPoly& p = polys[pi];
+                if (p.getArea() == POLYAREA_DANGER) {
+                    p.setArea(POLYAREA_GROUND);
+                }
+                if (p.getType() == DT_POLYTYPE_OFFMESH_CONNECTION && p.flags == 0) {
+                    p.flags = (p.getArea() == POLYAREA_CLIMB_DEEP) ? POLYFLAGS_CLIMB_DEEP : POLYFLAGS_VAULT;
+                }
+            }
+        }
         writeOff += rec.dataSize;
     }
 
@@ -1749,6 +2130,7 @@ void Reset() {
     g_job.Clear();
     g_tileMap.clear();
     g_extraFocusPoints.clear();
+    g_extraRingPoints.clear();
     g_learnedObstacles = {};
     g_learnedObsHead = 0;
     g_pendingObstacles = {};
@@ -1782,6 +2164,12 @@ void RequestTileFocusSingle(const Vec3& uePos) {
     g_extraFocusPoints.push_back(uePos);
 }
 
+void RequestTileFocusRing(const Vec3& uePos) {
+    if (g_extraRingPoints.size() >= kMaxExtraRingPoints) return;
+    if (!std::isfinite(uePos.X) || !std::isfinite(uePos.Y) || !std::isfinite(uePos.Z)) return;
+    g_extraRingPoints.push_back(uePos);
+}
+
 void RequestTileFocus(const Vec3& uePos) {
     RequestTileFocusSingle(uePos);
 }
@@ -1794,6 +2182,7 @@ void StepTileBuilder(void* world,
                      float recentFrameMs) {
     if (!world || !g_traceFn || !EnsureWorldObjects()) {
         g_extraFocusPoints.clear();
+        g_extraRingPoints.clear();
         g_lastBakeMs = 0.0;
         return;
     }
@@ -1801,25 +2190,29 @@ void StepTileBuilder(void* world,
     ReapAsyncSaveThread(false);
     const int64_t tStart = QpcNow();
 
-    // 1. Queue 32m x 32m tiles under focus points (1-ring) + single-tile extra vehicle focus points
-    auto queueFocusRing = [](const Vec3& pt) {
+    // 1. Queue 32m x 32m tiles under focus points (1-ring) + extra vehicle ring/single focus points
+    auto queueFocusRing = [](const Vec3& pt, float basePrio) {
         int tx = 0, ty = 0;
         WorldToTile(pt, tx, ty);
         const float elevM = pt.Z * 0.01f;
-        QueueTileIfMissing(tx, ty, elevM, 0.0f); // Immediate priority 0: tile directly under character!
+        QueueTileIfMissing(tx, ty, elevM, basePrio);
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
-                const float prio = (dx * dx + dy * dy == 1) ? 1.0f : 2.0f;
+                const float prio = basePrio + ((dx * dx + dy * dy == 1) ? 1.0f : 2.0f);
                 QueueTileIfMissing(tx + dx, ty + dy, elevM, prio);
             }
         }
     };
     if (focusPoints && focusCount > 0) {
         for (int i = 0; i < focusCount; ++i) {
-            queueFocusRing(focusPoints[i]);
+            queueFocusRing(focusPoints[i], 0.0f);
         }
     }
+    for (const auto& ringPt : g_extraRingPoints) {
+        queueFocusRing(ringPt, 0.4f);
+    }
+    g_extraRingPoints.clear();
     for (const auto& extraPt : g_extraFocusPoints) {
         int tx = 0, ty = 0;
         WorldToTile(extraPt, tx, ty);
@@ -2003,13 +2396,30 @@ void SyncAgentTransform(int agentIdx, const Vec3& ueFeetPos, const Vec3& ueVelCm
     const float dx = rcPos[0] - ag->npos[0];
     const float dz = rcPos[2] - ag->npos[2];
     const float drift2D = std::sqrt(dx * dx + dz * dz);
+    const float driftZ  = std::fabs(rcPos[1] - ag->npos[1]);
 
     if (drift2D > 4.5f) {
-        // Teleported / respawned: re-seat corridor onto nearest valid polygon
-        const float ext[3] = { 4.5f, 8.0f, 4.5f };
+        // Teleported / respawned: re-seat corridor onto nearest valid polygon (preferring same elevation band)
+        const float tightExt[3] = { 3.5f, 1.8f, 3.5f };
+        const float wideExt[3]  = { 4.5f, 8.0f, 4.5f };
         dtPolyRef ref = 0;
         float nearest[3];
-        if (dtStatusSucceed(g_navQuery->findNearestPoly(rcPos, ext, &g_queryFilter, &ref, nearest)) && ref != 0) {
+        if ((dtStatusSucceed(g_navQuery->findNearestPoly(rcPos, tightExt, &g_queryFilter, &ref, nearest)) && ref != 0) ||
+            (dtStatusSucceed(g_navQuery->findNearestPoly(rcPos, wideExt, &g_queryFilter, &ref, nearest)) && ref != 0)) {
+            ag->corridor.reset(ref, nearest);
+            dtVcopy(ag->npos, nearest);
+            if (ag->targetRef != 0) {
+                g_crowd->requestMoveTarget(agentIdx, ag->targetRef, ag->targetPos);
+            }
+        }
+    } else if (driftZ > 1.15f) {
+        // Vertical drop into a deep trench or multi-story floor transition: re-seat ONLY onto a polygon
+        // within +/-1.15m vertically so we NEVER snap a trench-bottom soldier up onto the trench rim!
+        const float vertExt[3] = { 2.0f, 1.15f, 2.0f };
+        dtPolyRef ref = 0;
+        float nearest[3];
+        if (dtStatusSucceed(g_navQuery->findNearestPoly(rcPos, vertExt, &g_queryFilter, &ref, nearest)) &&
+            ref != 0 && std::fabs(nearest[1] - rcPos[1]) <= 1.15f) {
             ag->corridor.reset(ref, nearest);
             dtVcopy(ag->npos, nearest);
             if (ag->targetRef != 0) {
@@ -2025,10 +2435,11 @@ void SyncAgentTransform(int agentIdx, const Vec3& ueFeetPos, const Vec3& ueVelCm
         // movePosition stops at the wall edge (remDrift > 0.85m) -> snap corridor onto landing polygon!
         const float remDrift = std::hypot(rcPos[0] - ag->npos[0], rcPos[2] - ag->npos[2]);
         if (remDrift > 0.85f) {
-            const float ext[3] = { 2.4f, 5.0f, 2.4f };
+            const float ext[3] = { 2.4f, 1.35f, 2.4f };
             dtPolyRef ref = 0;
             float nearest[3];
-            if (dtStatusSucceed(g_navQuery->findNearestPoly(rcPos, ext, &g_queryFilter, &ref, nearest)) && ref != 0) {
+            if (dtStatusSucceed(g_navQuery->findNearestPoly(rcPos, ext, &g_queryFilter, &ref, nearest)) &&
+                ref != 0 && std::fabs(nearest[1] - rcPos[1]) <= 1.35f) {
                 ag->corridor.reset(ref, nearest);
                 dtVcopy(ag->npos, nearest);
                 if (ag->targetRef != 0) {
@@ -2136,22 +2547,50 @@ AgentSteer GetAgentSteer(int agentIdx, const Vec3& ueFeetPos) {
     out.partialPath = corridorPartial;
 
     if (ag->state == DT_CROWDAGENT_STATE_OFFMESH) {
-        out.valid       = true;
-        out.wantOffMesh = true;
-        out.offMeshEnd  = RC2UE(ag->npos);
+        out.valid      = true;
+        out.offMeshEnd = RC2UE(ag->npos);
+        out.offMeshStart = ueFeetPos;
         const dtCrowdAgentAnimation* anim = g_crowd->getAgentAnimation(agentIdx);
         if (anim && anim->active) {
-            out.offMeshRef = static_cast<uint32_t>(anim->polyRef);
-            out.offMeshEnd = RC2UE(anim->endPos);
+            out.offMeshRef   = static_cast<uint32_t>(anim->polyRef);
+            out.offMeshStart = RC2UE(anim->startPos);
+            out.offMeshEnd   = RC2UE(anim->endPos);
+            if (g_navMesh) {
+                unsigned char area = 0;
+                if (dtStatusSucceed(g_navMesh->getPolyArea(anim->polyRef, &area))) {
+                    if (area == POLYAREA_CLIMB_DEEP) out.offMeshDeep = true;
+                    if (area == POLYAREA_DROP_DOWN)  out.offMeshDrop = true;
+                }
+            }
+            if (out.offMeshEnd.Z < out.offMeshStart.Z - 35.0f) {
+                out.offMeshDrop = true;
+            }
         }
-        const float dx = out.offMeshEnd.X - ueFeetPos.X;
-        const float dy = out.offMeshEnd.Y - ueFeetPos.Y;
+        out.offMeshStartDistCm = std::hypot(out.offMeshStart.X - ueFeetPos.X, out.offMeshStart.Y - ueFeetPos.Y);
+        // Only trigger native vault/climb once soldier is actually close to the link approach vertex (<95cm);
+        // for downward drop/slope links, allow slightly earlier smooth commit (<115cm).
+        const float triggerDist = out.offMeshDrop ? 115.0f : 95.0f;
+        out.wantOffMesh = (out.offMeshStartDistCm < triggerDist);
+        const Vec3& steerTarget = out.wantOffMesh ? out.offMeshEnd : out.offMeshStart;
+        const float dx = steerTarget.X - ueFeetPos.X;
+        const float dy = steerTarget.Y - ueFeetPos.Y;
         const float len = std::sqrt(dx * dx + dy * dy);
         if (len > 1.0f) {
             out.moveDir = { dx / len, dy / len, 0.0f };
             out.speedScale = 1.0f;
         }
         return out;
+    }
+
+    // If crowd agent sits >1.25m vertically away from actual UE4 feet (e.g. bot dropped into an unmeshed pit),
+    // report invalid steering so local slope/trench-climb recovery can climb out instead of pulling into walls!
+    {
+        float rcFeet[3];
+        UE2RC(ueFeetPos, rcFeet);
+        if (std::fabs(rcFeet[1] - ag->npos[1]) > 1.25f) {
+            out.partialPath = true;
+            return out;
+        }
     }
 
     if (ag->targetState != DT_CROWDAGENT_TARGET_VALID &&
@@ -2167,17 +2606,31 @@ AgentSteer GetAgentSteer(int agentIdx, const Vec3& ueFeetPos) {
         out.nextCorner = RC2UE(&ag->cornerVerts[0]);
         dCorner = std::hypot(out.nextCorner.X - ueFeetPos.X, out.nextCorner.Y - ueFeetPos.Y);
         if ((ag->cornerFlags[0] & DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0) {
-            if (dCorner < 130.0f) {
-                out.wantOffMesh = true;
-                out.offMeshRef  = static_cast<uint32_t>(ag->cornerPolys[0]);
-                if (g_navMesh) {
-                    const dtOffMeshConnection* con = g_navMesh->getOffMeshConnectionByRef(ag->cornerPolys[0]);
-                    if (con) {
-                        const Vec3 p0 = RC2UE(&con->pos[0]);
-                        const Vec3 p1 = RC2UE(&con->pos[3]);
-                        const float d0 = (p0.X - ueFeetPos.X) * (p0.X - ueFeetPos.X) + (p0.Y - ueFeetPos.Y) * (p0.Y - ueFeetPos.Y);
-                        const float d1 = (p1.X - ueFeetPos.X) * (p1.X - ueFeetPos.X) + (p1.Y - ueFeetPos.Y) * (p1.Y - ueFeetPos.Y);
-                        out.offMeshEnd = (d1 >= d0) ? p1 : p0;
+            out.offMeshStart       = out.nextCorner;
+            out.offMeshStartDistCm = dCorner;
+            if (dCorner < 110.0f) {
+                unsigned char area = 0;
+                bool isDrop = false;
+                if (g_navMesh && dtStatusSucceed(g_navMesh->getPolyArea(ag->cornerPolys[0], &area))) {
+                    if (area == POLYAREA_CLIMB_DEEP) out.offMeshDeep = true;
+                    if (area == POLYAREA_DROP_DOWN)  isDrop = true;
+                }
+                if (isDrop || dCorner < 85.0f) {
+                    out.wantOffMesh = true;
+                    out.offMeshDrop = isDrop;
+                    out.offMeshRef  = static_cast<uint32_t>(ag->cornerPolys[0]);
+                    if (g_navMesh) {
+                        const dtOffMeshConnection* con = g_navMesh->getOffMeshConnectionByRef(ag->cornerPolys[0]);
+                        if (con) {
+                            const Vec3 p0 = RC2UE(&con->pos[0]);
+                            const Vec3 p1 = RC2UE(&con->pos[3]);
+                            const float d0 = (p0.X - ueFeetPos.X) * (p0.X - ueFeetPos.X) + (p0.Y - ueFeetPos.Y) * (p0.Y - ueFeetPos.Y);
+                            const float d1 = (p1.X - ueFeetPos.X) * (p1.X - ueFeetPos.X) + (p1.Y - ueFeetPos.Y) * (p1.Y - ueFeetPos.Y);
+                            out.offMeshEnd = (d1 >= d0) ? p1 : p0;
+                            if (out.offMeshEnd.Z < out.offMeshStart.Z - 35.0f) {
+                                out.offMeshDrop = true;
+                            }
+                        }
                     }
                 }
             }
@@ -2313,14 +2766,20 @@ int FindPathWaypoints(const Vec3& ueStart, const Vec3& ueGoal,
     if (allowVaultLinks) {
         filter.setIncludeFlags(POLYFLAGS_ALL);
         filter.setExcludeFlags(0);
-        filter.setAreaCost(POLYAREA_GROUND, 1.0f);
-        filter.setAreaCost(POLYAREA_VAULT,  3.20f);
-        filter.setAreaCost(POLYAREA_DANGER, 14.0f);
+        filter.setAreaCost(POLYAREA_GROUND,          1.0f);
+        filter.setAreaCost(POLYAREA_NARROW,          1.05f);
+        filter.setAreaCost(POLYAREA_VEHICLE_BLOCKED, 1.05f);
+        filter.setAreaCost(POLYAREA_DROP_DOWN,       1.45f);
+        filter.setAreaCost(POLYAREA_VAULT,           3.20f);
+        filter.setAreaCost(POLYAREA_CLIMB_DEEP,      4.60f);
+        filter.setAreaCost(POLYAREA_DANGER,          14.0f);
     } else {
         filter.setIncludeFlags(POLYFLAGS_WALK);
-        filter.setExcludeFlags(POLYFLAGS_VAULT);
-        filter.setAreaCost(POLYAREA_GROUND, 1.0f);
-        filter.setAreaCost(POLYAREA_DANGER, 14.0f);
+        filter.setExcludeFlags(POLYFLAGS_VAULT | POLYFLAGS_CLIMB_DEEP | POLYFLAGS_DROP_DOWN);
+        filter.setAreaCost(POLYAREA_GROUND,          1.0f);
+        filter.setAreaCost(POLYAREA_NARROW,          1.05f);
+        filter.setAreaCost(POLYAREA_VEHICLE_BLOCKED, 1.05f);
+        filter.setAreaCost(POLYAREA_DANGER,          14.0f);
     }
 
     float rcStart[3], rcGoal[3];
@@ -2337,7 +2796,7 @@ int FindPathWaypoints(const Vec3& ueStart, const Vec3& ueGoal,
         return 0;
     }
 
-    constexpr int kMaxPathPolys = 128;
+    constexpr int kMaxPathPolys = 256;
     dtPolyRef pathPolys[kMaxPathPolys]{};
     int pathCount = 0;
     if (dtStatusFailed(g_navQuery->findPath(startRef, goalRef, nearestStart, nearestGoal,
@@ -2369,6 +2828,132 @@ int FindPathWaypoints(const Vec3& ueStart, const Vec3& ueGoal,
         outWaypoints[i] = RC2UE(&straightPts[i * 3]);
     }
     return outCount;
+}
+
+int FindTankPathWaypoints(const Vec3& ueStart, const Vec3& ueGoal,
+                          Vec3* outWaypoints, int maxWaypoints) {
+    if (!g_navQuery || !outWaypoints || maxWaypoints <= 0) return 0;
+    if (!std::isfinite(ueStart.X) || !std::isfinite(ueStart.Y) || !std::isfinite(ueStart.Z) ||
+        !std::isfinite(ueGoal.X)  || !std::isfinite(ueGoal.Y)  || !std::isfinite(ueGoal.Z)) {
+        return 0;
+    }
+
+    // Wide-body tank filter: HARD-EXCLUDE POLYFLAGS_VEHICLE_BLOCKED (Normandy hedgerows/bocage
+    // detected on ECC_Vehicle + >32.8 deg steep earthen berms) so tanks ALWAYS detour via real road gaps
+    // instead of cutting across 1.28m hedgerows, while infantry remain 100% unaffected!
+    dtQueryFilter tankFilter;
+    tankFilter.setIncludeFlags(POLYFLAGS_WALK);
+    tankFilter.setExcludeFlags(POLYFLAGS_VAULT | POLYFLAGS_CLIMB_DEEP | POLYFLAGS_DROP_DOWN | POLYFLAGS_VEHICLE_BLOCKED);
+    tankFilter.setAreaCost(POLYAREA_GROUND,          1.0f);
+    tankFilter.setAreaCost(POLYAREA_NARROW,          32.0f);
+    tankFilter.setAreaCost(POLYAREA_DANGER,          24.0f);
+
+    // Last-resort fallback filter ONLY if start/goal sits completely enclosed inside vehicle-blocked terrain
+    dtQueryFilter fallbackFilter;
+    fallbackFilter.setIncludeFlags(POLYFLAGS_WALK);
+    fallbackFilter.setExcludeFlags(POLYFLAGS_VAULT | POLYFLAGS_CLIMB_DEEP | POLYFLAGS_DROP_DOWN);
+    fallbackFilter.setAreaCost(POLYAREA_GROUND,          1.0f);
+    fallbackFilter.setAreaCost(POLYAREA_NARROW,          32.0f);
+    fallbackFilter.setAreaCost(POLYAREA_DANGER,          24.0f);
+    fallbackFilter.setAreaCost(POLYAREA_VEHICLE_BLOCKED, 800.0f);
+
+    float rcStart[3], rcGoal[3];
+    UE2RC(ueStart, rcStart);
+    UE2RC(ueGoal, rcGoal);
+
+    // Prefetch 3 tiles along the tank corridor ahead so streaming tiles build BEFORE tank arrives!
+    {
+        const float vx = rcGoal[0] - rcStart[0];
+        const float vz = rcGoal[2] - rcStart[2];
+        const float distM = std::hypot(vx, vz);
+        if (distM > 20.0f) {
+            const float invD = 1.0f / distM;
+            for (float aheadM : { 32.0f, 64.0f, 96.0f }) {
+                if (aheadM >= distM) break;
+                const float probe[3] = {
+                    rcStart[0] + vx * invD * aheadM,
+                    rcStart[1],
+                    rcStart[2] + vz * invD * aheadM
+                };
+                int ptx = 0, pty = 0;
+                WorldToTile(RC2UE(probe), ptx, pty);
+                QueueTileIfMissing(ptx, pty, ueStart.Z * 0.01f, 0.8f);
+            }
+        }
+    }
+
+    auto solveWithFilter = [&](const dtQueryFilter& flt) -> int {
+        const float ext[3] = { 24.0f, 16.0f, 24.0f };
+        dtPolyRef startRef = 0, goalRef = 0;
+        float nearestStart[3]{}, nearestGoal[3]{};
+        if (dtStatusFailed(g_navQuery->findNearestPoly(rcStart, ext, &flt, &startRef, nearestStart)) || startRef == 0) {
+            return 0;
+        }
+
+        // Streaming frontier clamping: when long-range goal tile (>100-500m) is not built yet, clamp target
+        // onto the furthest built NavMesh tile along start -> goal instead of returning 0 waypoints!
+        if (dtStatusFailed(g_navQuery->findNearestPoly(rcGoal, ext, &flt, &goalRef, nearestGoal)) || goalRef == 0) {
+            const float vx = rcGoal[0] - rcStart[0];
+            const float vy = rcGoal[1] - rcStart[1];
+            const float vz = rcGoal[2] - rcStart[2];
+            const float distM = std::hypot(vx, vz);
+            if (distM > 8.0f) {
+                static constexpr float kSteps[7] = { 160.0f, 120.0f, 88.0f, 64.0f, 44.0f, 28.0f, 16.0f };
+                for (float stepM : kSteps) {
+                    if (stepM >= distM) continue;
+                    const float t = stepM / distM;
+                    const float probe[3] = { rcStart[0] + vx * t, rcStart[1] + vy * t, rcStart[2] + vz * t };
+                    if (dtStatusSucceed(g_navQuery->findNearestPoly(probe, ext, &flt, &goalRef, nearestGoal)) && goalRef != 0) {
+                        const float nextM = std::min(distM, stepM + kTileSizeM);
+                        const float nextT = nextM / distM;
+                        const float nextProbe[3] = { rcStart[0] + vx * nextT, rcStart[1] + vy * nextT, rcStart[2] + vz * nextT };
+                        int ntx = 0, nty = 0;
+                        WorldToTile(RC2UE(nextProbe), ntx, nty);
+                        QueueTileIfMissing(ntx, nty, ueStart.Z * 0.01f, 0.5f);
+                        break;
+                    }
+                }
+            }
+        }
+        if (goalRef == 0) return 0;
+
+        constexpr int kMaxPathPolys = 512;
+        dtPolyRef pathPolys[kMaxPathPolys]{};
+        int pathCount = 0;
+        if (dtStatusFailed(g_navQuery->findPath(startRef, goalRef, nearestStart, nearestGoal,
+                                                &flt, pathPolys, &pathCount, kMaxPathPolys)) ||
+            pathCount <= 0) {
+            return 0;
+        }
+
+        float endPos[3]{ nearestGoal[0], nearestGoal[1], nearestGoal[2] };
+        if (pathPolys[pathCount - 1] != goalRef) {
+            bool overPoly = false;
+            g_navQuery->closestPointOnPoly(pathPolys[pathCount - 1], nearestGoal, endPos, &overPoly);
+        }
+
+        constexpr int kMaxStraightCap = 128;
+        const int straightCap = std::min(maxWaypoints, kMaxStraightCap);
+        float straightPts[kMaxStraightCap * 3]{};
+        int straightCount = 0;
+        if (dtStatusFailed(g_navQuery->findStraightPath(nearestStart, endPos,
+                                                        pathPolys, pathCount,
+                                                        straightPts, nullptr, nullptr,
+                                                        &straightCount, straightCap, 0)) ||
+            straightCount <= 0) {
+            return 0;
+        }
+
+        const int outCount = std::min(straightCount, maxWaypoints);
+        for (int i = 0; i < outCount; ++i) {
+            outWaypoints[i] = RC2UE(&straightPts[i * 3]);
+        }
+        return outCount;
+    };
+
+    const int strictPts = solveWithFilter(tankFilter);
+    if (strictPts >= 2) return strictPts;
+    return solveWithFilter(fallbackFilter);
 }
 
 int SampleTacticalPoints(const Vec3& ueCenter, float minRadiusCm, float maxRadiusCm,

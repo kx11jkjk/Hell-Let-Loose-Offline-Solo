@@ -17,6 +17,7 @@
 // =============================================================================
 
 #include "ai_engine.h"
+#include "binary_profile.h"
 #include "ai_perf.h"
 #include "ai_significance.h"
 #include "ai_spatial_grid.h"
@@ -57,6 +58,7 @@ constexpr uintptr_t kRva_LineTrace             = 0x024096B0; // UWorld::LineTrac
 constexpr uintptr_t kRva_DefaultRespParam      = 0x0472C160; // FCollisionResponseParams::DefaultResponseParam
 constexpr uintptr_t kRva_WeapStartFire         = 0x00E558B0; // AShooterWeapon::ServerStartFire_Impl
 constexpr uintptr_t kRva_WeapStopFire          = 0x00E56130; // AShooterWeapon::ServerStopFire_Impl
+constexpr uintptr_t kRva_WeapMeleeHitNotify    = 0x00E67CA0; // AShooterWeapon_Melee::OnMeleeAttackHitNotifyTriggered (Epic 0x00E67330)
 constexpr uintptr_t kRva_WeapHandleFiring      = 0x00E4C380; // AShooterWeapon::HandleFiring
 constexpr uintptr_t kRva_WeapHasAmmo           = 0x00E4C820; // AShooterWeapon::HasAmmo
 constexpr uintptr_t kRva_WeapGetAmmoInClip     = 0x00E4AAD0; // AShooterWeapon::GetCurrentAmmoInClip
@@ -82,6 +84,7 @@ constexpr uint8_t kSig_StartVault[]      = { 0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41,
 constexpr uint8_t kSig_LineTrace[]       = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x56, 0x57, 0x41, 0x56, 0x48 };
 constexpr uint8_t kSig_WeapStartFire[]   = { 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x0F, 0xB6, 0xF2 };
 constexpr uint8_t kSig_WeapStopFire[]    = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x80 };
+constexpr uint8_t kSig_WeapMeleeHitNotify[] = { 0x4C, 0x8B, 0xDC, 0x55, 0x49, 0x8D, 0xAB, 0x38, 0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xC0, 0x01 };
 constexpr uint8_t kSig_WeapHandleFiring[]= { 0x40, 0x55, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB1, 0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0x48 };
 constexpr uint8_t kSig_WeapHasAmmo[]     = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x8B, 0x89, 0xD0, 0x03, 0x00, 0x00, 0x8B };
 constexpr uint8_t kSig_WeapGetAmmo[]     = { 0x48, 0x83, 0xEC, 0x28, 0xF6, 0x81, 0xD0, 0x03, 0x00, 0x00, 0x01, 0x74, 0x13, 0xE8, 0x4E, 0xFF };
@@ -288,6 +291,7 @@ FnLineTrace      g_fnLineTrace     = nullptr;
 const void*      g_defaultResp     = nullptr;
 FnWeapStartFire  g_fnWeapStartFire = nullptr;
 FnWeapStopFire   g_fnWeapStopFire  = nullptr;
+FnWeapVoid       g_fnWeapMeleeHitNotify = nullptr;
 FnWeapVoid       g_fnWeapHandleFiring = nullptr;
 FnWeapGetAmmo    g_fnWeapGetAmmo   = nullptr;
 FnWeakObjGet     g_fnWeakObjGet    = nullptr;
@@ -366,8 +370,119 @@ float RandSigned() { return Rand01() * 2.0f - 1.0f; }
 // ---------------------------------------------------------------------------
 // Safe UObject & Math Helpers
 // ---------------------------------------------------------------------------
-bool CheckSig(uintptr_t rva, const uint8_t* sig, size_t len) {
-    return std::memcmp(reinterpret_cast<const void*>(g_base + rva), sig, len) == 0;
+// Verified Steam -> Epic RVA & signature tables (binary-audited against HLLEpicGamesStore-Win64-Shipping.exe)
+struct RvaPair { uintptr_t steam; uintptr_t epic; };
+constexpr RvaPair kEpicRvaMap[] = {
+    { 0x009EF880u, 0x009EF890u },
+    { 0x00B78770u, 0x00B793F0u },
+    { 0x00B78960u, 0x00B795E0u },
+    { 0x00BB12E0u, 0x00BB1F60u },
+    { 0x00BB2C60u, 0x00BB38E0u },
+    { 0x00BCAED0u, 0x00BCBB50u },
+    { 0x00BDD930u, 0x00BDE5B0u },
+    { 0x00BE9410u, 0x00BEA090u },
+    { 0x00BE9760u, 0x00BEA3E0u },
+    { 0x00BE9C80u, 0x00BEA900u },
+    { 0x00BF9CD0u, 0x00BFA950u },
+    { 0x00BFAC50u, 0x00BFB8D0u },
+    { 0x00BFB320u, 0x00BFBFA0u },
+    { 0x00E46FE0u, 0x00E46670u },
+    { 0x00E47110u, 0x00E467A0u },
+    { 0x00E4AA30u, 0x00E4A0C0u },
+    { 0x00E4AAD0u, 0x00E4A160u },
+    { 0x00E4BB00u, 0x00E4B190u },
+    { 0x00E4C380u, 0x00E4BA10u },
+    { 0x00E4C820u, 0x00E4BEB0u },
+    { 0x00E4D3F0u, 0x00E4CA80u },
+    { 0x00E558B0u, 0x00E54F40u },
+    { 0x00E55D60u, 0x00E553F0u },
+    { 0x00E56130u, 0x00E557C0u },
+    { 0x00E5FE20u, 0x00E5F4B0u },
+    { 0x00E67CA0u, 0x00E67330u },
+    { 0x00EC4D40u, 0x00EC4280u },
+    { 0x00EC5290u, 0x00EC47D0u },
+    { 0x00EC54B0u, 0x00EC49F0u },
+    { 0x00ED9790u, 0x00ED8CD0u },
+    { 0x00EF4220u, 0x00EF3760u },
+    { 0x00F4F830u, 0x00F4EBE0u },
+    { 0x00F51CF0u, 0x00F510A0u },
+    { 0x00F746B0u, 0x00F73A60u },
+    { 0x00F774E0u, 0x00F76890u },
+    { 0x00F7AD00u, 0x00F7A0B0u },
+    { 0x00F7CF70u, 0x00F7C320u },
+    { 0x00F7EB10u, 0x00F7DEC0u },
+    { 0x00F828D0u, 0x00F81C80u },
+    { 0x00F83130u, 0x00F824E0u },
+    { 0x012D4130u, 0x012D3530u },
+    { 0x022F8D90u, 0x022F8100u },
+    { 0x023021A0u, 0x02301510u },
+    { 0x02303350u, 0x023026C0u },
+    { 0x0230BA80u, 0x0230ADF0u },
+    { 0x024096B0u, 0x02408A20u },
+    { 0x024387E0u, 0x02437B50u },
+    { 0x02457A30u, 0x02456DA0u },
+    { 0x02466A30u, 0x02465DA0u },
+    { 0x024B3330u, 0x024B26A0u },
+    { 0x02761FF0u, 0x02761330u },
+    { 0x02AE9140u, 0x02AE8480u },
+    { 0x033568A8u, 0x033558C8u },
+    { 0x045E3730u, 0x045E2570u },
+    { 0x045E3740u, 0x045E2580u },
+    { 0x0460F740u, 0x0460E580u },
+    { 0x0460F754u, 0x0460E594u },
+    { 0x0472C160u, 0x0472AFA0u },
+};
+
+struct EpicSigOverride { uintptr_t epicRva; uint8_t len; uint8_t bytes[40]; };
+constexpr EpicSigOverride kEpicSigOverrides[] = {
+    { 0x00EC4280u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xD7, 0x85, 0x60 } },
+    { 0x00EC47D0u, 16, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x15, 0xFF, 0x7F, 0x60 } },
+    { 0x00EC49F0u, 16, { 0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0xCA, 0xDC, 0x5C, 0x03, 0x48, 0x33 } },
+    { 0x00ED8CD0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0x4E, 0x5F } },
+    { 0x00EF3760u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x2F, 0xC8, 0x5D } },
+    { 0x00F4EBE0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDF, 0x9E, 0x58 } },
+    { 0x00F76890u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x6F, 0x53, 0x56 } },
+    { 0x00F7C320u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xC7, 0x00, 0x56 } },
+    { 0x00F7DEC0u, 16, { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0xBD, 0xE8, 0x55, 0x03, 0x48, 0x85, 0xC0, 0x75, 0x1A } },
+    { 0x00F81C80u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xFF, 0xB2, 0x55 } },
+    { 0x00F824E0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x87, 0xAC, 0x55 } },
+    { 0x02AE8480u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x17, 0x50, 0xC7 } },
+};
+
+HLLBuild::Target g_buildTarget = HLLBuild::Target::Unknown;
+
+uintptr_t ResolveRva(uintptr_t steamRva) {
+    if (g_buildTarget == HLLBuild::Target::Steam) return steamRva;
+    if (g_buildTarget != HLLBuild::Target::Epic)  return 0;
+    size_t lo = 0;
+    size_t hi = sizeof(kEpicRvaMap) / sizeof(kEpicRvaMap[0]);
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (kEpicRvaMap[mid].steam < steamRva) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < sizeof(kEpicRvaMap) / sizeof(kEpicRvaMap[0]) && kEpicRvaMap[lo].steam == steamRva) {
+        return kEpicRvaMap[lo].epic;
+    }
+    return 0; // Fail-closed: never silently apply a Steam RVA on Epic
+}
+
+const uint8_t* LookupEpicSigBytes(uintptr_t epicRva, size_t len) {
+    for (size_t i = 0; i < sizeof(kEpicSigOverrides) / sizeof(kEpicSigOverrides[0]); ++i) {
+        if (kEpicSigOverrides[i].epicRva == epicRva && kEpicSigOverrides[i].len == len) {
+            return kEpicSigOverrides[i].bytes;
+        }
+    }
+    return nullptr;
+}
+
+bool CheckSig(uintptr_t steamRva, const uint8_t* sig, size_t len) {
+    const uintptr_t rva = ResolveRva(steamRva);
+    if (rva == 0) return false;
+    const uint8_t* expected = (g_buildTarget == HLLBuild::Target::Epic)
+        ? LookupEpicSigBytes(rva, len) : nullptr;
+    if (!expected) expected = sig;
+    return std::memcmp(reinterpret_cast<const void*>(g_base + rva), expected, len) == 0;
 }
 
 bool IsValidUObject(const void* obj) {
@@ -375,9 +490,9 @@ bool IsValidUObject(const void* obj) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(obj);
     if (addr < 0x10000ULL || (addr & 0x7ULL) != 0) return false;
     const int32_t idx = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(obj) + 0x0C);
-    const int32_t total = *reinterpret_cast<const int32_t*>(g_base + kRva_GUObjectCount);
+    const int32_t total = *reinterpret_cast<const int32_t*>(g_base + ResolveRva(kRva_GUObjectCount));
     if (idx < 0 || idx >= total) return false;
-    auto** chunks = *reinterpret_cast<uint8_t***>(g_base + kRva_GUObjectArray);
+    auto** chunks = *reinterpret_cast<uint8_t***>(g_base + ResolveRva(kRva_GUObjectArray));
     if (!chunks) return false;
     uint8_t* chunk = chunks[idx >> 16];
     if (!chunk) return false;
@@ -410,10 +525,10 @@ bool IsA(const void* obj, const void* targetClass) {
 bool ReadFNameByIdx(uint32_t cmpIdx, char* outBuf, size_t bufSize) {
     if (!outBuf || bufSize < 4) return false;
     outBuf[0] = '\0';
-    if (*reinterpret_cast<const uint8_t*>(g_base + kRva_bNamePoolInitialized) == 0) return false;
+    if (*reinterpret_cast<const uint8_t*>(g_base + ResolveRva(kRva_bNamePoolInitialized)) == 0) return false;
     const uint32_t blockIdx = cmpIdx >> 16;
     const uint32_t byteOff  = (cmpIdx & 0xFFFFu) * 2u;
-    const auto* pool = reinterpret_cast<const uint8_t*>(g_base + kRva_NamePoolData);
+    const auto* pool = reinterpret_cast<const uint8_t*>(g_base + ResolveRva(kRva_NamePoolData));
     const uint32_t curBlock = *reinterpret_cast<const uint32_t*>(pool + 0x08);
     if (blockIdx > curBlock || blockIdx >= 8192u) return false;
     const uint8_t* blk = *reinterpret_cast<const uint8_t* const*>(pool + 0x10 + blockIdx * sizeof(void*));
@@ -552,6 +667,30 @@ bool NavWorldTraceCallback(void* world, const HLLNav::Vec3& start, const HLLNav:
     return outHit.blocking;
 }
 
+bool NavVehicleTraceCallback(void* world, const HLLNav::Vec3& start, const HLLNav::Vec3& end, HLLNav::TraceHit& outHit) {
+    FHitResult_UE425 hit{};
+    const FVector s{ start.X, start.Y, start.Z };
+    const FVector e{ end.X, end.Y, end.Z };
+    void* charClass = g_fnCharClass ? g_fnCharClass() : nullptr;
+    const void* ign[4] = { nullptr, nullptr, nullptr, nullptr };
+    int nIgn = 0;
+    bool ok = false;
+    // Trace on ECC_Vehicle (6): catches Normandy hedgerows/bocage & vehicle-blockers invisible to ECC_Pawn!
+    for (int pass = 0; pass < 4; ++pass) {
+        ok = LineTrace(world, s, e, 6 /*ECC_Vehicle*/, ign[0], ign[1], hit, ign[2], ign[3]);
+        if (!ok || (hit.Flags & 1u) == 0 || !charClass || !g_fnWeakObjGet) break;
+        void* hitAct = g_fnWeakObjGet(&hit.ActorWeak);
+        if (!IsValidUObject(hitAct) || !IsA(hitAct, charClass) || nIgn >= 4) break;
+        ign[nIgn++] = hitAct;
+    }
+    outHit.blocking         = ok && ((hit.Flags & 1u) != 0);
+    outHit.startPenetrating = (hit.Flags & 2u) != 0;
+    outHit.impactPoint      = { hit.ImpactPoint.X, hit.ImpactPoint.Y, hit.ImpactPoint.Z };
+    outHit.impactNormal     = { hit.ImpactNormal.X, hit.ImpactNormal.Y, hit.ImpactNormal.Z };
+    outHit.distance         = hit.Distance;
+    return outHit.blocking;
+}
+
 // ---------------------------------------------------------------------------
 // Unified Single-Player Tactical Director (Warfare + Offensive + Skirmish)
 // ---------------------------------------------------------------------------
@@ -559,6 +698,7 @@ struct SectorInfo {
     uint8_t index = 0;
     uint8_t team = 0;       // 0=Neutral, 1=Axis, 2=Allies
     uint8_t order = 0;
+    int     row = -1;
     bool    inPlay = false;
     bool    unlocked = false;
     bool    canAxis = false;
@@ -567,6 +707,9 @@ struct SectorInfo {
     float   powerAllies = 0.0f;
     float   progAxis = 0.0f;
     float   progAllies = 0.0f;
+    float   gridCenterX = 0.0f;
+    float   gridCenterY = 0.0f;
+    bool    hasGridCenter = false;
     FVector pos{};
 };
 
@@ -584,6 +727,7 @@ enum class SquadTask : uint8_t {
     DefCounterPush = 8,
     DefDisperse    = 9,
     AtkConsolidate = 10,
+    AtkInfiltrate  = 11, // Deep red-zone / flank infiltration squad that triggers auto flank GR on arrival
 };
 
 struct DefPerimSector {
@@ -591,19 +735,31 @@ struct DefPerimSector {
     float radiusCm;    // outward distance from strongpoint center
 };
 
-// Wide 360-degree enemy-approach-weighted perimeter fan for outer defending squads (defIdx >= 1):
-// All 9 outer anchors (58..118m) + DefCore SL rear rim (180 deg, 42m) are >= 67m pairwise apart,
-// spreading defending squads & Squad Leaders around all sides for well-dispersed forward/flank OPs!
-static constexpr DefPerimSector kDefPerimFan[9] = {
-    { -0.6807f,  5800.0f }, // 0: Front-Left       (-39 deg,  58m) -> (+45.1m, -36.5m)
-    {  0.6807f,  5800.0f }, // 1: Front-Right      (+39 deg,  58m) -> (+45.1m, +36.5m)
-    { -1.7104f,  8400.0f }, // 2: Left-Flank       (-98 deg,  84m) -> (-11.7m, -83.2m)
-    {  1.7104f,  8400.0f }, // 3: Right-Flank      (+98 deg,  84m) -> (-11.7m, +83.2m)
-    {  0.0000f, 11400.0f }, // 4: Forward-Center   (  0 deg, 114m) -> (+114.0m,  0.0m)
-    { -2.4435f, 10200.0f }, // 5: Rear-Left Flank  (-140 deg, 102m) -> (-78.1m, -65.6m)
-    {  2.4435f, 10200.0f }, // 6: Rear-Right Flank (+140 deg, 102m) -> (-78.1m, +65.6m)
-    { -1.0472f, 11800.0f }, // 7: Deep Front-Left  (-60 deg, 118m) -> (+59.0m, -102.2m)
-    {  1.0472f, 11800.0f }, // 8: Deep Front-Right (+60 deg, 118m) -> (+59.0m, +102.2m)
+// Wide dual-ring 360-degree enemy-approach-weighted perimeter fan for outer defending squads (defIdx >= 1):
+// Slots 0..8 (58..118m) preserve >=67m pairwise spacing + DefCore SL rear rim; slots 9..17 (122..152m) extend
+// into a deep outer screen ring for large 10..18-squad armies without wrapping onto occupied anchors!
+static constexpr int kDefPerimFanCount = 18;
+static constexpr DefPerimSector kDefPerimFan[kDefPerimFanCount] = {
+    // Primary ring (58..118m, >=67m pairwise apart!)
+    { -0.6807f,  5800.0f }, //  0: Front-Left             (-39 deg,  58m)
+    {  0.6807f,  5800.0f }, //  1: Front-Right            (+39 deg,  58m)
+    { -1.7104f,  8400.0f }, //  2: Left-Flank             (-98 deg,  84m)
+    {  1.7104f,  8400.0f }, //  3: Right-Flank            (+98 deg,  84m)
+    {  0.0000f, 11400.0f }, //  4: Forward-Center         (  0 deg, 114m)
+    { -2.4435f, 10200.0f }, //  5: Rear-Left Flank        (-140 deg, 102m)
+    {  2.4435f, 10200.0f }, //  6: Rear-Right Flank       (+140 deg, 102m)
+    { -1.0472f, 11800.0f }, //  7: Deep Front-Left        (-60 deg, 118m)
+    {  1.0472f, 11800.0f }, //  8: Deep Front-Right       (+60 deg, 118m)
+    // Extended outer deep screen ring (122..152m) for large armies (defIdx >= 10)
+    { -0.3491f, 14600.0f }, //  9: Far Front-Left         (-20 deg, 146m)
+    {  0.3491f, 14600.0f }, // 10: Far Front-Right        (+20 deg, 146m)
+    { -1.3963f, 14800.0f }, // 11: Far Deep Left          (-80 deg, 148m)
+    {  1.3963f, 14800.0f }, // 12: Far Deep Right         (+80 deg, 148m)
+    { -2.0944f, 14200.0f }, // 13: Far Rear-Left          (-120 deg, 142m)
+    {  2.0944f, 14200.0f }, // 14: Far Rear-Right         (+120 deg, 142m)
+    {  3.1416f, 13200.0f }, // 15: Deep Rear Screen       (180 deg, 132m)
+    { -0.8727f, 15200.0f }, // 16: Outer Wing-Left        (-50 deg, 152m)
+    {  0.8727f, 15200.0f }, // 17: Outer Wing-Right       (+50 deg, 152m)
 };
 
 // Post-capture attacker consolidation ring (20..90m around just-captured strongpoint facing next objective)
@@ -809,12 +965,25 @@ struct TeamDirector {
     int     lastFlankGrSign       = 0;
     std::array<FVector, 6> initAtkGrs{};
     int     initAtkGrCount        = 0;
+    // Infiltration Squad -> Auto Red-Zone Flank GR tracking (idx 0 = Left -1, idx 1 = Right +1)
+    float   infilHoldSec[2]           = { 0.0f, 0.0f };
+    float   infilSideCooldownUntil[2] = { 0.0f, 0.0f };
+    bool    hasFlankGrSide[2]         = { false, false };
+    FVector flankGrSidePos[2]{};
     // R23 Item 3: Post-Capture Attacker Consolidation Grace + Post-Loss Defender Rapid Setup Phase
     float   consolidateUntil      = 0.0f;
     float   consolidateHoldUntil  = 0.0f;
     FVector consolidatePos{};
     uint8_t consolidateSector     = 255;
     float   defSetupUntil         = 0.0f;
+    // Req 4a: Strongpoint Defender Black-Circle GR Auto-Rebuild Tracker
+    DefGrRespawnTracker defGrRespawn{};
+};
+
+struct RawSectorTile {
+    int   row = -1;
+    float x   = 0.0f;
+    float y   = 0.0f;
 };
 
 struct DirectorState {
@@ -825,6 +994,7 @@ struct DirectorState {
     TeamDirector teams[3]{}; // 1=Axis, 2=Allies
     float nextUpdate = 0.0f;
     std::vector<SectorInfo> sectors;
+    std::vector<RawSectorTile> allTiles;
     std::unordered_map<uint64_t, SquadState> squads; // key = (team << 32) | platoonIdx
     std::array<AirStrikeNotice, 4> airStrikes{};
     int airStrikeHead = 0;
@@ -832,6 +1002,8 @@ struct DirectorState {
 };
 
 DirectorState g_dir;
+InfantryFireRequest g_infFireReq[3]{};
+TankAtHelpRequest   g_tankAtReq[3]{};
 
 bool IsPointInStrikeBox(const FVector& pt, const AirStrikeNotice& n, float padCm) {
     const float dx = pt.X - n.centerX;
@@ -929,6 +1101,7 @@ enum class LocoState : uint8_t {
     VaultOrClimb = 1, // Committed native TryNativeVault alignment & execution
     SlopeDetour  = 2, // Slope-aware corridor scan + committed contour around vertical obstacles
     LaneEscape   = 3, // Sustained stall (>=3.5s) or partial-island dead-end recovery + lane feedback
+    DropDown     = 4, // Intentional controlled step-off / steep downhill descent (never yanked back up!)
 };
 
 enum class WeaponClass : uint8_t {
@@ -1071,12 +1244,16 @@ struct BotRuntime {
     float        partialEndSec     = 0.0f;
     float        laneBlockReportAt = -99.0f;
     bool         vaultFromOffMesh  = false;
+    bool         vaultDeepLink     = false;
     bool         hasVaultNormal    = false;
     FVector      vaultObsNormal{};
     HLLNav::Vec3 vaultObsPos{};
     float        vaultObsNormalZ   = 0.0f;
     float        vaultStandRetryAt = 0.0f;
     int          offMeshFailCount  = 0;
+    float        laneEscapeStepACooldownAt = 0.0f;
+    FVector      netAnchorPos{};
+    float        netAnchorAt       = -1.0f;
     bool         navFailCounted    = false;
     float        fallingSince      = -1.0f;
     float        swimmingSince     = -1.0f;
@@ -1214,6 +1391,11 @@ struct BotRuntime {
     float   drySwapUntil       = 0.0f;
     bool    meleeCharging      = false;
     float   nextMeleeSwingAt   = 0.0f;
+    bool    zombieMeleeHitPending = false;
+    float   zombieMeleeHitAt      = 0.0f;
+    void*   zombieMeleeTarget     = nullptr;
+    float   zombieWanderAt        = 0.0f;
+    float   zombieWanderAngle     = 0.0f;
 
     // Squad Contact Drill & Full-Auto 4-Tier Suppression state
     float   sqReactAt          = -99.0f;
@@ -1304,6 +1486,17 @@ bool  g_humanFiring  = false;
 bool  g_botCdoMeshFixed = false;
 FVector g_cachedHumanPos{};
 bool    g_hasCachedHumanPos = false;
+std::vector<FVector> g_cachedHumanPositions;
+
+bool IsNearAnyHuman(const FVector& pos, float radiusCm) {
+    if (!g_cachedHumanPositions.empty()) {
+        for (const auto& hp : g_cachedHumanPositions) {
+            if (Dist2D(pos, hp) < radiusCm) return true;
+        }
+        return false;
+    }
+    return g_hasCachedHumanPos && (Dist2D(pos, g_cachedHumanPos) < radiusCm);
+}
 float   g_cachedHumanCamFwdX = 1.0f;
 float   g_cachedHumanCamFwdY = 0.0f;
 SpatialGrid g_spatialGrid{};
@@ -1382,6 +1575,10 @@ std::unordered_map<const void*, uint8_t> g_weaponRoleTagCache; // 0=other, 1=mg,
 wchar_t  g_flankGrReqPath[MAX_PATH] = {};
 uint32_t g_flankGrReqSeq            = 0;
 
+// Req 4a: Defender Strongpoint GR Auto-Rebuild IPC (def_gr_respawn_req.txt)
+wchar_t  g_defGrRespawnReqPath[MAX_PATH] = {};
+uint32_t g_defGrRespawnReqSeq            = 0;
+
 void InitFlankGrReqPath() {
     if (g_flankGrReqPath[0] != L'\0') return;
     HMODULE hMod = nullptr;
@@ -1398,11 +1595,14 @@ void InitFlankGrReqPath() {
                 *slash2 = L'\0';
             }
             std::swprintf(g_flankGrReqPath, MAX_PATH, L"%ls\\flank_gr_req.txt", dllPath);
+            std::swprintf(g_defGrRespawnReqPath, MAX_PATH, L"%ls\\def_gr_respawn_req.txt", dllPath);
             return;
         }
     }
     std::swprintf(g_flankGrReqPath, MAX_PATH,
                   L"F:\\Hell Let Loose\\HLL\\Binaries\\Win64\\ue4ss\\Mods\\HLLBotFix\\flank_gr_req.txt");
+    std::swprintf(g_defGrRespawnReqPath, MAX_PATH,
+                  L"F:\\Hell Let Loose\\HLL\\Binaries\\Win64\\ue4ss\\Mods\\HLLBotFix\\def_gr_respawn_req.txt");
 }
 
 void ClearFlankGrReqFile() {
@@ -1412,18 +1612,67 @@ void ClearFlankGrReqFile() {
     }
 }
 
-bool WriteFlankGrReqFile(uint32_t seq, uint8_t team, uint8_t sectorKey, int flankSign,
-                         const FVector& goal, float appX, float appY) {
+void ClearDefGrRespawnReqFile() {
     InitFlankGrReqPath();
-    if (g_flankGrReqPath[0] == L'\0') return false;
-    char buf[256];
-    const int n = std::snprintf(buf, sizeof(buf), "%u|%u|%d|%d|%.1f|%.1f|%.1f|%.4f|%.4f\n",
+    if (g_defGrRespawnReqPath[0] != L'\0') {
+        DeleteFileW(g_defGrRespawnReqPath);
+    }
+}
+
+bool WriteDefGrRespawnReqFile(uint32_t seq, uint8_t team, uint8_t sectorKey, const FVector& goal) {
+    InitFlankGrReqPath();
+    if (g_defGrRespawnReqPath[0] == L'\0') return false;
+    char buf[192];
+    const int n = std::snprintf(buf, sizeof(buf), "%u|%u|%d|%.1f|%.1f|%.1f\n",
                                 seq,
                                 static_cast<unsigned>(team),
                                 static_cast<int>(sectorKey),
-                                flankSign,
-                                goal.X, goal.Y, goal.Z,
-                                appX, appY);
+                                goal.X, goal.Y, goal.Z);
+    if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return false;
+
+    wchar_t tmpPath[MAX_PATH] = {};
+    std::swprintf(tmpPath, MAX_PATH, L"%ls.tmp", g_defGrRespawnReqPath);
+    HANDLE h = CreateFileW(tmpPath, GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    const BOOL ok = WriteFile(h, buf, static_cast<DWORD>(n), &wr, nullptr);
+    CloseHandle(h);
+    if (ok && wr == static_cast<DWORD>(n)) {
+        if (MoveFileExW(tmpPath, g_defGrRespawnReqPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+    }
+    DeleteFileW(tmpPath);
+    return false;
+}
+
+bool WriteFlankGrReqFile(uint32_t seq, uint8_t team, uint8_t sectorKey, int flankSign,
+                         const FVector& goal, float appX, float appY,
+                         const char* modeTag = nullptr, const FVector* customAnchor = nullptr) {
+    InitFlankGrReqPath();
+    if (g_flankGrReqPath[0] == L'\0') return false;
+    char buf[320];
+    int n = 0;
+    if (modeTag && modeTag[0] && customAnchor) {
+        n = std::snprintf(buf, sizeof(buf), "%u|%u|%d|%d|%.1f|%.1f|%.1f|%.4f|%.4f|%s|%.1f|%.1f|%.1f\n",
+                          seq,
+                          static_cast<unsigned>(team),
+                          static_cast<int>(sectorKey),
+                          flankSign,
+                          goal.X, goal.Y, goal.Z,
+                          appX, appY,
+                          modeTag,
+                          customAnchor->X, customAnchor->Y, customAnchor->Z);
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "%u|%u|%d|%d|%.1f|%.1f|%.1f|%.4f|%.4f\n",
+                          seq,
+                          static_cast<unsigned>(team),
+                          static_cast<int>(sectorKey),
+                          flankSign,
+                          goal.X, goal.Y, goal.Z,
+                          appX, appY);
+    }
     if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return false;
 
     wchar_t tmpPath[MAX_PATH] = {};
@@ -1534,7 +1783,7 @@ void UpdateActiveGarrisons(void* gameState, float now) {
     const auto* gs = reinterpret_cast<const uint8_t*>(gameState);
     void* const* spData = *reinterpret_cast<void* const* const*>(gs + 0x410); // AShooterGameState::RegisteredSpawns
     const int32_t spNum = *reinterpret_cast<const int32_t*>(gs + 0x418);
-    if (!spData || spNum <= 0 || spNum > 512) return;
+    if (!spData || spNum <= 0 || spNum > 4096) return;
     for (int32_t i = 0; i < spNum; ++i) {
         void* sp = spData[i];
         if (!IsGarrisonActor(sp)) continue;
@@ -1544,6 +1793,139 @@ void UpdateActiveGarrisons(void* gameState, float now) {
         if (!GetActorLocation(sp, pos)) continue;
         g_activeGarrisons.push_back({ pos, team });
     }
+}
+
+struct EnemyGrIntelEntry {
+    FVector pos{};
+    bool    valid      = false;
+    bool    confirmed  = false; // directly spotted within <=42m LOS (or <=18m proximity)
+    bool    suspected  = false; // inferred from >=5 enemy sightings inside 65m within 40s
+    float   lastSeenAt = -999.0f;
+    std::array<float, 8> sightingTimes{};
+    int     sightingHead = 0;
+};
+constexpr int kMaxEnemyGrIntel = 16;
+std::array<EnemyGrIntelEntry, kMaxEnemyGrIntel> g_enemyGrIntel[3]{}; // indexed by observer team (1=Axis, 2=Allies)
+
+void RecordEnemySightingForGrIntel(uint8_t observerTeam, const FVector& enemyPos, float now) {
+    if (observerTeam != 1 && observerTeam != 2) return;
+    const uint8_t enemyTeam = static_cast<uint8_t>(3 - observerTeam);
+    auto& table = g_enemyGrIntel[observerTeam];
+    for (const auto& gr : g_activeGarrisons) {
+        if (gr.team != enemyTeam) continue;
+        if (Dist2D(enemyPos, gr.pos) > 6500.0f) continue; // 65m spawn-stream radius
+        EnemyGrIntelEntry* slot = nullptr;
+        for (auto& e : table) {
+            if (e.valid && Dist2D(e.pos, gr.pos) < 1200.0f) { slot = &e; break; }
+        }
+        if (!slot) {
+            for (auto& e : table) {
+                if (!e.valid || (now - e.lastSeenAt) > 90.0f) { slot = &e; break; }
+            }
+            if (!slot) slot = &table[0];
+            *slot = EnemyGrIntelEntry{};
+            slot->valid = true;
+            slot->pos   = gr.pos;
+        }
+        slot->pos = gr.pos;
+        // Deduplicate rapid multi-bot sightings (<0.8s) so 5 bots seeing 1 enemy doesn't instantly confirm
+        const int prevIdx = (slot->sightingHead + 7) & 7;
+        if (slot->sightingTimes[prevIdx] > 0.0f && (now - slot->sightingTimes[prevIdx]) < 0.8f) {
+            continue;
+        }
+        slot->sightingTimes[slot->sightingHead] = now;
+        slot->sightingHead = (slot->sightingHead + 1) & 7;
+        int recentCnt = 0;
+        for (float ts : slot->sightingTimes) {
+            if (ts > 0.0f && (now - ts) >= 0.0f && (now - ts) <= 40.0f) recentCnt++;
+        }
+        if (recentCnt >= 5) {
+            slot->suspected  = true;
+            slot->lastSeenAt = now;
+        }
+    }
+}
+
+[[maybe_unused]] void RefreshEnemyGrIntel(void* world, const std::vector<LivingActor>& actors, float now) {
+    for (uint8_t team = 1; team <= 2; ++team) {
+        const uint8_t enemyTeam = static_cast<uint8_t>(3 - team);
+        auto& table = g_enemyGrIntel[team];
+
+        // Expire entries older than 90s or whose underlying enemy garrison was destroyed
+        for (auto& e : table) {
+            if (!e.valid) continue;
+            bool stillAlive = false;
+            for (const auto& gr : g_activeGarrisons) {
+                if (gr.team == enemyTeam && Dist2D(gr.pos, e.pos) < 1200.0f) {
+                    e.pos = gr.pos;
+                    stillAlive = true;
+                    break;
+                }
+            }
+            if (!stillAlive || ((e.confirmed || e.suspected) && (now - e.lastSeenAt) > 90.0f)) {
+                e = EnemyGrIntelEntry{};
+            }
+        }
+
+        // Visual LOS confirmation: check living friendlies within 42m of each enemy GR (cap 4 traces/team/sec)
+        int losTracesLeft = 4;
+        for (const auto& gr : g_activeGarrisons) {
+            if (gr.team != enemyTeam) continue;
+            bool spottedNow = false;
+            const LivingActor* bestObs = nullptr;
+            float bestObsD = 4201.0f;
+            for (const auto& a : actors) {
+                if (a.team != team || a.health <= 0.0f) continue;
+                if (std::fabs(a.pos.Z - gr.pos.Z) > 1200.0f) continue;
+                const float d = Dist2D(a.pos, gr.pos);
+                if (d <= 1800.0f) {
+                    spottedNow = true; // <=18m close proximity auto-spot (radio noise / direct view)
+                    break;
+                }
+                if (d < bestObsD) {
+                    bestObsD = d;
+                    bestObs  = &a;
+                }
+            }
+            if (!spottedNow && bestObs && world && losTracesLeft > 0) {
+                losTracesLeft--;
+                FHitResult_UE425 hit{};
+                const FVector eye{ bestObs->pos.X, bestObs->pos.Y, bestObs->pos.Z + bestObs->hh * 0.72f };
+                const FVector grTop{ gr.pos.X, gr.pos.Y, gr.pos.Z + 105.0f };
+                if (!LineTrace(world, eye, grTop, 3 /*ECC_Visibility*/, bestObs->pawn, nullptr, hit, bestObs->weapon) ||
+                    (hit.Flags & 1u) == 0 || hit.Distance >= bestObsD - 280.0f) {
+                    spottedNow = true;
+                }
+            }
+            if (!spottedNow) continue;
+
+            EnemyGrIntelEntry* slot = nullptr;
+            for (auto& e : table) {
+                if (e.valid && Dist2D(e.pos, gr.pos) < 1200.0f) { slot = &e; break; }
+            }
+            if (!slot) {
+                for (auto& e : table) {
+                    if (!e.valid) { slot = &e; break; }
+                }
+                if (!slot) slot = &table[0];
+                *slot = EnemyGrIntelEntry{};
+                slot->valid = true;
+            }
+            slot->pos        = gr.pos;
+            slot->confirmed  = true;
+            slot->lastSeenAt = now;
+        }
+    }
+}
+
+[[maybe_unused]] bool IsEnemyGrKnown(uint8_t observerTeam, const FVector& grPos, float now) {
+    if (observerTeam != 1 && observerTeam != 2) return false;
+    for (const auto& e : g_enemyGrIntel[observerTeam]) {
+        if (!e.valid || (!e.confirmed && !e.suspected)) continue;
+        if ((now - e.lastSeenAt) > 90.0f) continue;
+        if (Dist2D(e.pos, grPos) < 1200.0f) return true;
+    }
+    return false;
 }
 
 bool FindNearbyEnemyGarrison(uint8_t team, const FVector& pos, float maxDistCm, FVector& outPos, float& outDist) {
@@ -1556,11 +1938,10 @@ bool FindNearbyEnemyGarrison(uint8_t team, const FVector& pos, float maxDistCm, 
         if (gr.team != enemyTeam) continue;
         if (std::fabs(gr.pos.Z - pos.Z) > maxDz) continue;
         const float d = Dist2D(pos, gr.pos);
-        if (d <= maxDistCm && d < bestD) {
-            bestD = d;
-            outPos = gr.pos;
-            found = true;
-        }
+        if (d > maxDistCm || d >= bestD) continue;
+        bestD = d;
+        outPos = gr.pos;
+        found = true;
     }
     if (found) outDist = bestD;
     return found;
@@ -2232,7 +2613,8 @@ bool IsMeleeWeapon(void* weapon) {
     void* weapCls = g_fnWeapClass();
     if (!weapCls || !IsA(weapon, weapCls)) return false;
     const auto* w = reinterpret_cast<const uint8_t*>(weapon);
-    if (*(w + 0x3D9) != 3u || *(w + 0x3E0) != 0u) return false; // ReloadMode==3 && AmmoPerClip==0
+    // Verified AShooterWeapon_Melee PostInitProperties (0x00E68CF0): ReloadMode(+0x3D9)=3, AmmoPerClip(+0x3E0)=1 (or 0)
+    if (*(w + 0x3D9) != 3u || *(w + 0x3E0) > 1u) return false;
     char nm[128]{};
     if (!ReadUObjectName(weapon, nm, sizeof(nm))) return false;
     return StrContainsCI(nm, "knife") || StrContainsCI(nm, "spade") ||
@@ -2934,17 +3316,26 @@ void ApplyBotRotation(const LivingActor& a, BotRuntime& br, float dt) {
     }
 
     const float hiDiff = GetHighDiffAlpha();
-    const bool activeAiming = (br.targetPawn != nullptr) || br.suppressingSmoke || br.mgSuppressing ||
-                              br.autoSuppressing || br.burstFollowThrough || br.atEngaging || br.squadContactAim;
+    const bool activelyShooting = br.firing || br.isTargeting || br.burstFollowThrough ||
+                                  br.atEngaging || br.mgSuppressing || br.autoSuppressing || br.suppressingSmoke;
+    const bool activeAiming = (br.targetPawn != nullptr) || activelyShooting || br.squadContactAim;
     const bool aiming = activeAiming || br.alertAdsScan;
     const FVector vel = GetMoveVelocity(a.moveComp);
     const float speed = std::hypot(vel.X, vel.Y);
-    const float travelYaw = (speed > 45.0f) ? std::atan2(vel.Y, vel.X) : br.bodyYaw;
+    // Use actual velocity direction when moving briskly; blend with br.smoothYaw during acceleration
+    // so pelvis & face immediately match intended forward heading with zero double-lag!
+    const float velYaw = (speed > 45.0f) ? std::atan2(vel.Y, vel.X) : br.bodyYaw;
+    const float travelYaw = (speed > 95.0f)
+        ? velYaw
+        : ((speed > 45.0f && br.hasSmoothYaw)
+            ? WrapAngleRad(velYaw + 0.35f * WrapAngleRad(br.smoothYaw - velYaw))
+            : velYaw);
     const bool fightingCloseThreat = !br.urgentRushing && (br.targetPawn != nullptr) && (br.targetDist < 3500.0f);
+    const bool tacticalCombatMove  = !br.isRunning && activelyShooting && (speed <= 145.0f);
 
-    // 1. Upper-body / Head / Rifle AimYaw (ControlRotation) leads turns and tracks threats naturally.
-    //    Item 8 Zero Moonwalk guard: NEVER sprint backward or run >120 cm/s while facing >95 deg (1.66 rad)
-    //    away from velocity!
+    // 1. Upper-body / Head / Rifle AimYaw (ControlRotation) + Pelvis / Legs BodyYaw (ActorRotation):
+    //    Whenever sprinting OR jogging/advancing (>135 cm/s without slow tactical ADS), BOTH legs and face
+    //    align tightly with movement direction so running movement and facing direction ALWAYS match!
     float aimGoal = br.desiredYaw;
     bool forceForwardAlign = false;
     if (speed > 45.0f) {
@@ -2953,42 +3344,47 @@ void ApplyBotRotation(const LivingActor& a, BotRuntime& br, float dt) {
         if (br.isRunning) {
             forceForwardAlign = true;
             aimGoal = travelYaw;
-        } else if (desiredVelDiff > 1.66f || curVelDiff > 1.66f) {
+        } else if (!activelyShooting && (speed > 125.0f || desiredVelDiff > 0.45f)) {
+            // Jogging / advancing without actively firing or ADS -> ALWAYS look straight where you run!
+            forceForwardAlign = true;
+            aimGoal = travelYaw;
+        } else if (speed > 145.0f) {
+            // Moving too fast to shoot sideways -> pull aim forward until bot decelerates into tactical walk
+            forceForwardAlign = true;
+            const float rel = WrapAngleRad(aimGoal - travelYaw);
+            aimGoal = WrapAngleRad(travelYaw + std::clamp(rel, -0.35f, 0.35f));
+        } else if (desiredVelDiff > 0.95f || curVelDiff > 0.95f) {
             if (!fightingCloseThreat) {
-                // Transiting/advancing while a contact/squadContactAim is behind/flank -> force forward look
                 forceForwardAlign = true;
                 aimGoal = travelYaw;
-            } else if (speed > 120.0f) {
-                // Braking from a jog to face a close threat behind us: clamp lead to +-85 deg until speed <= 120 cm/s
-                forceForwardAlign = true;
+            } else {
                 const float rel = WrapAngleRad(aimGoal - travelYaw);
-                aimGoal = WrapAngleRad(travelYaw + std::clamp(rel, -1.48f, 1.48f));
+                aimGoal = WrapAngleRad(travelYaw + std::clamp(rel, -0.84f, 0.84f));
             }
         }
     }
-    if (!aiming && !forceForwardAlign && speed > 65.0f && !br.isRunning) {
-        // While jogging out of combat, glance head/rifle subtly toward recent close gunfire or last contact
-        // within a natural +-34 deg neck/torso arc so bots look alive without locking into stiff ADS!
-        const bool hasGlance = (g_simTime - br.lastEnemyAt) < 3.5f && Dist2D(a.pos, br.lastEnemyPos) < 4200.0f;
-        const bool hasHeard  = !hasGlance && (g_simTime - br.heardAt) < 2.2f && Dist2D(a.pos, br.heardPos) < 3200.0f;
+    if (!aiming && !forceForwardAlign && speed > 55.0f && speed <= 125.0f && !br.isRunning) {
+        // Subtle +-12 deg neck glance only during slow cautious walking (never during jog/sprint!)
+        const bool hasGlance = (g_simTime - br.lastEnemyAt) < 3.0f && Dist2D(a.pos, br.lastEnemyPos) < 3800.0f;
+        const bool hasHeard  = !hasGlance && (g_simTime - br.heardAt) < 2.0f && Dist2D(a.pos, br.heardPos) < 2800.0f;
         if (hasGlance || hasHeard) {
             const FVector& pt = hasGlance ? br.lastEnemyPos : br.heardPos;
             const float threatYaw = std::atan2(pt.Y - a.pos.Y, pt.X - a.pos.X);
-            const float rel = WrapAngleRad(threatYaw - br.desiredYaw);
-            if (std::abs(rel) < 1.35f) {
-                aimGoal = WrapAngleRad(br.desiredYaw + std::clamp(rel, -0.58f, 0.58f));
+            const float rel = WrapAngleRad(threatYaw - travelYaw);
+            if (std::abs(rel) < 0.75f) {
+                aimGoal = WrapAngleRad(travelYaw + std::clamp(rel, -0.20f, 0.20f));
             }
         }
     }
     const float aimBoost    = 1.0f + hiDiff; // 1.0x at <=160%, up to 2.0x at 300%
     const float aimMaxRate  = br.atEngaging ? 10.5f :
-                              (forceForwardAlign ? 12.5f :
+                              (forceForwardAlign ? 13.5f :
                               (activeAiming ? (8.4f * aimBoost) :
-                              (br.alertAdsScan ? 2.8f : 4.2f)));
+                              (br.alertAdsScan ? 2.8f : 6.5f)));
     const float aimResponse = br.atEngaging ? 32.0f :
-                              (forceForwardAlign ? 28.0f :
+                              (forceForwardAlign ? 30.0f :
                               (activeAiming ? (24.0f * aimBoost) :
-                              (br.alertAdsScan ? 6.8f : 11.5f)));
+                              (br.alertAdsScan ? 6.8f : 16.0f)));
     br.aimYaw = TurnToward(br.aimYaw, aimGoal, aimMaxRate, aimResponse, dt);
 
     const float pitchResp = br.atEngaging ? 24.0f : (activeAiming ? (16.0f * (1.0f + 0.75f * hiDiff)) : 16.0f);
@@ -2996,57 +3392,22 @@ void ApplyBotRotation(const LivingActor& a, BotRuntime& br, float dt) {
     br.lookPitch += std::clamp((br.desiredPitch - br.lookPitch) * (1.0f - std::exp(-pitchResp * dt)),
                                -pitchMax * dt, pitchMax * dt);
 
-    // 2. Pelvis / Legs BodyYaw (ActorRotation) decoupled so UHLLCharacterAnimInstance::CharacterAimYaw (+0x2BC)
-    //    drives HLL's native upper-body AimOffset BlendSpace with ZERO moonwalking!
+    // 2. Pelvis / Legs BodyYaw (ActorRotation) + hard alignment clamp when moving
     if (speed > 45.0f) {
         br.bodyTurningInPlace = false;
-        if (br.isRunning) {
-            // Sprint: lock both pelvis and upper-body strictly forward along travelYaw (IsRunning 0x00BD1200)
-            br.bodyYaw = TurnToward(br.bodyYaw, travelYaw, 6.2f, 16.0f, dt);
-            const float bodyOff = WrapAngleRad(br.bodyYaw - travelYaw);
-            if (std::abs(bodyOff) > 0.32f) {
-                br.bodyYaw = WrapAngleRad(travelYaw + std::clamp(bodyOff, -0.32f, 0.32f));
-            }
-            const float aimOff = WrapAngleRad(br.aimYaw - br.bodyYaw);
-            if (std::abs(aimOff) > 0.28f) {
-                br.aimYaw = WrapAngleRad(br.bodyYaw + std::clamp(aimOff, -0.28f, 0.28f));
-            }
-        } else if (!aiming || (forceForwardAlign && !fightingCloseThreat)) {
-            // Jogging / transiting: legs follow velocity direction smoothly; head & pelvis stay aligned forward
-            const float bodyGoal = forceForwardAlign ? travelYaw : WrapAngleRad(travelYaw + 0.18f * WrapAngleRad(br.aimYaw - travelYaw));
-            br.bodyYaw = TurnToward(br.bodyYaw, bodyGoal, 4.6f, 12.0f, dt);
-            const float bodyOff = WrapAngleRad(br.bodyYaw - travelYaw);
-            if (std::abs(bodyOff) > 0.62f) {
-                br.bodyYaw = WrapAngleRad(travelYaw + std::clamp(bodyOff, -0.62f, 0.62f));
-            }
-            const float twist = WrapAngleRad(br.aimYaw - br.bodyYaw);
-            if (std::abs(twist) > 0.62f) {
-                br.aimYaw = WrapAngleRad(br.bodyYaw + std::clamp(twist, -0.62f, 0.62f));
-            }
+        if (br.isRunning || forceForwardAlign || !tacticalCombatMove) {
+            // Sprinting / Jogging / Advancing: briskly track travelYaw and lock legs+face forward!
+            const float bodyRate = br.isRunning ? 12.5f : 10.5f;
+            const float bodyResp = br.isRunning ? 28.0f : 24.0f;
+            br.bodyYaw = TurnToward(br.bodyYaw, travelYaw, bodyRate, bodyResp, dt);
         } else {
-            // Tactical combat movement (!isRunning, speed > 45):
-            const float curAngDiff = std::abs(WrapAngleRad(br.aimYaw - travelYaw));
-            if (curAngDiff <= 1.66f || speed > 120.0f || !fightingCloseThreat) {
-                // Clamp br.bodyYaw within +-50 deg (0.87 rad) of travelYaw and let br.aimYaw handle
-                // upper-body AimOffset within +-45 deg (0.785 rad) of bodyYaw (total <= 95 deg -> ZERO moonwalk!)
-                br.bodyYaw = TurnToward(br.bodyYaw, br.aimYaw, 4.8f, 12.5f, dt);
-                const float bodyOff = WrapAngleRad(br.bodyYaw - travelYaw);
-                if (std::abs(bodyOff) > 0.87f) {
-                    br.bodyYaw = WrapAngleRad(travelYaw + std::clamp(bodyOff, -0.87f, 0.87f));
-                }
-                const float twist = WrapAngleRad(br.aimYaw - br.bodyYaw);
-                if (std::abs(twist) > 0.785f) {
-                    br.aimYaw = WrapAngleRad(br.bodyYaw + std::clamp(twist, -0.785f, 0.785f));
-                }
-            } else {
-                // Gentle tactical backpedal (< 120 cm/s, close threat < 35m, no sprint)
-                br.bodyYaw = TurnToward(br.bodyYaw, br.aimYaw, 4.4f, 11.5f, dt);
-                const float twist = WrapAngleRad(br.aimYaw - br.bodyYaw);
-                if (std::abs(twist) > 0.785f) {
-                    br.bodyYaw = WrapAngleRad(br.aimYaw - std::clamp(twist, -0.785f, 0.785f));
-                }
-            }
+            // Slow deliberate tactical combat walk (<= 145 cm/s, actively firing/ADS)
+            br.bodyYaw = TurnToward(br.bodyYaw, br.aimYaw, 6.2f, 16.0f, dt);
         }
+        const BotMovingAlignmentOut aligned = ClampBotMovingFacing(
+            travelYaw, br.isRunning, speed, tacticalCombatMove, br.bodyYaw, br.aimYaw);
+        br.bodyYaw = aligned.bodyYawRad;
+        br.aimYaw  = aligned.aimYawRad;
     } else {
         // Standing / Crouching / Prone: keep boots planted within +-38 deg so head & rifle sweep via native AimOffset!
         // Only pivot the pelvis once yaw offset exceeds 40 deg (hysteresis back to 8 deg).
@@ -3243,6 +3604,9 @@ void FinishBotVaultIfEnded(const LivingActor& a, BotRuntime& br, float now) {
 void GroundWatchdog(const LivingActor& a, BotRuntime& br, float now) {
     auto* m = reinterpret_cast<uint8_t*>(a.moveComp);
     if (!m) return;
+    // Ensure bots can ALWAYS walk/drop off ledges and steep downhill rims (UE4 UCharacterMovementComponent
+    // +0x1F1 bit 5 = bCanWalkOffLedges, bit 6 = bCanWalkOffLedgesWhenCrouching; verified in Epic PDB!)
+    *(m + 0x1F1) |= (0x20u | 0x40u);
     FixBotFeet(a, br, now);
     const uint8_t mode = *(m + 0x168);
     if (mode == 3) {
@@ -3284,6 +3648,40 @@ void GroundWatchdog(const LivingActor& a, BotRuntime& br, float now) {
             Dist2D({ safeNav.X, safeNav.Y, safeNav.Z }, a.pos) >= minMoveCm &&
             acceptSpot(safeNav.X, safeNav.Y, safeNav.Z)) {
             found = true;
+        }
+        if (!found) {
+            // When intentionally descending (DropDown or goal below us), search downhill/waypoint direction FIRST
+            // so bots sliding on a steep slope land cleanly at the bottom instead of getting yanked back UP!
+            const bool preferDownhill = (br.locoState == LocoState::DropDown) ||
+                                        (br.hasLocoSavedGoal && br.locoSavedGoal.Z < a.pos.Z - 60.0f);
+            if (preferDownhill && IsValidUObject(world)) {
+                const FVector& dlGoal = (br.locoState == LocoState::DropDown) ? br.locoWaypoint : br.locoSavedGoal;
+                const float dlAng = std::atan2(dlGoal.Y - a.pos.Y, dlGoal.X - a.pos.X);
+                if (br.locoState == LocoState::DropDown &&
+                    acceptSpot(br.locoWaypoint.X, br.locoWaypoint.Y, br.locoWaypoint.Z, 450.0f)) {
+                    found = true;
+                }
+                if (!found) {
+                    static constexpr float kDownR[3] = { 180.0f, 340.0f, 520.0f };
+                    static constexpr float kDownA[3] = { 0.0f, 0.45f, -0.45f };
+                    for (float r : kDownR) {
+                        for (float ao : kDownA) {
+                            const float ang = dlAng + ao;
+                            const float px = a.pos.X + std::cos(ang) * r;
+                            const float py = a.pos.Y + std::sin(ang) * r;
+                            float gz = 0.0f, nz = 0.0f;
+                            if (GroundHeightAt(world, a.pawn, px, py, a.pos.Z + 80.0f, 420.0f, gz, nz) &&
+                                nz >= 0.74f && gz <= a.pos.Z - a.hh - 25.0f &&
+                                !HLLNav::IsPointInDeepWater({ px, py, gz })) {
+                                bestPos = { px, py, gz + a.hh + 6.0f };
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) break;
+                    }
+                }
+            }
         }
         if (!found) {
             // Search outward toward last progress anchor / spawnOrigin to pull bot back off cliff lips!
@@ -3355,7 +3753,9 @@ void GroundWatchdog(const LivingActor& a, BotRuntime& br, float now) {
     };
 
     // Rescue bots perched, slow-sliding, or dropping off urban ledges/cliffs early BEFORE 2.2s zDrop!
-    if ((perchedSlope || earlyFallSave) && !swimming && !longFall && !belowVoid) {
+    // Never abort an active intentional LocoState::DropDown during the first 2.2s of descent so gravity lands it cleanly!
+    const bool intentionalDrop = (br.locoState == LocoState::DropDown) && (fallDur < 2.2f);
+    if ((perchedSlope || earlyFallSave) && !intentionalDrop && !swimming && !longFall && !belowVoid) {
         if (recoverToWalkableNav(220.0f)) return;
     }
 
@@ -3783,9 +4183,14 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
 
     const auto& secArr = *reinterpret_cast<const TArrayRaw<uint8_t>*>(gs + 0x368);
     g_dir.sectors.clear();
+    g_dir.allTiles.clear();
 
     FVector axisHQPos{}, alliedHQPos{};
     bool hasAxisHQ = false, hasAlliedHQ = false;
+
+    const bool isSkirmishMode = (gameModeType == 7 || gameModeType == 8);
+    std::vector<SectorInfo> skirmishBoosted;
+    std::vector<SectorInfo> skirmishNeutral;
 
     if (secArr.Data && secArr.Num > 0 && secArr.Num <= 64) {
         for (int32_t i = 0; i < secArr.Num; ++i) {
@@ -3802,6 +4207,12 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             si.pos.X      = *reinterpret_cast<const float*>(s + 0x40);
             si.pos.Y      = *reinterpret_cast<const float*>(s + 0x44);
             si.pos.Z      = 0.0f;
+            if (std::isfinite(si.pos.X) && std::isfinite(si.pos.Y) &&
+                (si.pos.X != 0.0f || si.pos.Y != 0.0f)) {
+                si.gridCenterX   = si.pos.X;
+                si.gridCenterY   = si.pos.Y;
+                si.hasGridCenter = true;
+            }
             bool hasBooster = false;
             void* boosterActor = nullptr;
             {
@@ -3857,6 +4268,26 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             si.order      = *(s + 0x82);
             si.unlocked   = (protSec == 0);
 
+            // Exact sector row index matching ComputeSectorRowCol:
+            //   Offensive (gameModeType == 3): FrontlineIndex (+0x83)
+            //   Warfare: master sector's Order (+0x82) via MasterSectorIndex (+0x81)
+            si.row = -1;
+            if (gameModeType == 3) {
+                const int r = static_cast<int>(*(s + 0x83));
+                if (r >= 0 && r < 16) si.row = r;
+            }
+            if (si.row < 0) {
+                const uint8_t masterIdx = *(s + 0x81);
+                for (int32_t j = 0; j < secArr.Num; ++j) {
+                    const uint8_t* m = secArr.Data + static_cast<size_t>(j) * kSectorDataStride;
+                    if (m[0x00] == masterIdx) {
+                        si.row = static_cast<int>(m[0x82]);
+                        break;
+                    }
+                }
+                if (si.row < 0) si.row = static_cast<int>(*(s + 0x83));
+            }
+
             if (!std::isfinite(si.pos.X) || !std::isfinite(si.pos.Y)) continue;
 
             // In Offensive mode (e.g. stmereeglise_offensive_ger), Sector I shares Axis/AlliedHQSectorIndex
@@ -3870,9 +4301,27 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                 alliedHQPos = si.pos; hasAlliedHQ = true;
                 if (!isPlayableStrongpoint) continue;
             }
-            if (si.inPlay) {
-                g_dir.sectors.push_back(si);
+            if (si.hasGridCenter && si.row >= 0) {
+                g_dir.allTiles.push_back({ si.row, si.gridCenterX, si.gridCenterY });
             }
+            if (si.inPlay) {
+                if (isSkirmishMode) {
+                    if (hasBooster || si.canAxis || si.canAllies) {
+                        skirmishBoosted.push_back(si);
+                    } else if (si.team == 0) {
+                        skirmishNeutral.push_back(si);
+                    }
+                } else {
+                    g_dir.sectors.push_back(si);
+                }
+            }
+        }
+    }
+    if (isSkirmishMode) {
+        if (!skirmishBoosted.empty()) {
+            g_dir.sectors = skirmishBoosted;
+        } else if (!skirmishNeutral.empty()) {
+            g_dir.sectors.push_back(skirmishNeutral[skirmishNeutral.size() / 2]);
         }
     }
 
@@ -3927,9 +4376,19 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
         teamHasAtk[t] = td.hasAtk;
     }
 
-    // Detect Offensive mode: GameModeType == 3 (OffensiveWarfare) OR asymmetric capture rights
-    g_dir.isOffensive = (gameModeType == 3) || (teamHasAtk[1] != teamHasAtk[2]);
-    g_dir.isSkirmish  = (g_dir.sectors.size() == 1);
+    // Detect Skirmish vs Offensive mode (never misclassify Offensive/asymmetric single-sector states as Skirmish)
+    const bool isOffensiveMode = (gameModeType == 3);
+    g_dir.isSkirmish  = isSkirmishMode || (!isOffensiveMode && g_dir.sectors.size() == 1 && (teamHasAtk[1] == teamHasAtk[2]));
+    g_dir.isOffensive = !g_dir.isSkirmish && (isOffensiveMode || (teamHasAtk[1] != teamHasAtk[2]));
+    if (g_dir.isSkirmish && !g_dir.sectors.empty()) {
+        for (uint8_t t = 1; t <= 2; ++t) {
+            auto& td = g_dir.teams[t];
+            if (!td.hasAtk && !td.hasDef) {
+                td.hasAtk = true;
+                td.atk    = g_dir.sectors[0];
+            }
+        }
+    }
 
     // Track Strongpoint captures/losses -> Attacker consolidation grace + Defender rapid setup phase
     for (const auto& s : g_dir.sectors) {
@@ -3984,6 +4443,7 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             td.defUrgReason = 0;
             td.defInCircle = 0;
             td.atkInDefCircle = 0;
+            td.defGrRespawn.Reset();
             continue;
         }
         const float eProg = (t == 1) ? td.def.progAllies : td.def.progAxis;
@@ -4074,6 +4534,39 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                 static_cast<unsigned>(td.def.index));
         }
         if (!nextUrgent && td.defUrgent) td.lastDefUrgentEndedAt = now;
+        // Req 4a: Evaluate Defender Strongpoint Black-Circle GR Auto-Rebuild BEFORE overwriting prevDefEnemyProg
+        {
+            const bool wasLostPending = td.defGrRespawn.grLostPending;
+            DefGrRespawnInput rIn{};
+            rIn.enabled         = g_cfg.enableDefSpGrRespawn;
+            rIn.windowSec       = static_cast<float>(std::clamp(g_cfg.defSpGrRespawnSec, 30, 900));
+            rIn.defSector       = td.def.index;
+            rIn.hasDefSector    = true;
+            rIn.defSectorAgeSec = now - td.defSectorSince;
+            rIn.hasDefCircleGr  = HasFriendlyGarrisonNear(t, td.def.pos, 4500.0f);
+            rIn.defInCircle     = defIn;
+            rIn.atkInDefCircle  = atkIn;
+            rIn.ownPower        = std::isfinite(oPow) ? oPow : 0.0f;
+            rIn.enemyPower      = std::isfinite(ePow) ? ePow : 0.0f;
+            rIn.enemyProg       = curProg;
+            rIn.prevEnemyProg   = td.prevDefEnemyProg;
+            rIn.now             = now;
+            const bool fireRebuild = td.defGrRespawn.Step(rIn);
+            if (!wasLostPending && td.defGrRespawn.grLostPending && g_log) {
+                g_log("[DIR][DEF_GR_RESPAWN] lost team=%u sec=%u window=%.0fs",
+                    static_cast<unsigned>(t), static_cast<unsigned>(td.def.index), rIn.windowSec);
+            }
+            if (fireRebuild) {
+                const uint32_t seq = ++g_defGrRespawnReqSeq;
+                const bool wrote = WriteDefGrRespawnReqFile(seq, t, td.def.index, td.def.pos);
+                if (g_log) {
+                    g_log("[DIR][DEF_GR_RESPAWN] trigger seq=%u team=%u sec=%u elapsed=%.0fs defIn=%d atkIn=%d oPow=%.0f ePow=%.0f eProg=%.2f wrote=%d",
+                        seq, static_cast<unsigned>(t), static_cast<unsigned>(td.def.index),
+                        now - td.defGrRespawn.grLostAt, defIn, atkIn, rIn.ownPower, rIn.enemyPower, curProg,
+                        wrote ? 1 : 0);
+                }
+            }
+        }
         td.defAlertLevel    = nextLevel;
         td.defUrgent        = nextUrgent;
         td.defUrgReason     = (nextLevel > 0) ? reason : 0u;
@@ -4084,6 +4577,9 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             td.defCalmSince = now;
         }
     }
+
+    // Round 4: All Fog-of-War removed; AI Director has instant global intel on all active enemy GRs.
+    (void)world;
 
     // Group active infantry squads per team
     std::vector<int32_t> teamSquads[3];
@@ -4187,34 +4683,40 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
         } else if (!td.hasAtk) {
             atkQuota = 0;
         } else {
-            // Warfare dynamic tactical director
+            // Warfare dynamic proportional tactical director (scales smoothly from 5-squad skirmish to 18-squad armies!)
             const float eProg = (t == 1) ? td.def.progAllies : td.def.progAxis;
             const float ePow  = (t == 1) ? td.def.powerAllies : td.def.powerAxis;
             const float oPow  = (t == 1) ? td.def.powerAxis : td.def.powerAllies;
             const bool losing   = (eProg > 0.02f) || (ePow > 0.0f && ePow >= oPow);
             const bool critical = (eProg > 0.24f) || (ePow >= oPow + 3.0f);
 
+            const int minDefKeep = (nSq >= 4) ? 2 : 1;
+            const int maxAtkCap  = std::max(1, nSq - minDefKeep);
+            auto pctQuota = [&](int pct) -> int {
+                return std::clamp((nSq * pct + 50) / 100, 1, maxAtkCap);
+            };
+
             if (critical) {
-                atkQuota = 1;
+                atkQuota = std::clamp((nSq * 18 + 50) / 100, 1, std::max(1, nSq - 2));
             } else if (losing) {
-                atkQuota = std::min(2, std::max(1, nSq - 3));
+                atkQuota = std::clamp((nSq * 35 + 50) / 100, 1, std::max(1, nSq - 2));
             } else if (td.phase == TeamDirector::Phase::Consolidate) {
                 const float el = now - td.phaseAt;
-                if (el < 18.0f)      atkQuota = 1;
-                else if (el < 38.0f) atkQuota = std::min(2, std::max(1, nSq - 1));
+                if (el < 18.0f)      atkQuota = pctQuota(20);
+                else if (el < 38.0f) atkQuota = pctQuota(40);
                 else {
                     td.phase = TeamDirector::Phase::Push;
-                    atkQuota = std::min(3, std::max(1, nSq - 2));
+                    atkQuota = pctQuota(55);
                 }
             } else if (td.phase == TeamDirector::Phase::Counter) {
                 const float el = now - td.phaseAt;
-                if (el < 25.0f) atkQuota = std::min(3, std::max(2, nSq - 2));
+                if (el < 25.0f) atkQuota = pctQuota(65);
                 else {
                     td.phase = TeamDirector::Phase::Push;
-                    atkQuota = std::min(3, std::max(1, nSq - 2));
+                    atkQuota = pctQuota(55);
                 }
             } else {
-                atkQuota = std::min(3, std::max(1, nSq - 2));
+                atkQuota = pctQuota(55);
             }
         }
         td.atkQuota = std::min(nSq, atkQuota);
@@ -4343,27 +4845,40 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
 
             HLLNav::Vec3 goalNav{};
             const bool goalOnNav = HLLNav::ProjectToNavMesh({ td.atk.pos.X, td.atk.pos.Y, td.atk.pos.Z }, 1000.0f, 1600.0f, goalNav);
+            static constexpr float kProbeDepths[3] = { 4200.0f, 6800.0f, 9600.0f };
             for (int k = 0; k < 3; ++k) {
                 const int laneVal = k - 1; // -1, 0, +1
                 const float latDist = static_cast<float>(laneVal) * (g_dir.isOffensive ? 5800.0f : 6800.0f);
-                const HLLNav::Vec3 stageRaw{
-                    td.atk.pos.X - ax * 5600.0f + cx * latDist,
-                    td.atk.pos.Y - ay * 5600.0f + cy * latDist,
-                    td.atk.pos.Z
-                };
-                HLLNav::Vec3 stageNav{};
-                if (goalOnNav && HLLNav::ProjectToNavMesh(stageRaw, 1200.0f, 3600.0f, stageNav)) {
-                    td.laneConnected[k] = HLLNav::HasConnectedPath(stageNav, goalNav, true);
-                } else {
+                if (!goalOnNav) {
                     td.laneConnected[k] = true;
+                    continue;
                 }
+                int projHits = 0;
+                bool anyConn = false;
+                for (float pDepth : kProbeDepths) {
+                    const HLLNav::Vec3 stageRaw{
+                        td.atk.pos.X - ax * pDepth + cx * latDist,
+                        td.atk.pos.Y - ay * pDepth + cy * latDist,
+                        td.atk.pos.Z
+                    };
+                    HLLNav::Vec3 stageNav{};
+                    if (HLLNav::ProjectToNavMesh(stageRaw, 1200.0f, 3600.0f, stageNav)) {
+                        projHits++;
+                        if (HLLNav::HasConnectedPath(stageNav, goalNav, true)) {
+                            anyConn = true;
+                            break;
+                        }
+                    }
+                }
+                td.laneConnected[k] = (projHits == 0) ? true : anyConn;
             }
         }
 
-        // Item 9 + R23 Item 4: Configurable Offensive Stalemate Auto Red-Zone Flank GR Trigger
+        // Item 9 + R23 Item 4 + Infiltration Flank GRs (supports dual Left/Right flank GRs in Offensive & Warfare!)
         bool    hasLateralAtkGr   = false;
         FVector lateralAtkGrPos{};
-        int     lateralAtkGrSide  = 0;
+        td.hasFlankGrSide[0] = false;
+        td.hasFlankGrSide[1] = false;
         if (td.hasAtk) {
             const float effThresh      = GetEffectiveFlankGrThresholdSec();
             const float retryCd        = std::clamp(effThresh * 0.5f, 30.0f, 180.0f);
@@ -4376,6 +4891,10 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                 td.hadActiveFlankGr    = false;
                 td.flankGrReqIssuedSec = false;
                 td.initAtkGrCount      = 0;
+                td.infilHoldSec[0]     = 0.0f;
+                td.infilHoldSec[1]     = 0.0f;
+                td.infilSideCooldownUntil[0] = 0.0f;
+                td.infilSideCooldownUntil[1] = 0.0f;
             }
             if (td.flankGrSector != td.atk.index) {
                 td.flankGrSector         = td.atk.index;
@@ -4388,12 +4907,16 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                 td.hadActiveFlankGr      = false;
                 td.flankGrReqIssuedSec   = false;
                 td.initAtkGrCount        = 0;
+                td.infilHoldSec[0]       = 0.0f;
+                td.infilHoldSec[1]       = 0.0f;
+                td.infilSideCooldownUntil[0] = 0.0f;
+                td.infilSideCooldownUntil[1] = 0.0f;
             } else {
                 // Keep live threshold synced every 1Hz tick so in-match trainer updates take effect immediately!
                 td.atkStalemateThreshSec = effThresh;
             }
 
-            // Snapshot initial frontal SystemGRs (atk1/atk2) spawned during the first ~12s of a sector
+            // Snapshot initial frontal SystemGRs (atk1/atk2/atk3) spawned during the first ~12s of a sector
             // so diagonal-sector frontal GRs can NEVER falsely block [DIR][FLANK_GR]!
             if (!td.flankGrReqIssuedSec && (now - td.flankGrSectorSince) <= initSnapWindow) {
                 for (const auto& gr : g_activeGarrisons) {
@@ -4424,21 +4947,23 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             for (const auto& gr : g_activeGarrisons) {
                 if (gr.team != t) continue;
                 const float dGoal = Dist2D(gr.pos, td.atk.pos);
-                // Tightened to actual lateral atk_flank ring (120..215m, +-57..123 deg) excluding rear frontal atk1/atk2
-                if (dGoal < 12000.0f || dGoal > 21500.0f) continue;
+                // Detect lateral red-zone / flank GRs (115..235m laterally off strongpoint)
+                if (dGoal < 11500.0f || dGoal > 24500.0f) continue;
                 const float along     = (gr.pos.X - td.atk.pos.X) * ax + (gr.pos.Y - td.atk.pos.Y) * ay;
                 const float across    = (gr.pos.X - td.atk.pos.X) * cx + (gr.pos.Y - td.atk.pos.Y) * cy;
                 const float absAcross = std::fabs(across);
-                if (absAcross < 12000.0f || absAcross > 21500.0f) continue;
-                if (along < -8500.0f || along > 9000.0f) continue;
-                if (std::fabs(along) > absAcross * 0.65f) continue;
+                if (absAcross < 11000.0f || absAcross > 23500.0f) continue;
+                if (along < -9500.0f || along > 11000.0f) continue;
+                if (std::fabs(along) > absAcross * 0.80f) continue;
                 if (isInitialSectorGr(gr.pos)) continue;
 
                 hasActiveFlankGr = true;
-                if (absAcross >= 13000.0f && absAcross <= 21500.0f && !hasLateralAtkGr) {
+                const int sIdx = (across < 0.0f) ? 0 : 1;
+                td.hasFlankGrSide[sIdx] = true;
+                td.flankGrSidePos[sIdx] = gr.pos;
+                if (absAcross >= 11500.0f && absAcross <= 23500.0f && !hasLateralAtkGr) {
                     hasLateralAtkGr  = true;
                     lateralAtkGrPos  = gr.pos;
-                    lateralAtkGrSide = (across < 0.0f) ? -1 : 1;
                 }
             }
 
@@ -4549,73 +5074,84 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             }
         }
 
-        // Layer 3: Squad lane-connectivity self-healing
+        // Layer 3: Squad lane-connectivity self-healing (hardened against conn=0/0/0 storm & mass convergence!)
         if (td.hasAtk && td.atkQuota > 0) {
+            const bool anyLaneConnected = td.laneConnected[0] || td.laneConnected[1] || td.laneConnected[2];
             int assignedPerLane[3] = { 0, 0, 0 };
             for (int i = 0; i < td.atkQuota; ++i) {
                 const auto& prev = g_dir.squads[SquadKey(t, units[i])].order;
                 if (prev.hasGoal && prev.sectorIndex == td.atk.index &&
                     now < prev.forcedLaneUntil && prev.forcedLane >= -1 && prev.forcedLane <= 1) {
                     const int fIdx = prev.forcedLane + 1;
-                    if (td.laneConnected[fIdx] && td.laneBlockPressure[fIdx] < 4.0f) {
+                    // Preserve active forcedLane regardless of momentary tile-connectivity flicker unless blocked!
+                    if (td.laneBlockPressure[fIdx] < 4.5f) {
                         lanes[i] = prev.forcedLane;
                     }
                 }
                 assignedPerLane[lanes[i] + 1]++;
             }
 
-            auto pickHealthyLane = [&](int excludeLane) -> int {
-                int bestLane = excludeLane;
-                float bestScore = -1e30f;
-                for (int cand : kThreeLanes) {
-                    if (cand == excludeLane) continue;
-                    const int cIdx = cand + 1;
-                    const float press = td.laneBlockPressure[cIdx];
-                    const bool  conn  = td.laneConnected[cIdx];
-                    if (!conn && press >= 3.0f) continue;
-                    const float sc = (conn ? 500.0f : -200.0f) - press * 85.0f - static_cast<float>(assignedPerLane[cIdx]) * 35.0f;
-                    if (sc > bestScore) {
-                        bestScore = sc;
-                        bestLane  = cand;
+            // Skip laneHeal completely when conn=0/0/0 (goal tile unbuilt/island artifact) so squads stay spread across 3 lanes!
+            if (anyLaneConnected) {
+                const int maxPerLane = std::max(2, (td.atkQuota * 45 + 99) / 100);
+                int rotatedThisTick = 0;
+
+                auto pickHealthyLane = [&](int excludeLane) -> int {
+                    int bestLane = excludeLane;
+                    float bestScore = -1e30f;
+                    for (int cand : kThreeLanes) {
+                        if (cand == excludeLane) continue;
+                        const int cIdx = cand + 1;
+                        if (assignedPerLane[cIdx] >= maxPerLane) continue;
+                        const float press = td.laneBlockPressure[cIdx];
+                        const bool  conn  = td.laneConnected[cIdx];
+                        if (!conn && press >= 3.0f) continue;
+                        const float sc = (conn ? 500.0f : -200.0f) - press * 85.0f - static_cast<float>(assignedPerLane[cIdx]) * 55.0f;
+                        if (sc > bestScore) {
+                            bestScore = sc;
+                            bestLane  = cand;
+                        }
                     }
-                }
-                return bestLane;
-            };
+                    return bestLane;
+                };
 
-            for (int i = 0; i < td.atkQuota; ++i) {
-                auto& sq = g_dir.squads[SquadKey(t, units[i])];
-                auto& ord = sq.order;
-                const int curLane = lanes[i];
-                const int curIdx  = curLane + 1;
-                const int sqBlocks = CountRecentSquadLaneBlocks(sq, now, 15.0f);
-                const float lanePress = td.laneBlockPressure[curIdx];
-                const bool laneDisconn = !td.laneConnected[curIdx];
+                for (int i = 0; i < td.atkQuota && rotatedThisTick < 2; ++i) {
+                    auto& sq = g_dir.squads[SquadKey(t, units[i])];
+                    auto& ord = sq.order;
+                    if (now < ord.forcedLaneUntil) continue; // respect active cooldown before rotating again
+                    const int curLane = lanes[i];
+                    const int curIdx  = curLane + 1;
+                    const int sqBlocks = CountRecentSquadLaneBlocks(sq, now, 15.0f);
+                    const float lanePress = td.laneBlockPressure[curIdx];
+                    const bool laneDisconn = !td.laneConnected[curIdx];
 
-                const bool needRotate =
-                    (sqBlocks >= 4) ||
-                    (lanePress >= 4.5f && sqBlocks >= 1) ||
-                    (laneDisconn && (sqBlocks >= 2 || lanePress >= 2.0f));
+                    const bool needRotate =
+                        (sqBlocks >= 4) ||
+                        (lanePress >= 4.5f && sqBlocks >= 2) ||
+                        (laneDisconn && (sqBlocks >= 2 || lanePress >= 2.5f));
 
-                if (needRotate) {
-                    const int altLane = pickHealthyLane(curLane);
-                    if (altLane != curLane) {
-                        const int altIdx = altLane + 1;
-                        const bool altHealthy = (td.laneConnected[altIdx] && td.laneBlockPressure[altIdx] < 3.5f) ||
-                                                (td.laneBlockPressure[altIdx] + 2.0f < lanePress) ||
-                                                (laneDisconn && td.laneConnected[altIdx]);
-                        if (altHealthy) {
-                            assignedPerLane[curIdx] = std::max(0, assignedPerLane[curIdx] - 1);
-                            assignedPerLane[altIdx]++;
-                            lanes[i]            = altLane;
-                            ord.forcedLane      = altLane;
-                            ord.forcedLaneUntil = now + 28.0f;
-                            sq.laneBlockTimes.fill(0.0f);
-                            if (g_log) {
-                                g_log("Director laneHeal: team=%u squad=%d sector=%u lane %d -> %d (sqBlk=%d press=%.1f/%.1f/%.1f conn=%d/%d/%d)",
-                                    static_cast<unsigned>(t), units[i], static_cast<unsigned>(td.atk.index),
-                                    curLane, altLane, sqBlocks,
-                                    td.laneBlockPressure[0], td.laneBlockPressure[1], td.laneBlockPressure[2],
-                                    td.laneConnected[0] ? 1 : 0, td.laneConnected[1] ? 1 : 0, td.laneConnected[2] ? 1 : 0);
+                    if (needRotate) {
+                        const int altLane = pickHealthyLane(curLane);
+                        if (altLane != curLane) {
+                            const int altIdx = altLane + 1;
+                            const bool altHealthy = (td.laneConnected[altIdx] && td.laneBlockPressure[altIdx] < 3.5f) ||
+                                                    (td.laneBlockPressure[altIdx] + 2.0f < lanePress) ||
+                                                    (laneDisconn && td.laneConnected[altIdx]);
+                            if (altHealthy) {
+                                assignedPerLane[curIdx] = std::max(0, assignedPerLane[curIdx] - 1);
+                                assignedPerLane[altIdx]++;
+                                lanes[i]            = altLane;
+                                ord.forcedLane      = altLane;
+                                ord.forcedLaneUntil = now + 35.0f;
+                                sq.laneBlockTimes.fill(0.0f);
+                                rotatedThisTick++;
+                                if (g_log) {
+                                    g_log("Director laneHeal: team=%u squad=%d sector=%u lane %d -> %d (sqBlk=%d press=%.1f/%.1f/%.1f conn=%d/%d/%d)",
+                                        static_cast<unsigned>(t), units[i], static_cast<unsigned>(td.atk.index),
+                                        curLane, altLane, sqBlocks,
+                                        td.laneBlockPressure[0], td.laneBlockPressure[1], td.laneBlockPressure[2],
+                                        td.laneConnected[0] ? 1 : 0, td.laneConnected[1] ? 1 : 0, td.laneConnected[2] ? 1 : 0);
+                                }
                             }
                         }
                     }
@@ -4623,21 +5159,26 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             }
         }
 
-        // Active lateral attacking garrison (130..230m off strongpoint):
-        // Allow squads spawning/operating near it to take that flank approach lane cleanly!
+        // Active lateral attacking garrisons (Left & Right Red-Zone / Flank GRs 115..235m off strongpoint):
+        // Allow squads spawning/operating near either flank GR to push inward cleanly from that flank!
         std::vector<bool> isFlankGrSquad(static_cast<size_t>(std::max(0, td.atkQuota)), false);
-        if (hasLateralAtkGr && td.hasAtk && td.atkQuota > 0) {
+        if ((td.hasFlankGrSide[0] || td.hasFlankGrSide[1]) && td.hasAtk && td.atkQuota > 0) {
             for (int i = 0; i < td.atkQuota; ++i) {
                 const auto& sq = g_dir.squads[SquadKey(t, units[i])];
                 if (!sq.leaderAlive) continue;
-                const float dGr = Dist2D(sq.leaderPos, lateralAtkGrPos);
                 const float ldrAlong  = (sq.leaderPos.X - td.atk.pos.X) * ax + (sq.leaderPos.Y - td.atk.pos.Y) * ay;
                 const float ldrAcross = (sq.leaderPos.X - td.atk.pos.X) * cx + (sq.leaderPos.Y - td.atk.pos.Y) * cy;
-                const bool nearLateralGr = (dGr <= 9500.0f) ||
-                    (ldrAcross * static_cast<float>(lateralAtkGrSide) >= 10000.0f && ldrAlong >= -14000.0f);
-                if (nearLateralGr) {
-                    lanes[i] = lateralAtkGrSide;
-                    isFlankGrSquad[static_cast<size_t>(i)] = true;
+                for (int sIdx = 0; sIdx < 2; ++sIdx) {
+                    if (!td.hasFlankGrSide[sIdx]) continue;
+                    const int sideSign = (sIdx == 0) ? -1 : 1;
+                    const float dGr = Dist2D(sq.leaderPos, td.flankGrSidePos[sIdx]);
+                    const bool nearSideGr = (dGr <= 9500.0f) ||
+                        (ldrAcross * static_cast<float>(sideSign) >= 10000.0f && ldrAlong >= -14000.0f);
+                    if (nearSideGr) {
+                        lanes[i] = sideSign;
+                        isFlankGrSquad[static_cast<size_t>(i)] = true;
+                        break;
+                    }
                 }
             }
         }
@@ -4652,7 +5193,7 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             const uint8_t refSector = td.hasDef ? td.def.index : (td.hasAtk ? td.atk.index : 255);
             float blendX = 0.0f, blendY = 0.0f, totalW = 0.0f;
 
-            // 1. Enemy active garrisons (0.40)
+            // 1. Active enemy garrisons (0.40 — global AI Director intel, zero Fog-of-War)
             float gx = 0.0f, gy = 0.0f, gw = 0.0f;
             for (const auto& gr : g_activeGarrisons) {
                 if (gr.team != enemyTeam) continue;
@@ -4894,18 +5435,34 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                     const bool stalled     = (td.pressureSec >= 12.0f) || ((td.atkChargeReason & 4u) != 0u);
                     const bool mainBlocked = (!td.laneConnected[1]) || (td.laneBlockPressure[1] >= 2.5f);
 
+                    // Offensive 4-phase assault rhythm bonuses:
+                    //   Phase 1 (ReconInfil): first 22s on fresh sector without flank GR -> probe wings/flanks
+                    //   Phase 2 (PrepFire):   dense defense or stalled -> armor spearhead & fire-and-maneuver
+                    //   Phase 3 (FullSurge):  active flank GR or gathered troops -> coordinated multi-lane surge
+                    //   (Phase 4 Consolidate handled explicitly above!)
+                    const float offSectorAge = (g_dir.isOffensive && td.flankGrSector == td.atk.index && td.flankGrSectorSince > 0.0f)
+                        ? std::max(0.0f, now - td.flankGrSectorSince) : 999.0f;
+                    const bool hasAnyFlankGr = td.hasFlankGrSide[0] || td.hasFlankGrSide[1] || td.hadActiveFlankGr;
+                    const bool offPhaseRecon = g_dir.isOffensive && offSectorAge < 22.0f && !hasAnyFlankGr;
+                    const bool offPhasePrep  = g_dir.isOffensive && !offPhaseRecon && (enemyForwardNearAtk >= 6 || stalled);
+                    const bool offPhaseSurge = g_dir.isOffensive && (hasAnyFlankGr || (!dispersed && atkWithin125m >= 8));
+
                     float sc[4] = {};
                     sc[static_cast<int>(AtkPlaybook::MassedWave)] =
-                        52.0f + (atkSectorChanged ? 30.0f : 0.0f) + (recentAtkCas >= 4 ? 24.0f : 0.0f) +
-                        (dispersed ? 20.0f : 0.0f) + (hasOwnBombHold ? 55.0f : 0.0f) + Rand01() * 12.0f;
+                        52.0f + (atkSectorChanged ? 24.0f : 0.0f) + (recentAtkCas >= 4 ? 24.0f : 0.0f) +
+                        (dispersed ? 20.0f : 0.0f) + (hasOwnBombHold ? 55.0f : 0.0f) +
+                        (offPhaseSurge ? 26.0f : 0.0f) + (offPhaseRecon ? -18.0f : 0.0f) + Rand01() * 12.0f;
                     sc[static_cast<int>(AtkPlaybook::FireAndManeuver)] =
                         50.0f + (stalled ? 26.0f : 0.0f) + (enemyForwardNearAtk >= 5 ? 24.0f : 0.0f) +
+                        (offPhaseRecon ? 18.0f : 0.0f) + (offPhasePrep ? 18.0f : 0.0f) +
                         (nAtkSq >= 3 ? 10.0f : -15.0f) + Rand01() * 12.0f;
                     sc[static_cast<int>(AtkPlaybook::ArmorSpearhead)] = td.hasEscortTank
-                        ? (74.0f + (Dist2D(td.escortTankPos, td.atk.pos) < 18000.0f ? 18.0f : 0.0f) + Rand01() * 10.0f)
+                        ? (74.0f + (Dist2D(td.escortTankPos, td.atk.pos) < 18000.0f ? 18.0f : 0.0f) +
+                           (offPhasePrep ? 18.0f : 0.0f) + Rand01() * 10.0f)
                         : -999.0f;
                     sc[static_cast<int>(AtkPlaybook::MultiAxisPincer)] =
                         54.0f + (!td.hasEscortTank ? 18.0f : 0.0f) + (mainBlocked ? 26.0f : 0.0f) +
+                        (offPhaseRecon ? 28.0f : 0.0f) + (hasAnyFlankGr ? 16.0f : 0.0f) +
                         (nAtkSq >= 3 ? 10.0f : -10.0f) + Rand01() * 12.0f;
 
                     if (!hasOwnBombHold) {
@@ -4947,7 +5504,7 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             td.wantArmorSpearhead = false;
         }
 
-        // Detect exposed enemy attack GR within 180m of def.pos (for ActiveCounterPush)
+        // Detect exposed enemy attack GR within 180m of def.pos (global AI Director intel, zero Fog-of-War)
         FVector exposedDefEnemyGr{};
         bool hasExposedDefEnemyGr = false;
         if (td.hasDef) {
@@ -5159,7 +5716,7 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
             }
         }
 
-        // Detect enemy GR near atk.pos (<=180m) for MultiAxisPincer GR-hunt squad
+        // Detect enemy GR near atk.pos (<=180m) for MultiAxisPincer GR-hunt squad (global AI Director intel, zero Fog-of-War)
         int pincerGrHuntAtkIdx = -1;
         FVector pincerEnemyGrPos{};
         if (td.hasAtk && td.atkPlaybook == AtkPlaybook::MultiAxisPincer && !atkUnitIdx.empty()) {
@@ -5181,6 +5738,99 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                     const auto& sq = g_dir.squads[SquadKey(t, units[atkUnitIdx[ai]])];
                     const float d = Dist2D(sq.leaderPos, pincerEnemyGrPos);
                     if (d < bestSqD) { bestSqD = d; pincerGrHuntAtkIdx = static_cast<int>(ai); }
+                }
+            }
+        }
+
+        // Infiltration Squad Assignment (BOTH Offensive & Warfare!):
+        //   When nAtkSq >= 4 (1 squad) or >= 10 (2 squads: Left -1 & Right +1) and that flank has no active flank GR,
+        //   route infiltration squad deep into enemy red-zone / black-circle flank (140..180m laterally).
+        //   Once >=2 members survive in the flank zone >= 4.0s, Director auto-builds a Red-Zone Flank GR right there!
+        std::vector<int> atkInfilSide(atkUnitIdx.size(), 0); // 0=none, -1=left flank, +1=right flank
+        FVector infilAnchorBySide[2]{};
+        if (td.hasAtk && g_cfg.enableOffFlankGR && !inConsolidateHold && !inConsolidateStage &&
+            atkUnitIdx.size() >= 4 && !g_dir.isSkirmish) {
+            const int maxInfilSquads = (atkUnitIdx.size() >= 10) ? 2 : 1;
+            int assignedInfil = 0;
+            // Choose sides needing a flank GR (alternate primary side based on lastFlankGrSign / lower lane pressure)
+            int prefOrder[2] = { -1, 1 };
+            if (td.laneBlockPressure[2] + 0.5f < td.laneBlockPressure[0] || td.lastFlankGrSign == -1) {
+                prefOrder[0] = 1; prefOrder[1] = -1;
+            }
+            for (int pi = 0; pi < 2 && assignedInfil < maxInfilSquads; ++pi) {
+                const int wantSide = prefOrder[pi];
+                const int sIdx     = (wantSide < 0) ? 0 : 1;
+                if (td.hasFlankGrSide[sIdx]) {
+                    td.infilHoldSec[sIdx] = 0.0f;
+                    continue;
+                }
+                // Pick an eligible attacking squad (prefer one already on that wing or with >=2 members, not Suppress/Escort/PincerHunt)
+                int bestAi = -1;
+                float bestSc = -1e30f;
+                const FVector rawAnchor{
+                    td.atk.pos.X + ax * 1500.0f + cx * (static_cast<float>(wantSide) * 15800.0f),
+                    td.atk.pos.Y + ay * 1500.0f + cy * (static_cast<float>(wantSide) * 15800.0f),
+                    td.atk.pos.Z
+                };
+                infilAnchorBySide[sIdx] = ProjectOrderPoint(rawAnchor, 1200.0f);
+                for (size_t ai = 1; ai < atkUnitIdx.size(); ++ai) {
+                    if (atkInfilSide[ai] != 0) continue;
+                    if (isAtkSuppressSq[ai] || atkEscortSide[ai] != 0 || static_cast<int>(ai) == pincerGrHuntAtkIdx) continue;
+                    const int uGlobal = atkUnitIdx[ai];
+                    if (static_cast<size_t>(uGlobal) < isFlankGrSquad.size() && isFlankGrSquad[static_cast<size_t>(uGlobal)]) continue;
+                    const auto& sq = g_dir.squads[SquadKey(t, units[uGlobal])];
+                    if (sq.memberCount < 2) continue;
+                    const bool keepExisting = (sq.order.task == SquadTask::AtkInfiltrate && sq.order.escortSide == wantSide);
+                    const float dAnc = Dist2D(sq.leaderPos, infilAnchorBySide[sIdx]);
+                    const float sc = (keepExisting ? 6500.0f : 0.0f) + static_cast<float>(sq.memberCount) * 450.0f - dAnc * 0.25f;
+                    if (sc > bestSc) { bestSc = sc; bestAi = static_cast<int>(ai); }
+                }
+                if (bestAi >= 0) {
+                    atkInfilSide[static_cast<size_t>(bestAi)] = wantSide;
+                    assignedInfil++;
+                    const int32_t infilPlat = units[atkUnitIdx[static_cast<size_t>(bestAi)]];
+                    // Check live infiltration presence in the flank zone!
+                    int membersInZone = 0;
+                    float sumX = 0.0f, sumY = 0.0f, sumZ = 0.0f;
+                    for (const auto& a : actors) {
+                        if (!a.isBot || a.team != t || a.platoonIdx != infilPlat || a.health <= 0.0f) continue;
+                        const float along  = (a.pos.X - td.atk.pos.X) * ax + (a.pos.Y - td.atk.pos.Y) * ay;
+                        const float across = (a.pos.X - td.atk.pos.X) * cx + (a.pos.Y - td.atk.pos.Y) * cy;
+                        if (across * static_cast<float>(wantSide) >= 10500.0f &&
+                            along >= -7000.0f && along <= 10500.0f &&
+                            Dist2D(a.pos, infilAnchorBySide[sIdx]) <= 5500.0f) {
+                            membersInZone++;
+                            sumX += a.pos.X; sumY += a.pos.Y; sumZ += a.pos.Z;
+                        }
+                    }
+                    if (membersInZone >= 2) {
+                        td.infilHoldSec[sIdx] += 1.0f;
+                        if (td.infilHoldSec[sIdx] >= 4.0f && now >= td.infilSideCooldownUntil[sIdx]) {
+                            const FVector infilPos{
+                                sumX / static_cast<float>(membersInZone),
+                                sumY / static_cast<float>(membersInZone),
+                                sumZ / static_cast<float>(membersInZone)
+                            };
+                            // Ensure >=100m away from any existing friendly GR
+                            if (!HasFriendlyGarrisonNear(t, infilPos, 10000.0f)) {
+                                const uint32_t seq = ++g_flankGrReqSeq;
+                                const bool wrote = WriteFlankGrReqFile(seq, t, td.atk.index, wantSide,
+                                                                       td.atk.pos, ax, ay, "infil", &infilPos);
+                                td.flankGrReqIssuedSec = true;
+                                td.lastFlankGrSign     = wantSide;
+                                td.infilSideCooldownUntil[sIdx] = now + 45.0f;
+                                td.infilHoldSec[sIdx]  = 0.0f;
+                                if (g_log) {
+                                    g_log("[DIR][INFIL_GR] req seq=%u team=%u sec=%u side=%d squad=%d members=%d pos=(%.0f,%.0f,%.0f) wrote=%d",
+                                          seq, static_cast<unsigned>(t), static_cast<unsigned>(td.atk.index),
+                                          wantSide, infilPlat, membersInZone,
+                                          infilPos.X, infilPos.Y, infilPos.Z, wrote ? 1 : 0);
+                                }
+                            }
+                        }
+                    } else {
+                        td.infilHoldSec[sIdx] = std::max(0.0f, td.infilHoldSec[sIdx] - 0.5f);
+                    }
                 }
             }
         }
@@ -5418,6 +6068,17 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                                  sector.pos.Y - ay * stageDepth + cy * (laneCenter + sqOffset),
                                  sector.pos.Z }, 900.0f);
                     ord.hasTaskAnchor = true;
+                } else if (static_cast<size_t>(atkIdx) < atkInfilSide.size() &&
+                           atkInfilSide[static_cast<size_t>(atkIdx)] != 0) {
+                    // Deep Red-Zone / Black-Circle Flank Infiltration Squad: bypass frontal fire to reach flank GR site!
+                    const int iSide   = atkInfilSide[static_cast<size_t>(atkIdx)];
+                    const int sIdx    = (iSide < 0) ? 0 : 1;
+                    ord.task          = SquadTask::AtkInfiltrate;
+                    ord.escortSide    = iSide;
+                    ord.lane          = iSide;
+                    ord.chargeSquad   = false;
+                    ord.taskAnchorPos = infilAnchorBySide[sIdx];
+                    ord.hasTaskAnchor = true;
                 } else if (static_cast<size_t>(i) < isFlankGrSquad.size() &&
                            isFlankGrSquad[static_cast<size_t>(i)]) {
                     // Squad spawned near lateral Red-Zone flank GR: drive flank lane cleanly instead of pulling back to rear staging!
@@ -5443,11 +6104,13 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                     suppSeen++;
                 } else if (td.atkPlaybook == AtkPlaybook::MassedWave) {
                     if (td.wavePhase == TeamDirector::WavePhase::Gather) {
+                        // 3-lane multi-axis rally (NEVER cram all squads onto one single bestConnLane!)
                         ord.task        = SquadTask::AtkGather;
                         ord.chargeSquad = false;
-                        const float gatherDepth = 5400.0f + static_cast<float>(atkIdx % 3) * 1100.0f; // 54..76m close rally!
-                        const float gatherLat   = static_cast<float>(bestConnLane) * 3600.0f +
-                                                  (static_cast<float>(atkIdx) - static_cast<float>(nAtkSq - 1) * 0.5f) * 1800.0f;
+                        const int gatherLane    = td.laneConnected[lane + 1] ? lane : bestConnLane;
+                        const float gatherDepth = 5600.0f + static_cast<float>(atkIdx % 3) * 1400.0f; // 56..84m
+                        const float sqSub       = (static_cast<float>(atkIdx / 3) - 1.0f) * 2400.0f;
+                        const float gatherLat   = static_cast<float>(gatherLane) * 5600.0f + sqSub;
                         ord.taskAnchorPos = ProjectOrderPoint(
                             FVector{ sector.pos.X - ax * gatherDepth + cx * gatherLat,
                                      sector.pos.Y - ay * gatherDepth + cy * gatherLat,
@@ -5504,7 +6167,7 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                 if (defIdx == 0) {
                     ord.defAngle = WrapAngleRad(defFrontYaw + kPi); // DefCore SL safe rear rim
                 } else {
-                    const auto& fan = kDefPerimFan[(defIdx - 1) % 9];
+                    const auto& fan = kDefPerimFan[(defIdx - 1) % kDefPerimFanCount];
                     ord.defAngle    = WrapAngleRad(defFrontYaw + fan.relAngleRad);
                 }
                 if (defIdx < nDef) {
@@ -5516,7 +6179,7 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                 }
 
                 auto computePerimAnchor = [&](int outerIdx, float radOverride) -> FVector {
-                    const auto& fan = kDefPerimFan[outerIdx % 9];
+                    const auto& fan = kDefPerimFan[outerIdx % kDefPerimFanCount];
                     const float ang = defFrontYaw + fan.relAngleRad;
                     const float rad = (radOverride > 0.0f) ? radOverride : fan.radiusCm;
                     return ProjectOrderPoint(
@@ -5570,8 +6233,8 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
                                   sector.pos.Z };
                     } else {
                         const int outerIdx = std::max(0, defIdx - 1);
-                        const auto& fan = kDefPerimFan[outerIdx % 9];
-                        const float pushD = std::clamp(fan.radiusCm + 1200.0f, 8200.0f, 11800.0f);
+                        const auto& fan = kDefPerimFan[outerIdx % kDefPerimFanCount];
+                        const float pushD = std::clamp(fan.radiusCm + 1200.0f, 8200.0f, 14800.0f);
                         const float ang = defFrontYaw + fan.relAngleRad;
                         rawCp = { sector.pos.X + std::cos(ang) * pushD,
                                   sector.pos.Y + std::sin(ang) * pushD,
@@ -5617,6 +6280,76 @@ void UpdateDirector(void* world, void* gameState, const std::vector<LivingActor>
         if (laneSquadWeight[0] > bestWeight) { bestWeight = laneSquadWeight[0]; mainLane = -1; }
         if (laneSquadWeight[2] > bestWeight) { mainLane = 1; }
         td.mainPushLane = mainLane;
+
+        // Bidirectional Combined-Arms Blackboard (runs regardless of TankIgnoreArmor!):
+        //   1. Infantry -> Tank HE Fire Support Request: pinned/high-suppression squad in contact requests HE
+        {
+            float bestReqPrio = 0.0f;
+            FVector bestReqPos{};
+            for (const int plat : units) {
+                auto sqIt = g_dir.squads.find(SquadKey(t, plat));
+                if (sqIt == g_dir.squads.end()) continue;
+                const auto& sq = sqIt->second;
+                if (now >= sq.contactUntil) continue;
+                float avgSupp = 0.0f;
+                int suppN = 0;
+                for (const auto& a : actors) {
+                    if (a.team != t || !a.isBot || a.platoonIdx != plat) continue;
+                    auto bit = g_bots.find(a.pawn);
+                    if (bit != g_bots.end()) { avgSupp += bit->second.suppression; suppN++; }
+                }
+                if (suppN > 0) avgSupp /= static_cast<float>(suppN);
+                if (avgSupp >= 18.0f || td.pressureSec >= 6.0f || sq.order.task == SquadTask::AtkSuppress) {
+                    const float dObj = td.hasAtk ? Dist2D(sq.contactZone, td.atk.pos) : 12000.0f;
+                    const float prio = avgSupp * 2.0f + static_cast<float>(suppN) * 6.0f +
+                                       std::max(0.0f, 18000.0f - dObj) * 0.004f;
+                    if (prio > bestReqPrio) {
+                        bestReqPrio = prio;
+                        bestReqPos  = sq.contactZone;
+                    }
+                }
+            }
+            if (bestReqPrio > 0.0f) {
+                g_infFireReq[t].active    = true;
+                g_infFireReq[t].pos[0]    = bestReqPos.X;
+                g_infFireReq[t].pos[1]    = bestReqPos.Y;
+                g_infFireReq[t].pos[2]    = bestReqPos.Z;
+                g_infFireReq[t].priority  = bestReqPrio;
+                g_infFireReq[t].expiresAt = now + 14.0f;
+            } else if (now >= g_infFireReq[t].expiresAt) {
+                g_infFireReq[t].active = false;
+            }
+        }
+        //   2. Tank -> Infantry AT Threat Help Request: nearest eligible squad sweeps AT threat off friendly tank
+        if (g_tankAtReq[t].active && now < g_tankAtReq[t].expiresAt) {
+            const FVector tPos{ g_tankAtReq[t].tankPos[0], g_tankAtReq[t].tankPos[1], g_tankAtReq[t].tankPos[2] };
+            const FVector hPos{ g_tankAtReq[t].threatPos[0], g_tankAtReq[t].threatPos[1], g_tankAtReq[t].threatPos[2] };
+            SquadState* bestEscortSq = nullptr;
+            float bestEscortDist = 17500.0f; // within 175m of damaged tank
+            for (const int plat : units) {
+                auto sqIt = g_dir.squads.find(SquadKey(t, plat));
+                if (sqIt == g_dir.squads.end()) continue;
+                auto& sq = sqIt->second;
+                if (sq.order.task == SquadTask::DefCore ||
+                    sq.order.task == SquadTask::DefDisperse ||
+                    sq.order.task == SquadTask::AtkInfiltrate ||
+                    sq.order.holdForFriendlyBomb) continue;
+                const float d = Dist2D(sq.leaderPos, tPos);
+                if (d < bestEscortDist) {
+                    bestEscortDist = d;
+                    bestEscortSq   = &sq;
+                }
+            }
+            if (bestEscortSq) {
+                bestEscortSq->order.taskAnchorPos = ProjectOrderPoint(hPos, 900.0f);
+                bestEscortSq->order.hasTaskAnchor = true;
+                bestEscortSq->contactZone         = hPos;
+                bestEscortSq->contactUntil        = std::max(bestEscortSq->contactUntil, now + 8.0f);
+            }
+        } else if (g_tankAtReq[t].active && now >= g_tankAtReq[t].expiresAt) {
+            g_tankAtReq[t].active = false;
+        }
+
         UpdateManeuvers(t, units, now);
 
         // Track first post-freeze active movement tick so Pre-Match frozen waves never contaminate defDist telemetry
@@ -5866,8 +6599,13 @@ bool FireController(const LivingActor& a, BotRuntime& br, float now, const FVect
     TopUpBotAmmo(a.weapon);
     SyncBurstClipAfterTopUp(a.weapon, br);
 
-    // Never fire while reloading, out of ammo, empty clip (BotAmmo != 2), or barrel overheated!
-    const bool isAtWeap = IsAtLauncherWeapon(a.weapon);
+    // Never fire while reloading, out of ammo, empty clip (BotAmmo != 2), barrel overheated, or forbidden AT weapon!
+    const bool isAtWeap  = IsAtLauncherWeapon(a.weapon);
+    const bool isAtRifle = IsAtRifleWeapon(a.weapon);
+    if (ShouldBlockBotAtWeapon(g_cfg.forbidAiAtWeapons, isAtWeap, isAtRifle)) {
+        ReleaseBotTrigger(a, br);
+        return false;
+    }
     const int botMode = std::clamp(g_cfg.botAmmoMode, 0, 2);
     const int32_t curClip = GetWeaponClipAmmo(a.weapon);
     const bool overheated = ((*(w + 0x790) & 0x01u) != 0u) && ((*(w + 0x784) & 0x01u) != 0u);
@@ -6081,15 +6819,22 @@ void TryFindCover(void* world, const LivingActor& a, BotRuntime& br, const Livin
     bool foundBest = false;
 
     const float coverSepCm = (g_cfg.enableDispersion && a.team != 0 &&
-        g_dir.squads[SquadKey(a.team, a.platoonIdx)].order.role == SquadRole::Defend) ? 600.0f : 260.0f;
+        g_dir.squads[SquadKey(a.team, a.platoonIdx)].order.role == SquadRole::Defend) ? 620.0f : 480.0f;
     int tested = 0;
     for (int i = 0; i < nCand && traceBudget >= 2 && tested < 5; ++i) {
         const FVector candFloor{ navPts[i].X, navPts[i].Y, navPts[i].Z };
-        // Reject cover spots already occupied by a friendly teammate (>=6m for defenders so they never clump!)
+        // Reject cover spots already occupied OR claimed as coverPoint by a friendly teammate (prevents corner stacking!)
         bool occupied = false;
         if (i > 0) {
             for (const auto& f : actors) {
-                if (f.team == a.team && f.pawn != a.pawn && Dist2D(f.pos, candFloor) < coverSepCm) {
+                if (f.team != a.team || f.pawn == a.pawn) continue;
+                if (Dist2D(f.pos, candFloor) < coverSepCm) {
+                    occupied = true;
+                    break;
+                }
+                auto fit = g_bots.find(f.pawn);
+                if (fit != g_bots.end() && fit->second.hasCover &&
+                    Dist2D(fit->second.coverPoint, candFloor) < coverSepCm) {
                     occupied = true;
                     break;
                 }
@@ -7280,6 +8025,13 @@ bool UpdateAntiTank(void* world, const LivingActor& a, BotRuntime& br,
         br.nextAtAt           = now + cdSec;
     };
 
+    // Req 2: Forbid AI AT rocket launchers (immediate abort + suppress tank-hunter flank!)
+    if (g_cfg.forbidAiAtWeapons) {
+        if (br.atEngaging) abortAt(2.0f, "forbidAt");
+        br.atHuntUntil = 0.0f;
+        return false;
+    }
+
     // Abort AT immediately if vaulting or enemy infantry closes within 7.5m (CQB rifle defense!)
     if (IsNativelyVaulting(a.moveComp) || br.vaultAligning) {
         if (br.atEngaging) abortAt(2.5f, "vault");
@@ -7898,6 +8650,7 @@ bool UpdateBotWeaponReload(void* world, const LivingActor& a, BotRuntime& br,
                            const LivingActor* locked, const std::vector<LivingActor>& actors,
                            float now, int& traceBudget, bool underFire, float lodCooldownScale) {
     if (!IsValidUObject(a.weapon) || IsAtLauncherWeapon(a.weapon) ||
+        ShouldBlockBotAtWeapon(g_cfg.forbidAiAtWeapons, false, IsAtRifleWeapon(a.weapon)) ||
         IsNativelyVaulting(a.moveComp) || br.vaultAligning) {
         br.botCanReloadWaitAt = -99.0f;
         if (br.botReloading && (!IsValidUObject(a.weapon) || IsAtLauncherWeapon(a.weapon) ||
@@ -8286,6 +9039,272 @@ bool HandleBotOutOfAmmo(const LivingActor& a, BotRuntime& br, const LivingActor*
     return true;
 }
 
+// ===========================================================================
+// Zombie Mod — Dedicated Simple Horde Charge & Native Lethal Melee Combat
+//   * Melee-only (auto-equips faction shovel/knife, never fires guns/grenades/AT)
+//   * Brainless relentless sprint straight toward the active strongpoint black circle
+//   * Wide multi-lane fan + encircling black-circle spread + individual repulsion
+//   * Distributed target aggro (avoids piling all zombies onto 1 human)
+//   * Native AShooterWeapon_Melee swing + OnMeleeAttackHitNotifyTriggered hit/kill
+// ===========================================================================
+std::unordered_map<void*, int> g_zombieTargetClaims;
+int64_t g_zombieKillLogs = 0;
+
+NavCommand UpdateZombieCombatAndGoal(const LivingActor& a, BotRuntime& br,
+                                     const std::vector<LivingActor>& actors,
+                                     float now) {
+    NavCommand cmd{};
+    // Always upright, never ADS, never suppress/grenade/AT/cover
+    br.outOfAmmo          = false;
+    br.usingSecondary     = false;
+    br.botReloading       = false;
+    br.botCanReloadWaitAt = -99.0f;
+    br.atEngaging         = false;
+    br.atReloading        = false;
+    br.mgSuppressing      = false;
+    br.autoSuppressing    = false;
+    br.suppressingSmoke   = false;
+    br.squadContactAim    = false;
+    br.alertAdsScan       = false;
+    br.hasCover           = false;
+    br.burstFollowThrough = false;
+    br.adsHoldUntil       = 0.0f;
+    br.urgentRushing      = true;
+    SetBotTargeting(a.pawn, br, false, now);
+    RequestStance(br, 0, kStancePrioCloseEnemy);
+
+    if (a.health < br.lastHealth - 0.5f) {
+        br.hurtAt = now;
+        g_stats.damageHits++;
+    }
+    br.lastHealth = a.health;
+
+    // 1. Guarantee melee weapon is equipped & has clean bot melee reach (215cm * 1.1 = 236cm <= 300cm native cap)
+    void* activeMelee = IsMeleeWeapon(a.weapon) ? a.weapon : nullptr;
+    if (!activeMelee) {
+        void* invMelee = FindMeleeWeaponInInventory(a.pawn);
+        if (invMelee && g_fnCharEquipWeapon && now >= br.drySwapUntil) {
+            ReleaseBotTrigger(a, br);
+            g_fnCharEquipWeapon(a.pawn, invMelee, true);
+            br.drySwapUntil = now + 0.55f;
+        }
+    } else if (IsBotOwnedWeaponInstance(activeMelee)) {
+        auto* mw = reinterpret_cast<uint8_t*>(activeMelee);
+        float& mRange = *reinterpret_cast<float*>(mw + 0xBB0);
+        if (std::isfinite(mRange) && mRange > 10.0f && mRange < 215.0f) {
+            mRange = 215.0f;
+        }
+    }
+
+    // 2. Finish prior melee trigger pulse cleanly (bCancel=false preserves swing montage!)
+    if (br.firing && now >= br.holdUntil) {
+        br.firing      = false;
+        br.burstWeapon = nullptr;
+        br.burstKind   = BurstKind::None;
+        SetBotWantsToFirePrimary(a.pawn, false);
+        if (g_fnWeapStopFire && IsValidUObject(a.weapon)) {
+            g_fnWeapStopFire(a.weapon, 1, false);
+        }
+    }
+
+    // 3. Resolve pending native melee hit trace at the apex of the swing (~0.22s after StartFire)
+    const uint8_t enemyTeam = (a.team == 1u) ? 2u : 1u;
+    if (br.zombieMeleeHitPending && now >= br.zombieMeleeHitAt) {
+        br.zombieMeleeHitPending = false;
+        const LivingActor* hitVictim = nullptr;
+        float hitVictimDist = 275.0f;
+        for (const auto& e : actors) {
+            if (e.team != enemyTeam || e.health <= 0.0f) continue;
+            const float d = Dist2D(a.pos, e.pos);
+            const float dz = std::fabs(e.pos.Z - a.pos.Z);
+            if (dz > 200.0f) continue;
+            if (e.pawn == br.zombieMeleeTarget && d <= 285.0f) {
+                hitVictim = &e;
+                hitVictimDist = d;
+                break;
+            }
+            if (d < hitVictimDist) {
+                hitVictim = &e;
+                hitVictimDist = d;
+            }
+        }
+        if (hitVictim && activeMelee && g_fnWeapMeleeHitNotify && IsValidUObject(hitVictim->pawn)) {
+            const float dx = hitVictim->pos.X - a.pos.X;
+            const float dy = hitVictim->pos.Y - a.pos.Y;
+            const float aimYaw = std::atan2(dy, dx);
+            const float targetZ = (hitVictim->stance == 2) ? (hitVictim->pos.Z - 14.0f) : ChestZ(*hitVictim);
+            const float aimPitch = std::clamp(
+                std::atan2(targetZ - EyeZ(a), std::max(35.0f, hitVictimDist)) * kRadDeg, -55.0f, 45.0f);
+            br.desiredYaw   = aimYaw;
+            br.desiredPitch = aimPitch;
+            br.aimYaw       = aimYaw;
+            br.lookPitch    = aimPitch;
+            br.hasAimBodyInit = true;
+            SetBotControlRotation(a.controller, { aimPitch, aimYaw * kRadDeg, 0.0f });
+            SetBotBodyYaw(a.pawn, aimYaw, 0.06f);
+
+            const auto* vp = reinterpret_cast<const uint8_t*>(hitVictim->pawn);
+            const float hpBefore = *reinterpret_cast<const float*>(vp + 0xAA4);
+            const uint8_t hsBefore = *(vp + 0xAB4);
+
+            g_fnWeapMeleeHitNotify(activeMelee);
+
+            const float hpAfter = *reinterpret_cast<const float*>(vp + 0xAA4);
+            const uint8_t hsAfter = *(vp + 0xAB4);
+            if (hpAfter < hpBefore - 0.5f || (hsBefore == 2 && hsAfter != 2)) {
+                g_stats.zombieMeleeHits++;
+                if (hpAfter <= 0.0f || hsAfter != 2) {
+                    g_stats.zombieMeleeKills++;
+                    g_zombieKillLogs++;
+                    if (g_log && (g_zombieKillLogs <= 12 || (g_zombieKillLogs % 10) == 0)) {
+                        char wnm[96]{};
+                        ReadUObjectName(activeMelee, wnm, sizeof(wnm));
+                        g_log("[ZOMBIE-KILL] #%lld zombieTeam=%u killer=0x%p victim=0x%p(bot=%d) dist=%.0fcm weap=%s hp=%.0f->%.0f",
+                              static_cast<long long>(g_stats.zombieMeleeKills),
+                              static_cast<unsigned>(a.team), a.pawn, hitVictim->pawn,
+                              hitVictim->isBot ? 1 : 0, hitVictimDist, wnm[0] ? wnm : "melee",
+                              hpBefore, hpAfter);
+                    }
+                }
+            }
+        }
+        br.zombieMeleeTarget = nullptr;
+    }
+
+    // 4. Determine active strongpoint black circle to swarm
+    const auto& tp = g_dir.teams[a.team];
+    bool hasSp = false;
+    FVector spPos{};
+    if (tp.hasAtk && tp.hasDef) {
+        // Warfare: 75% rush enemy strongpoint; 25% (or 40% if own point is contested) rush to clear own strongpoint
+        const bool swarmOwn = (tp.defUrgent && ((br.brainSlot % 5u) < 2u)) || ((br.brainSlot % 4u) == 0u);
+        spPos = swarmOwn ? tp.def.pos : tp.atk.pos;
+        hasSp = true;
+    } else if (tp.hasAtk) {
+        spPos = tp.atk.pos;
+        hasSp = true;
+    } else if (tp.hasDef) {
+        spPos = tp.def.pos;
+        hasSp = true;
+    }
+
+    const float distToSp = hasSp ? Dist2D(a.pos, spPos) : 999999.0f;
+
+    // 5. Pick closest distributed living human/enemy within aggro chase radius
+    const bool recentlyHurt = (now - br.hurtAt) < 5.0f;
+    const float chaseRadiusCm = recentlyHurt ? 14000.0f : (distToSp < 5500.0f ? 11500.0f : 7800.0f);
+    const LivingActor* chaseTarget = nullptr;
+    float bestScore = 1e30f;
+    float bestDist  = 1e30f;
+
+    for (const auto& e : actors) {
+        if (e.team != enemyTeam || e.health <= 0.0f) continue;
+        if (std::fabs(e.pos.Z - a.pos.Z) > 900.0f) continue;
+        const float d = Dist2D(a.pos, e.pos);
+        if (d > chaseRadiusCm) continue;
+        const int claimers = g_zombieTargetClaims[e.pawn];
+        float score = ComputeZombieTargetScore(d, claimers);
+        if (hasSp && Dist2D(e.pos, spPos) < 4800.0f) score -= 1200.0f; // Prioritize humans inside/near black circle
+        if (e.pawn == br.targetPawn) score -= 850.0f;                  // Mild target stickiness
+        if (score < bestScore) {
+            bestScore   = score;
+            bestDist    = d;
+            chaseTarget = &e;
+        }
+    }
+
+    if (chaseTarget) {
+        g_zombieTargetClaims[chaseTarget->pawn]++;
+        br.meleeCharging = true;
+        br.targetPawn    = chaseTarget->pawn;
+        br.targetPos     = chaseTarget->pos;
+        br.targetDist    = bestDist;
+        br.targetSeenAt  = now;
+        br.tacState      = 2;
+
+        const float dx = chaseTarget->pos.X - a.pos.X;
+        const float dy = chaseTarget->pos.Y - a.pos.Y;
+        const float targetZ = (chaseTarget->stance == 2) ? (chaseTarget->pos.Z - 14.0f) : ChestZ(*chaseTarget);
+        br.desiredYaw   = std::atan2(dy, dx);
+        br.desiredPitch = std::clamp(std::atan2(targetZ - EyeZ(a), std::max(40.0f, bestDist)) * kRadDeg, -55.0f, 45.0f);
+
+        cmd.wantMove   = (bestDist > 115.0f);
+        // Drop sprint at <= 320cm so bIsRunning is cleanly false when entering 230cm melee swing range!
+        cmd.wantSprint = (bestDist > 320.0f) && !br.firing && !br.zombieMeleeHitPending;
+        cmd.lookAtGoal = (bestDist > 340.0f);
+        cmd.goal       = { chaseTarget->pos.X, chaseTarget->pos.Y, chaseTarget->pos.Z - a.hh };
+
+        if (bestDist <= 320.0f) {
+            SetBotRunning(a.pawn, br, false);
+        }
+
+        // Trigger native melee swing when within 230cm!
+        if (bestDist <= 230.0f && std::fabs(chaseTarget->pos.Z - a.pos.Z) <= 185.0f &&
+            activeMelee && !IsNativelyVaulting(a.moveComp) && !br.vaultAligning) {
+            if (!br.firing && !br.zombieMeleeHitPending && now >= br.nextMeleeSwingAt && g_fnWeapStartFire) {
+                SetBotRunning(a.pawn, br, false);
+                SetBotControlRotation(a.controller, { br.desiredPitch, br.desiredYaw * kRadDeg, 0.0f });
+                SetBotWantsToFirePrimary(a.pawn, true);
+                g_fnWeapStartFire(activeMelee, 1);
+                br.firing                = true;
+                br.burstWeapon           = activeMelee;
+                br.burstKind             = BurstKind::None;
+                br.holdUntil             = now + 0.12f;
+                br.zombieMeleeHitPending = true;
+                br.zombieMeleeHitAt      = now + 0.22f;
+                br.zombieMeleeTarget     = chaseTarget->pawn;
+                br.nextMeleeSwingAt      = now + 0.72f;
+                g_stats.zombieSwings++;
+            }
+        }
+        return cmd;
+    }
+
+    // 6. No human in immediate chase range -> relentless spread-out horde rush into the black circle!
+    br.meleeCharging = false;
+    br.targetPawn    = nullptr;
+    br.targetDist    = 0.0f;
+    br.tacState      = 1;
+
+    if (hasSp) {
+        if (now >= br.zombieWanderAt) {
+            br.zombieWanderAt    = now + 7.0f + static_cast<float>(br.brainSlot % 7u);
+            br.zombieWanderAngle = static_cast<float>(br.brainSlot) * 2.399963f + Rand01() * 1.1f;
+        }
+        FVector goal = spPos;
+        if (distToSp > 3400.0f) {
+            // Wide multi-lane fan while charging toward the black circle
+            const float invD = 1.0f / std::max(1.0f, distToSp);
+            const float dirX = (spPos.X - a.pos.X) * invD;
+            const float dirY = (spPos.Y - a.pos.Y) * invD;
+            const float lat  = ComputeZombieLaneOffsetCm(br.brainSlot, distToSp);
+            // Aim at an encircling point on the black circle rim plus lateral lane offset
+            const float rimAng = static_cast<float>(br.brainSlot) * 2.399963f;
+            const float rimR   = 900.0f + static_cast<float>(br.brainSlot % 5u) * 450.0f;
+            goal.X = spPos.X + std::cos(rimAng) * rimR - dirY * lat;
+            goal.Y = spPos.Y + std::sin(rimAng) * rimR + dirX * lat;
+        } else {
+            // Inside/around black circle: fan out and sweep across the entire capture zone (8m..34m)
+            const float r = 800.0f + static_cast<float>(br.brainSlot % 7u) * 420.0f;
+            goal.X = spPos.X + std::cos(br.zombieWanderAngle) * r;
+            goal.Y = spPos.Y + std::sin(br.zombieWanderAngle) * r;
+        }
+        HLLNav::Vec3 snapped{};
+        if (HLLNav::ProjectToNavMesh({ goal.X, goal.Y, goal.Z }, 450.0f, 600.0f, snapped)) {
+            goal = { snapped.X, snapped.Y, snapped.Z };
+        }
+        cmd.wantMove   = (Dist2D(a.pos, goal) > 180.0f);
+        cmd.wantSprint = true;
+        cmd.lookAtGoal = true;
+        cmd.goal       = goal;
+    } else {
+        cmd.wantMove   = false;
+        cmd.wantSprint = false;
+        cmd.lookAtGoal = false;
+    }
+    return cmd;
+}
+
 void UpdateCombat(void* world, const LivingActor& a, BotRuntime& br, SquadState& sq,
                   const std::vector<LivingActor>& actors, float now, float dt,
                   int& traceBudget, bool nearHuman, const FVector* humanPos,
@@ -8494,11 +9513,16 @@ void UpdateCombat(void* world, const LivingActor& a, BotRuntime& br, SquadState&
                                      (sq.order.task == SquadTask::DefDisperse && !br.defSlotSettled));
     br.urgentRushing = urgentRushOutside || defLayerFanout;
     const bool onFlank = sq.order.stage == Maneuver::Swing || sq.order.stage == Maneuver::Overwatch;
-    // Revive EQS cover for attackers >30m from strongpoint who are suppressed (>30) or precision semi/bolt marksmen
+    // P2: Unshackle single-soldier EQS cover & A/B fireteam bounding for attackers >24m from strongpoint:
+    // suppressed (>16), under fire, precision marksmen, AtkSuppress, OR the Base-of-Fire half during mid-range bounding!
+    const bool isBoundingBaseOfFire = !atkCharging && (distToGoalNow > 2400.0f) &&
+                                      (br.targetDist >= 1600.0f || now < sq.contactUntil) &&
+                                      ((br.slotInSquad % 2) == sq.boundingGroup);
     const bool allowAttackerCover = (sq.order.role == SquadRole::Attack) &&
-                                    (distToGoalNow > 3000.0f) &&
+                                    (distToGoalNow > 2400.0f) &&
                                     !defCritRecall &&
-                                    (br.suppression > 30.0f || isPrecisionRifle || sq.order.task == SquadTask::AtkSuppress);
+                                    (br.suppression > 16.0f || underFire || isPrecisionRifle ||
+                                     sq.order.task == SquadTask::AtkSuppress || isBoundingBaseOfFire);
     if ((urgentRushOutside || defLayerFanout) && locked && !allowAttackerCover) {
         // Critical (alert=2) recall tightens mid-run halt-to-fight distance to <18m!
         const float maxUrgDist = defCritRecall ? 1800.0f
@@ -8767,6 +9791,7 @@ void UpdateCombat(void* world, const LivingActor& a, BotRuntime& br, SquadState&
             br.burstLastAimPos    = { found->pos.X, found->pos.Y, foundAimZ + 25.0f };
             br.hasBurstLastAimPos = true;
             br.burstFollowThrough = false;
+            RecordEnemySightingForGrIntel(a.team, found->pos, now);
             BroadcastSquadContact(sq, a, br, found->pos, found->pawn, now);
             locked = found;
         } else {
@@ -8814,6 +9839,35 @@ void UpdateCombat(void* world, const LivingActor& a, BotRuntime& br, SquadState&
 
     // Native C++ AntiTank Rocket Launcher Engagement (role==7, Bazooka/Panzerschreck/PIAT ONLY vs live enemy tanks)
     if (UpdateAntiTank(world, a, br, actors, now, traceBudget, humanPos)) {
+        return;
+    }
+
+    // Req 2: If ForbidAiAtWeapons is ON and bot is holding an AT rocket launcher or AT rifle (PTRS-41 / Boys),
+    // immediately cease fire and swap to a non-AT firearm (or melee) so neither rockets nor AT rifles are ever fired.
+    if (ShouldBlockBotAtWeapon(g_cfg.forbidAiAtWeapons, IsAtLauncherWeapon(a.weapon), IsAtRifleWeapon(a.weapon))) {
+        ReleaseBotTrigger(a, br);
+        SetBotTargeting(a.pawn, br, false, now);
+        br.adsHoldUntil     = 0.0f;
+        br.mgSuppressing    = false;
+        br.autoSuppressing  = false;
+        br.suppressingSmoke = false;
+        if (g_fnCharEquipWeapon && now >= br.drySwapUntil) {
+            void* swapWeap = FindLoadedFirearmInInventory(a.pawn, a.weapon, false);
+            if (!swapWeap) {
+                const auto& inv = *reinterpret_cast<const TArrayRaw<void*>*>(reinterpret_cast<const uint8_t*>(a.pawn) + 0x8C0);
+                if (inv.Data && inv.Num > 0 && inv.Num <= 16) {
+                    for (int32_t i = 0; i < inv.Num; ++i) {
+                        void* w = inv.Data[i];
+                        if (w && w != a.weapon && IsNonAtFirearmWeapon(w)) { swapWeap = w; break; }
+                    }
+                }
+            }
+            if (!swapWeap) swapWeap = FindMeleeWeaponInInventory(a.pawn);
+            if (swapWeap) {
+                g_fnCharEquipWeapon(a.pawn, swapWeap, true);
+                br.drySwapUntil = now + 0.8f;
+            }
+        }
         return;
     }
 
@@ -9162,24 +10216,24 @@ void UpdateCombat(void* world, const LivingActor& a, BotRuntime& br, SquadState&
     SetBotTargeting(a.pawn, br, true, now);
 
     // Suppression-driven Cover, Crouch, Prone & Peek Decision Table:
-    // Unlocked EQS cover (3..7m) for attackers >30m from strongpoint who are suppressed (>30) or precision marksmen!
+    // P2: Unshackled EQS cover (3..8.5m) for suppressed, precision, overwatch & A/B fireteam base-of-fire attackers!
     const bool heavySupp = br.suppression > 60.0f;
     const bool lockedProne = (br.stance == 2 && now < br.stanceLockedUntil && br.targetDist >= 1000.0f && !defCritRecall);
     const bool offAtkKeepPushing = offAtkPush && !allowAttackerCover && br.targetDist > 2000.0f;
     const bool wantCloseFlank = (urgentRushOutside && !allowAttackerCover) || defLayerFanout || offAtkKeepPushing ||
-        (!heavySupp && !lockedProne && !isPrecisionRifle && (br.targetDist < 1200.0f ||
+        (!heavySupp && !lockedProne && !isPrecisionRifle && !allowAttackerCover && (br.targetDist < 1200.0f ||
         (offAtkPush && !allowAttackerCover && br.targetDist > 1800.0f) ||
         (sq.order.stage != Maneuver::Overwatch && IsCloseAssaultRole(a) && br.targetDist < 2200.0f)));
     if (!wantCloseFlank && !lockedProne) {
-        if ((heavySupp || (allowAttackerCover && br.suppression > 30.0f)) && !br.hasCover && now >= br.coverSearchAt - 0.8f) {
+        if ((heavySupp || (allowAttackerCover && (br.suppression > 16.0f || underFire))) && !br.hasCover && now >= br.coverSearchAt - 1.2f) {
             br.coverSearchAt = now;
         }
-        const float coverRad = allowAttackerCover ? 700.0f : 850.0f;
-        TryFindCover(world, a, br, *locked, actors, now, traceBudget, underFire || heavySupp || br.suppression > 30.0f, lodCooldownScale, coverRad);
+        const float coverRad = allowAttackerCover ? 850.0f : 950.0f;
+        TryFindCover(world, a, br, *locked, actors, now, traceBudget, underFire || heavySupp || br.suppression > 16.0f, lodCooldownScale, coverRad);
     } else if (wantCloseFlank) {
         br.hasCover = false;
     }
-    const bool inCover = br.hasCover && Dist2D(a.pos, br.coverPoint) < 185.0f;
+    const bool inCover = br.hasCover && Dist2D(a.pos, br.coverPoint) < 225.0f;
     const bool movingToCover = br.hasCover && !inCover && !lockedProne;
     const bool losFresh = br.muzzleClear && ((now - br.targetSeenAt) < 0.55f);
 
@@ -9478,25 +10532,29 @@ float SlotSpread(int slot, bool combat = false) {
     return combat ? (base * 1.25f) : base;
 }
 
-FVector ApproachGoal(const SquadOrder& o, const FVector& pos, int slot, float feetZ, bool combat = false) {
+FVector ApproachGoal(const SquadOrder& o, const FVector& pos, int slot, float feetZ, bool combat = false, int platoonIdx = 0) {
     const float depth = (o.goal.X - pos.X) * o.ax + (o.goal.Y - pos.Y) * o.ay;
     const float flank = (o.lane < 0 ? -1.0f : 1.0f);
-    // 3 wide tactical lanes: Left (-1) ~65-95m, Center (0), Right (+1) ~65-95m, converging on perimeter edges.
+    // 3 wide tactical lanes: Left (-1) ~65-95m, Center (0), Right (+1) ~65-95m, with per-squad sub-corridor
+    // offset (subLat / subDepth) that smoothly tapers to 0 near the strongpoint so squads advance in parallel echelons!
     const float stride = std::clamp((depth - 1800.0f) / 7200.0f, 0.0f, 1.0f);
     const float width = g_dir.isOffensive
-        ? std::min(7500.0f, 6500.0f * static_cast<float>(std::abs(o.lane)))
-        : std::min(9500.0f, 8000.0f * static_cast<float>(std::abs(o.lane)));
+        ? std::min(8200.0f, 6800.0f * static_cast<float>(std::abs(o.lane)))
+        : std::min(10500.0f, 8400.0f * static_cast<float>(std::abs(o.lane)));
     const float edge = std::min(1650.0f, 850.0f * static_cast<float>(std::abs(o.lane)));
+    const int sqSubBucket = std::abs(platoonIdx) % 5; // 5 distinct sub-corridors per lane (-24..-12..0..+12..+24m)
+    const float subLat    = (static_cast<float>(sqSubBucket) - 2.0f) * 1200.0f * stride;
+    const float subDepth  = (static_cast<float>((std::abs(platoonIdx) * 3) % 5) - 2.0f) * 550.0f * stride;
     const float botAcross = (pos.X - o.goal.X) * o.cx + (pos.Y - o.goal.Y) * o.cy;
     if (o.lane != 0 && botAcross * flank > 6500.0f && depth < 5500.0f) {
-        // Approaching directly from a lateral flank garrison (130..230m off strongpoint):
+        // Approaching directly from a lateral flank garrison (115..235m off strongpoint):
         // fan out along the strongpoint axis and drive straight inward on the flank!
-        const float alongSpread = std::clamp(SlotSpread(slot, combat) * 0.75f, -1600.0f, 1600.0f);
+        const float alongSpread = std::clamp(SlotSpread(slot, combat) * 0.85f + subDepth, -2400.0f, 2400.0f);
         const float nextAcross  = std::max(edge, botAcross * flank - 5600.0f) * flank;
         return OffsetFromGoal(o, alongSpread, nextAcross, feetZ);
     }
-    const float lateral = flank * (edge + (width - edge) * stride) + SlotSpread(slot, combat) * (0.55f + 0.45f * stride);
-    return OffsetFromGoal(o, std::min(0.0f, 5600.0f - depth), lateral, feetZ);
+    const float lateral = flank * (edge + (width - edge) * stride) + subLat + SlotSpread(slot, combat) * (0.60f + 0.45f * stride);
+    return OffsetFromGoal(o, std::min(0.0f, 5600.0f - depth + subDepth), lateral, feetZ);
 }
 
 NavCommand PlanFlank(const LivingActor& a, BotRuntime& br, const SquadState& sq, float now) {
@@ -9605,7 +10663,7 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
     }
     // AT Tank-Hunter Maneuver: when an enemy tank is nearby (<165m) without clear LOS, AT bot actively flanks/moves
     // into a clear 25..95m firing lane (ignoring distant rifle duels >16m)!
-    if (a.role == 7 && now < br.atHuntUntil && (!br.targetPawn || br.targetDist > 1600.0f)) {
+    if (!g_cfg.forbidAiAtWeapons && a.role == 7 && now < br.atHuntUntil && (!br.targetPawn || br.targetDist > 1600.0f)) {
         const float dHunt = Dist2D(a.pos, br.atHuntGoal);
         if (dHunt > 200.0f) {
             br.tacState = 2;
@@ -9648,10 +10706,14 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
          (br.hasDefSlot && br.defSlotSector == sq.order.sectorIndex && !br.defSlotSettled &&
           Dist2D(a.pos, br.defSlotPos) > 1000.0f)));
     const bool isPrecisionPlan    = IsPrecisionRifleWeapon(a.weapon);
+    const bool isBoundingBasePlan = !atkCharging && (planGoalDist > 2400.0f) &&
+                                    (br.targetDist >= 1600.0f || now < sq.contactUntil) &&
+                                    ((br.slotInSquad % 2) == sq.boundingGroup);
     const bool allowAttackerCoverPlan = (sq.order.role == SquadRole::Attack) &&
-                                        (planGoalDist > 3000.0f) &&
+                                        (planGoalDist > 2400.0f) &&
                                         !defCritRecallPlan &&
-                                        (br.suppression > 30.0f || isPrecisionPlan || sq.order.task == SquadTask::AtkSuppress);
+                                        (br.suppression > 16.0f || isPrecisionPlan ||
+                                         sq.order.task == SquadTask::AtkSuppress || isBoundingBasePlan);
 
     // Active MachineGun belt-dump or FullAuto suppression/follow-through: plant feet and deliver the burst!
     if ((br.autoSuppressing || br.burstFollowThrough ||
@@ -9661,7 +10723,9 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
         return cmd;
     }
 
-    if (!urgentRushOutside && !defFanningOutPlan && !offAtkFarPlan && (!offAtkAssaultPlan || (br.slotInSquad % 3 == 0)) &&
+    if (!urgentRushOutside && !defFanningOutPlan &&
+        (!offAtkFarPlan || isBoundingBasePlan) &&
+        (!offAtkAssaultPlan || (br.slotInSquad % 3 == 0)) &&
         !br.targetPawn && br.squadContactAim && now < sq.contactUntil && now >= br.sqReactAt) {
         // Intra-squad fireteam role split: FullAuto/MG hold base-of-fire; Semi/Bolt & assault flankers bound/engage
         const bool isBaseOfFire = (sq.order.task == SquadTask::AtkSuppress) ||
@@ -9702,10 +10766,26 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
         br.patrolExpireAt = 0.0f;
     }
 
-    // Locomotion FSM active overrides (mutually exclusive: VaultOrClimb / LaneEscape / SlopeDetour)
+    // Locomotion FSM active overrides (mutually exclusive: VaultOrClimb / DropDown / LaneEscape / SlopeDetour)
     if (br.locoState == LocoState::VaultOrClimb) {
         cmd.lookAtGoal = false;
         return cmd;
+    }
+    if (br.locoState == LocoState::DropDown && now < br.locoStateUntil && !br.suppressingSmoke) {
+        const uint8_t curMode = a.moveComp ? *(reinterpret_cast<const uint8_t*>(a.moveComp) + 0x168) : 1u;
+        const bool landedAtBottom = (curMode == 1u) && (feet.Z <= br.locoWaypoint.Z + 55.0f) &&
+                                    (Dist2D(a.pos, br.locoWaypoint) < 125.0f);
+        if (!landedAtBottom) {
+            cmd.wantMove   = true;
+            cmd.wantSprint = false;
+            cmd.lookAtGoal = (br.targetPawn == nullptr);
+            cmd.goal       = br.locoWaypoint;
+            return cmd;
+        }
+        br.locoState         = LocoState::NavFollow;
+        br.progressAnchorPos = a.pos;
+        br.hasProgressAnchor = true;
+        br.stuckSec          = 0.0f;
     }
     if (br.locoState == LocoState::LaneEscape && now < br.locoStateUntil && !br.suppressingSmoke) {
         if (Dist2D(a.pos, br.locoWaypoint) > 140.0f) {
@@ -10235,32 +11315,58 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
             FVector chosen{};
 
             if (teamDefUrgent) {
-                // Recalled squad: concentric black-circle rings (<=21.5m) with anti-GR clump awareness
-                br.defLayer = 0;
+                // Recalled squad: enforce hard black-circle cap (<=18 defenders inside 21.5m!)
+                // Excess recalled defenders automatically form a tight 25..46m outer defensive collar facing enemy approach!
+                int existingCircleSlots = 0;
+                for (const auto& f : actors) {
+                    if (f.team != a.team || !f.isBot || f.pawn == a.pawn) continue;
+                    auto fit = g_bots.find(f.pawn);
+                    if (fit != g_bots.end() && fit->second.hasDefSlot &&
+                        fit->second.defSlotSector == sq.order.sectorIndex &&
+                        Dist2D(fit->second.defSlotPos, goalPos) <= 2150.0f) {
+                        existingCircleSlots++;
+                    }
+                }
+                const bool overflowOuterCollar = (existingCircleSlots >= 18);
+                br.defLayer = overflowOuterCollar ? 1u : 0u;
                 for (int pass = 0; pass < 2 && !picked; ++pass) {
-                    const float minSep = (pass == 0) ? 850.0f : 560.0f;
+                    const float minSep = overflowOuterCollar ? ((pass == 0) ? 1050.0f : 720.0f)
+                                                             : ((pass == 0) ? 850.0f  : 580.0f);
                     for (int tries = 0; tries < 16 && !picked; ++tries) {
                         const int idx = hashId + tries * 3;
-                        const int ringSel = idx % 20;
                         float rad = 1900.0f;
                         float ang = sq.order.defAngle + static_cast<float>(idx) * 2.399963f;
-                        if (ringSel < 13) {
-                            rad = 1750.0f + static_cast<float>(ringSel % 4) * 100.0f;
-                            ang = sq.order.defAngle + static_cast<float>(ringSel) * (2.0f * kPi / 13.0f) +
-                                  static_cast<float>(tries) * 0.24f;
-                        } else if (ringSel < 19) {
-                            rad = 900.0f + static_cast<float>((ringSel - 13) % 3) * 150.0f;
-                            ang = sq.order.defAngle + static_cast<float>(ringSel - 13) * (2.0f * kPi / 6.0f) +
-                                  0.45f + static_cast<float>(tries) * 0.35f;
+                        if (overflowOuterCollar) {
+                            // 25..46m defensive collar biased toward enemy approach hemisphere
+                            const float frontYaw = std::atan2(ay, ax);
+                            const float spreadIdx = static_cast<float>(idx % 24) - 11.5f;
+                            ang = frontYaw + spreadIdx * 0.24f + static_cast<float>(tries) * 0.19f;
+                            rad = 2500.0f + static_cast<float>((idx + tries * 2) % 7) * 350.0f; // 25..46m
                         } else {
-                            rad = static_cast<float>(tries % 3) * 120.0f;
+                            const int ringSel = idx % 24;
+                            if (ringSel < 15) {
+                                rad = 1700.0f + static_cast<float>(ringSel % 4) * 115.0f;
+                                ang = sq.order.defAngle + static_cast<float>(ringSel) * (2.0f * kPi / 15.0f) +
+                                      static_cast<float>(tries) * 0.22f;
+                            } else if (ringSel < 22) {
+                                rad = 900.0f + static_cast<float>((ringSel - 15) % 3) * 165.0f;
+                                ang = sq.order.defAngle + static_cast<float>(ringSel - 15) * (2.0f * kPi / 7.0f) +
+                                      0.45f + static_cast<float>(tries) * 0.35f;
+                            } else {
+                                rad = static_cast<float>(tries % 3) * 140.0f;
+                            }
                         }
                         const HLLNav::Vec3 raw{ goalPos.X + std::cos(ang) * rad,
                                                 goalPos.Y + std::sin(ang) * rad, feet.Z };
                         HLLNav::Vec3 nav{};
                         const bool onNav = HLLNav::ProjectToNavMesh(raw, 450.0f, 650.0f, nav);
                         const FVector cand = onNav ? FVector{ nav.X, nav.Y, nav.Z } : FVector{ raw.X, raw.Y, raw.Z };
-                        if (Dist2D(cand, goalPos) > 2150.0f) continue;
+                        const float candD  = Dist2D(cand, goalPos);
+                        if (overflowOuterCollar) {
+                            if (candD < 2350.0f || candD > 4800.0f) continue;
+                        } else {
+                            if (candD > 2150.0f) continue;
+                        }
                         if (violatesFriendlyGr(cand)) continue;
                         if (isTooCloseToDefender(cand, minSep)) continue;
                         chosen    = cand;
@@ -10270,14 +11376,18 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
                 }
                 if (!picked) {
                     const float fallbackAng = static_cast<float>(hashId) * 2.399963f;
-                    const float fallbackRad = 700.0f + static_cast<float>(hashId % 5) * 300.0f;
+                    const float fallbackRad = overflowOuterCollar
+                        ? (2700.0f + static_cast<float>(hashId % 5) * 400.0f)
+                        : (700.0f + static_cast<float>(hashId % 5) * 300.0f);
                     HLLNav::Vec3 raw{ goalPos.X + std::cos(fallbackAng) * fallbackRad,
                                       goalPos.Y + std::sin(fallbackAng) * fallbackRad, feet.Z };
                     HLLNav::Vec3 nav{};
                     projected = HLLNav::ProjectToNavMesh(raw, 450.0f, 650.0f, nav);
-                    chosen = (projected && Dist2D({ nav.X, nav.Y, nav.Z }, goalPos) <= 2150.0f)
+                    const float navD = projected ? Dist2D({ nav.X, nav.Y, nav.Z }, goalPos) : 0.0f;
+                    const bool okRange = overflowOuterCollar ? (navD >= 2350.0f && navD <= 4800.0f) : (navD <= 2150.0f);
+                    chosen = (projected && okRange)
                         ? FVector{ nav.X, nav.Y, nav.Z } : FVector{ raw.X, raw.Y, raw.Z };
-                    chosen = repelFromFriendlyGr(chosen, true);
+                    chosen = repelFromFriendlyGr(chosen, !overflowOuterCollar);
                 }
                 br.defSlotUrgent    = true;
                 br.defSlotIsCoreRim = false;
@@ -10305,7 +11415,7 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
 
                 auto computeOuterPerimBase = [&]() -> FVector {
                     if (sq.order.hasTaskAnchor) return sq.order.taskAnchorPos;
-                    const auto& fan = kDefPerimFan[hashId % 9];
+                    const auto& fan = kDefPerimFan[hashId % kDefPerimFanCount];
                     const float ang = std::atan2(ay, ax) + fan.relAngleRad;
                     return { goalPos.X + std::cos(ang) * fan.radiusCm,
                              goalPos.Y + std::sin(ang) * fan.radiusCm, feet.Z };
@@ -10351,15 +11461,15 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
                                 const float ang = static_cast<float>(hashId + tries * 2) * 2.399963f;
                                 const FVector clamped = clampRadialBand(
                                     baseAnchor.X + std::cos(ang) * rad,
-                                    baseAnchor.Y + std::sin(ang) * rad, 4600.0f, 11800.0f);
+                                    baseAnchor.Y + std::sin(ang) * rad, 4600.0f, 14800.0f);
                                 raw.X = clamped.X;
                                 raw.Y = clamped.Y;
                             } else {
                                 const float ang = static_cast<float>(hashId + tries * 3) * 2.399963f;
-                                const float rad = 1200.0f + static_cast<float>((hashId + tries * 2) % 5) * 400.0f; // 12..28m
+                                const float rad = 1200.0f + static_cast<float>((hashId + tries * 2) % 5) * 420.0f; // 12..29m
                                 const FVector clamped = clampRadialBand(
                                     baseAnchor.X + std::cos(ang) * rad,
-                                    baseAnchor.Y + std::sin(ang) * rad, 4600.0f, 11900.0f);
+                                    baseAnchor.Y + std::sin(ang) * rad, 4600.0f, 15200.0f);
                                 raw.X = clamped.X;
                                 raw.Y = clamped.Y;
                             }
@@ -10404,7 +11514,7 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
                         } else if (dTask != SquadTask::DefDisperse) {
                             if (candGoalD < 4400.0f) continue; // Keep outer layers strictly outside 44m!
                             if ((dTask == SquadTask::DefForward || (dTask == SquadTask::DefTankScreen && !tankAnchorActive)) &&
-                                candGoalD > 12300.0f) continue; // Keep perimeter fan within 45..123m!
+                                candGoalD > 15500.0f) continue; // Keep dual-ring perimeter fan within 45..155m!
                         }
                         if (dTask == SquadTask::DefTankScreen && tankAnchorActive &&
                             IsInTankDangerZone(cand, tdDef.defTankPos, defTankYawRad, 1550.0f)) continue;
@@ -10690,6 +11800,40 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
         return cmd;
     }
 
+    // Attacker Deep Red-Zone / Flank Infiltration Squad (AtkInfiltrate):
+    // Push wide around the enemy strongpoint to the red-zone flank anchor (140..180m laterally) and hold security
+    // so AI Director can automatically establish a Red-Zone Flank GR there!
+    if (sq.order.role == SquadRole::Attack && sq.order.task == SquadTask::AtkInfiltrate && sq.order.hasTaskAnchor) {
+        const float lat  = SlotSpread(br.slotInSquad, false) * 0.95f;
+        const float back = (br.slotInSquad == 0) ? 0.0f : (-260.0f * static_cast<float>((br.slotInSquad + 1) / 2));
+        const FVector slot = ProjectOrderPoint(
+            FVector{ sq.order.taskAnchorPos.X + back * sq.order.ax + lat * sq.order.cx,
+                     sq.order.taskAnchorPos.Y + back * sq.order.ay + lat * sq.order.cy,
+                     feet.Z }, 700.0f);
+        const float dInf = Dist2D(a.pos, slot);
+        br.tacState   = 6; // Swing / Infiltrate
+        br.inHoldZone = false;
+        if (dInf > 750.0f) {
+            RequestStance(br, 0, kStancePrioMove);
+            cmd.wantMove   = true;
+            cmd.wantSprint = (dInf > 1800.0f);
+            cmd.goal       = slot;
+        } else {
+            SetBotRunning(a.pawn, br, false);
+            RequestStance(br, 1, kStancePrioPatrol);
+            cmd.wantMove   = false;
+            cmd.lookAtGoal = false;
+            const float fallbackYaw = std::atan2(goalPos.Y - a.pos.Y, goalPos.X - a.pos.X);
+            if (IsBotInCombatZone(a, br, sq, now) && !IsBotWeaponReloading(a, br)) {
+                ApplyAlertAdsScan(a, br, sq, now, fallbackYaw);
+            } else {
+                br.desiredYaw   = fallbackYaw;
+                br.desiredPitch = 0.0f;
+            }
+        }
+        return cmd;
+    }
+
     // Attacker MultiAxisPincer Enemy GR-Hunt Squad: route directly toward detected enemy GR near atk.pos!
     if (isPincerGrHunt && Dist2D(a.pos, sq.order.taskAnchorPos) > 480.0f) {
         const float spread = SlotSpread(br.slotInSquad, false) * 0.6f;
@@ -10753,35 +11897,52 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
             };
             const float approachAng = std::atan2(-sq.order.ay, -sq.order.ax);
             const int hashId = std::abs(a.platoonIdx * 7 + br.slotInSquad * 3 + br.atkChargeSlotSeed * 5);
+            // Count how many charging attackers already claimed slots inside 21.5m; overflow wraps 22..29m assault collar!
+            int innerChargeCount = 0;
+            for (const auto& f : actors) {
+                if (f.team != a.team || !f.isBot || f.pawn == a.pawn) continue;
+                auto fit = g_bots.find(f.pawn);
+                if (fit != g_bots.end() && fit->second.hasAtkChargeSlot &&
+                    fit->second.atkChargeSlotSector == sq.order.sectorIndex &&
+                    Dist2D(fit->second.atkChargeSlotPos, goalPos) <= 2150.0f) {
+                    innerChargeCount++;
+                }
+            }
+            const bool outerAssltRing = (innerChargeCount >= 18);
+            const float maxAllowedR   = outerAssltRing ? 2950.0f : 2150.0f;
             bool picked = false, projected = false;
             FVector chosen{};
             for (int pass = 0; pass < 2 && !picked; ++pass) {
-                const float minSep = (pass == 0) ? 650.0f : 450.0f;
-                for (int tries = 0; tries < 14 && !picked; ++tries) {
+                const float minSep = (pass == 0) ? 750.0f : 520.0f;
+                for (int tries = 0; tries < 16 && !picked; ++tries) {
                     const int idx = hashId + tries * 3;
-                    const int ringSel = idx % 20;
+                    const int ringSel = idx % 32;
                     float rad = 1800.0f;
                     float ang = approachAng + static_cast<float>(idx) * 2.399963f;
-                    if (ringSel < 12) {
-                        // Outer-inside ring: 16.0..20.0m strictly inside black circle
-                        rad = 1600.0f + static_cast<float>(ringSel % 4) * 125.0f;
-                        ang = approachAng + static_cast<float>(ringSel) * (2.0f * kPi / 12.0f) +
-                              static_cast<float>(tries) * 0.25f;
-                    } else if (ringSel < 18) {
-                        // Mid-inside ring: 8.5..12.0m
-                        rad = 850.0f + static_cast<float>((ringSel - 12) % 3) * 150.0f;
-                        ang = approachAng + static_cast<float>(ringSel - 12) * (2.0f * kPi / 6.0f) +
+                    if (outerAssltRing) {
+                        rad = 2200.0f + static_cast<float>(ringSel % 5) * 175.0f; // 22..29m outer assault ring
+                        ang = approachAng + static_cast<float>(ringSel) * (2.0f * kPi / 32.0f) +
+                              static_cast<float>(tries) * 0.21f;
+                    } else if (ringSel < 20) {
+                        // Outer-inside ring: 15.5..20.5m strictly inside black circle (20 slots)
+                        rad = 1550.0f + static_cast<float>(ringSel % 5) * 125.0f;
+                        ang = approachAng + static_cast<float>(ringSel) * (2.0f * kPi / 20.0f) +
+                              static_cast<float>(tries) * 0.23f;
+                    } else if (ringSel < 29) {
+                        // Mid-inside ring: 8.0..13.0m (9 slots)
+                        rad = 800.0f + static_cast<float>((ringSel - 20) % 4) * 160.0f;
+                        ang = approachAng + static_cast<float>(ringSel - 20) * (2.0f * kPi / 9.0f) +
                               0.40f + static_cast<float>(tries) * 0.35f;
                     } else {
-                        // Center core: 0..3.0m
-                        rad = static_cast<float>(tries % 3) * 140.0f;
+                        // Center core: 0..4.0m (3 slots)
+                        rad = static_cast<float>(tries % 3) * 160.0f;
                     }
                     const HLLNav::Vec3 raw{ goalPos.X + std::cos(ang) * rad,
                                             goalPos.Y + std::sin(ang) * rad, feet.Z };
                     HLLNav::Vec3 nav{};
                     const bool onNav = HLLNav::ProjectToNavMesh(raw, 450.0f, 650.0f, nav);
                     const FVector cand = onNav ? FVector{ nav.X, nav.Y, nav.Z } : FVector{ raw.X, raw.Y, raw.Z };
-                    if (Dist2D(cand, goalPos) > 2150.0f) continue;
+                    if (Dist2D(cand, goalPos) > maxAllowedR) continue;
                     if (isTooCloseToCharger(cand, minSep)) continue;
                     chosen = cand;
                     projected = onNav;
@@ -10790,12 +11951,14 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
             }
             if (!picked) {
                 const float fallbackAng = approachAng + static_cast<float>(hashId) * 2.399963f;
-                const float fallbackRad = 650.0f + static_cast<float>(hashId % 5) * 280.0f;
+                const float fallbackRad = outerAssltRing
+                    ? (2300.0f + static_cast<float>(hashId % 4) * 150.0f)
+                    : (650.0f + static_cast<float>(hashId % 5) * 280.0f);
                 HLLNav::Vec3 raw{ goalPos.X + std::cos(fallbackAng) * fallbackRad,
                                   goalPos.Y + std::sin(fallbackAng) * fallbackRad, feet.Z };
                 HLLNav::Vec3 nav{};
                 projected = HLLNav::ProjectToNavMesh(raw, 450.0f, 650.0f, nav);
-                chosen = (projected && Dist2D({ nav.X, nav.Y, nav.Z }, goalPos) <= 2150.0f)
+                chosen = (projected && Dist2D({ nav.X, nav.Y, nav.Z }, goalPos) <= maxAllowedR)
                     ? FVector{ nav.X, nav.Y, nav.Z } : FVector{ raw.X, raw.Y, raw.Z };
             }
             br.atkChargeSlotPos       = chosen;
@@ -11004,7 +12167,7 @@ NavCommand PlanBotTacticalGoal(const LivingActor& a, BotRuntime& br, SquadState&
     // Keep approach lanes independent of temporary crowd repulsion. A 38 m
     // repulsion vector could push leaders past the edge of the capture zone.
     const bool inFight = (now - sq.lastContactAt) < 6.0f || (now - br.lastEnemyAt) < 6.0f;
-    FVector target = ApproachGoal(sq.order, a.pos, br.slotInSquad, feet.Z, inFight);
+    FVector target = ApproachGoal(sq.order, a.pos, br.slotInSquad, feet.Z, inFight, a.platoonIdx);
     if (sq.order.role == SquadRole::Defend) {
         const float angle = sq.order.defAngle + (static_cast<float>(br.slotInSquad) - 2.5f) * 0.42f;
         const float rad = 1150.0f + static_cast<float>(br.slotInSquad % 3) * 350.0f;
@@ -11024,6 +12187,7 @@ void ResetBotLocoFsm(BotRuntime& br) {
     br.partialEndSec     = 0.0f;
     br.vaultAligning     = false;
     br.vaultFromOffMesh  = false;
+    br.vaultDeepLink     = false;
     br.hasVaultNormal    = false;
     br.vaultStandRetryAt = 0.0f;
 }
@@ -11033,7 +12197,7 @@ bool FindClosestFriendlySpawnLocation(void* world, void* gameState, const Living
     const auto* gs = reinterpret_cast<const uint8_t*>(gameState);
     void* const* spData = *reinterpret_cast<void* const* const*>(gs + 0x410); // AShooterGameState::RegisteredSpawns
     const int32_t spNum = *reinterpret_cast<const int32_t*>(gs + 0x418);
-    if (!spData || spNum <= 0 || spNum > 512) return false;
+    if (!spData || spNum <= 0 || spNum > 4096) return false;
 
     float bestGoalDist = 1e30f;
     bool  found = false;
@@ -11074,16 +12238,19 @@ bool HitInfantry(const FHitResult_UE425& hit) {
 }
 
 // Short slope-aware forward ledge/wall probe used by State 0 (NavFollow).
-// Strictly ignores walkable slopes (ImpactNormal.Z >= 0.55f) and living infantry!
+// Strictly ignores walkable slopes (ImpactNormal.Z >= 0.70f, matching UE4 44.7 deg) and living infantry!
 enum class ForwardProbeKind : uint8_t {
     Clear          = 0,
-    ClimbableLedge = 1, // vertical face (nz < 0.55) with flat walkable top (nz >= 0.72) at +45..155cm
-    BlockingWall   = 2, // tall/sheer vertical barrier (nz < 0.55) not directly climbable
+    ClimbableLedge = 1, // vertical/steep face (nz < 0.70) with flat walkable top (nz >= 0.72) at +45..155cm
+    DeepClimbLedge = 2, // deep Kursk trench lip (155..195cm) -> handled by TryDeepTrenchClimbFallback!
+    BlockingWall   = 3, // tall/sheer vertical barrier (nz < 0.70) not directly climbable
 };
 
 struct ForwardProbeResult {
     ForwardProbeKind kind = ForwardProbeKind::Clear;
     FHitResult_UE425 hit{};
+    FVector          topLanding{};
+    bool             hasTopLanding = false;
 };
 
 ForwardProbeResult ProbeSlopeAwareForwardLedge(void* world, const LivingActor& a, float feetZ,
@@ -11094,21 +12261,21 @@ ForwardProbeResult ProbeSlopeAwareForwardLedge(void* world, const LivingActor& a
     FHitResult_UE425 hit{};
     bool gotWall = false;
 
-    // Ray 1: knee-height (48cm) short check (135cm) — hits vertical fences/ledges; ignores walkable ground (nz >= 0.55)!
+    // Ray 1: knee-height (48cm) short check (135cm) — hits vertical fences & steep 45-90 deg trench walls (nz < 0.70)!
     traceBudget--;
     const FVector p0{ a.pos.X, a.pos.Y, feetZ + 48.0f };
     const FVector p1{ a.pos.X + dirX * 135.0f, a.pos.Y + dirY * 135.0f, feetZ + 48.0f };
     if (LineTrace(world, p0, p1, 2 /*ECC_Pawn*/, a.pawn, a.weapon, hit) &&
-        (hit.Flags & 1u) != 0 && !HitInfantry(hit) && hit.ImpactNormal.Z < 0.55f) {
+        (hit.Flags & 1u) != 0 && !HitInfantry(hit) && hit.ImpactNormal.Z < 0.70f) {
         gotWall = true;
     }
 
-    // Ray 2 (if Ray 1 hit walkable slope or air): slope-parallel waist check for fences/walls built on uphill slopes!
+    // Ray 2 (if Ray 1 hit walkable slope or air): slope-parallel waist check for fences/walls/trench lips on slopes!
     if (!gotWall && traceBudget >= 2) {
         float gz120 = feetZ, nz120 = 0.0f;
         traceBudget--;
         const bool ok120 = GroundHeightAt(world, a.pawn, a.pos.X + dirX * 120.0f, a.pos.Y + dirY * 120.0f,
-                                          feetZ + 220.0f, 440.0f, gz120, nz120);
+                                          feetZ + 240.0f, 480.0f, gz120, nz120);
         const float slopeEndZ = (ok120 && nz120 >= 0.72f)
             ? std::clamp(gz120, feetZ - 120.0f, feetZ + 115.0f)
             : feetZ;
@@ -11117,7 +12284,7 @@ ForwardProbeResult ProbeSlopeAwareForwardLedge(void* world, const LivingActor& a
         if (LineTrace(world, { a.pos.X, a.pos.Y, feetZ + 72.0f },
                       { a.pos.X + dirX * 135.0f, a.pos.Y + dirY * 135.0f, slopeEndZ + 72.0f },
                       2 /*ECC_Pawn*/, a.pawn, a.weapon, hit2) &&
-            (hit2.Flags & 1u) != 0 && !HitInfantry(hit2) && hit2.ImpactNormal.Z < 0.55f) {
+            (hit2.Flags & 1u) != 0 && !HitInfantry(hit2) && hit2.ImpactNormal.Z < 0.70f) {
             hit = hit2;
             gotWall = true;
         }
@@ -11126,22 +12293,81 @@ ForwardProbeResult ProbeSlopeAwareForwardLedge(void* world, const LivingActor& a
     if (!gotWall) return out;
     out.hit = hit;
 
-    // Verify if the vertical face is a climbable 45-155cm ledge/fence with flat walkable top (nz >= 0.72f)
+    // Sample top landing perpendicular into the wall (-hit.ImpactNormal * 55cm, fallback dir * 55cm)
+    // so oblique approaches to a Kursk trench wall still find the flat rim!
     if (traceBudget >= 1) {
         traceBudget--;
+        float inX = dirX, inY = dirY;
+        const float nLen = std::hypot(hit.ImpactNormal.X, hit.ImpactNormal.Y);
+        if (nLen > 0.35f) {
+            inX = -hit.ImpactNormal.X / nLen;
+            inY = -hit.ImpactNormal.Y / nLen;
+        }
         float topZ = 0.0f, topNz = 0.0f;
-        const float topX = hit.ImpactPoint.X + dirX * 55.0f;
-        const float topY = hit.ImpactPoint.Y + dirY * 55.0f;
-        const bool topOk = GroundHeightAt(world, a.pawn, topX, topY, feetZ + 185.0f, 200.0f, topZ, topNz);
+        const float topX = hit.ImpactPoint.X + inX * 62.0f;
+        const float topY = hit.ImpactPoint.Y + inY * 62.0f;
+        const bool topOk = GroundHeightAt(world, a.pawn, topX, topY, feetZ + 225.0f, 250.0f, topZ, topNz);
         const float ledgeH = topZ - feetZ;
-        if (topOk && topNz >= 0.72f && ledgeH >= 45.0f && ledgeH <= 155.0f) {
-            out.kind = ForwardProbeKind::ClimbableLedge;
+        if (topOk && topNz >= 0.72f && ledgeH >= 44.0f && ledgeH <= 195.0f) {
+            out.topLanding    = { topX, topY, topZ };
+            out.hasTopLanding = true;
+            out.kind = (ledgeH <= 155.0f) ? ForwardProbeKind::ClimbableLedge : ForwardProbeKind::DeepClimbLedge;
             return out;
         }
     }
 
     out.kind = ForwardProbeKind::BlockingWall;
     return out;
+}
+
+// Verified climb-out helper for deep Kursk trenches (155..195cm) or steep earth lips rejected by UVaultingComponent.
+// Strictly verifies walkable top rim (nz >= 0.72, dz in [40, 198]cm), standing headroom (185cm), and open crest!
+bool TryDeepTrenchClimbFallback(void* world, const LivingActor& a, BotRuntime& br,
+                                const FVector& targetHint, float now, int& traceBudget) {
+    if (!world || !g_fnSetActorLoc || now < br.nextVaultAt || traceBudget < 3) return false;
+    if (a.stance == 2 || br.stance == 2) return false;
+    const float feetZ = a.pos.Z - a.hh;
+
+    float topZ = 0.0f, topNz = 0.0f;
+    traceBudget--;
+    if (!GroundHeightAt(world, a.pawn, targetHint.X, targetHint.Y, feetZ + 240.0f, 340.0f, topZ, topNz)) {
+        return false;
+    }
+    const float dz = topZ - feetZ;
+    if (topNz < 0.72f || dz < 40.0f || dz > 198.0f) return false;
+
+    // Verify clear standing headroom on top landing + clear arc over the trench lip
+    FHitResult_UE425 hHead{}, hArc{};
+    traceBudget -= 2;
+    if (LineTrace(world, { targetHint.X, targetHint.Y, topZ + 18.0f },
+                  { targetHint.X, targetHint.Y, topZ + a.hh * 2.0f + 12.0f },
+                  0 /*ECC_WorldStatic*/, a.pawn, nullptr, hHead) && (hHead.Flags & 1u) != 0) {
+        return false;
+    }
+    const float arcZ = topZ + 45.0f;
+    if (LineTrace(world, { a.pos.X, a.pos.Y, arcZ }, { targetHint.X, targetHint.Y, arcZ },
+                  0 /*ECC_WorldStatic*/, a.pawn, nullptr, hArc) && (hArc.Flags & 1u) != 0) {
+        return false;
+    }
+
+    if (br.stance > 0) CommitBotStanceNow(a.pawn, br, 0, now);
+    const FVector landPos{ targetHint.X, targetHint.Y, topZ + a.hh + 6.0f };
+    FHitResult_UE425 dummy{};
+    if (!g_fnSetActorLoc(a.pawn, &landPos, false, &dummy, true)) return false;
+
+    br.progressAnchorPos = landPos;
+    br.hasProgressAnchor = true;
+    br.netAnchorPos      = landPos;
+    br.netAnchorAt       = now;
+    br.stuckSec          = 0.0f;
+    br.offMeshFailCount  = 0;
+    br.nextVaultAt       = now + 2.20f;
+    br.locoState         = LocoState::NavFollow;
+    if (br.crowdIdx >= 0) {
+        HLLNav::SyncAgentTransform(br.crowdIdx, { landPos.X, landPos.Y, topZ }, { 0.0f, 0.0f, 0.0f }, 360.0f);
+    }
+    g_stats.fallbackClimbs++;
+    return true;
 }
 
 // Layer 2 Slope-Aware Corridor Scanner (replaces legacy flat-ray FindOpenBypassCorridor + FenceExit + Stage 1/2):
@@ -11194,13 +12420,23 @@ SlopeCorridorResult ScanSlopeAwareCorridor(void* world, const LivingActor& a,
         const float dx     = std::cos(ang);
         const float dy     = std::sin(ang);
 
-        // 1. Sample GroundHeightAt at 2.0m and 4.2m along candidate ray
-        float gz1 = feetZ, nz1 = 0.0f;
+        // 1. Sample GroundHeightAt at 1.0m (catches 1.3-1.8m Kursk trenches before jumping over them!), 2.0m, and 4.2m
+        float gzMid = feetZ, nzMid = 0.0f;
         traceBudget--;
-        const bool ok1 = GroundHeightAt(world, a.pawn, a.pos.X + dx * 200.0f, a.pos.Y + dy * 200.0f,
-                                        feetZ + 280.0f, 620.0f, gz1, nz1);
-        const float dz1 = gz1 - feetZ;
-        const bool seg1Walkable = ok1 && nz1 >= 0.72f && dz1 <= 200.0f * kMaxSlopeTan && dz1 >= -220.0f;
+        const bool okMid = GroundHeightAt(world, a.pawn, a.pos.X + dx * 100.0f, a.pos.Y + dy * 100.0f,
+                                          feetZ + 220.0f, 520.0f, gzMid, nzMid);
+        const float dzMid = gzMid - feetZ;
+        const bool midWalkable = okMid && nzMid >= 0.72f && dzMid <= 100.0f * kMaxSlopeTan && dzMid >= -160.0f;
+
+        float gz1 = feetZ, nz1 = 0.0f;
+        bool seg1Walkable = false;
+        if (midWalkable && traceBudget >= 2) {
+            traceBudget--;
+            const bool ok1 = GroundHeightAt(world, a.pawn, a.pos.X + dx * 200.0f, a.pos.Y + dy * 200.0f,
+                                            std::max(feetZ, gzMid) + 280.0f, 620.0f, gz1, nz1);
+            const float dz1 = gz1 - gzMid;
+            seg1Walkable = ok1 && nz1 >= 0.72f && dz1 <= 100.0f * kMaxSlopeTan && dz1 >= -180.0f;
+        }
 
         float gz2 = gz1, nz2 = 0.0f;
         bool seg2Walkable = false;
@@ -11213,14 +12449,14 @@ SlopeCorridorResult ScanSlopeAwareCorridor(void* world, const LivingActor& a,
         }
 
         if (!seg1Walkable) {
-            // On 0 deg straight toward goal, detect real vertical cliff/wall so caller can ReportObstacle
+            // On 0 deg straight toward goal, detect real vertical cliff/wall/trench face so caller can ReportObstacle
             if (i == 0 && traceBudget >= 1) {
                 traceBudget--;
                 FHitResult_UE425 hw{};
                 if (LineTrace(world, { a.pos.X, a.pos.Y, feetZ + 60.0f },
                               { a.pos.X + dx * 180.0f, a.pos.Y + dy * 180.0f, feetZ + 60.0f },
                               2 /*ECC_Pawn*/, a.pawn, a.weapon, hw) &&
-                    (hw.Flags & 1u) != 0 && hw.ImpactNormal.Z < 0.55f && !HitInfantry(hw)) {
+                    (hw.Flags & 1u) != 0 && hw.ImpactNormal.Z < 0.70f && !HitInfantry(hw)) {
                     res.hitWallFwd   = true;
                     res.fwdWallPt    = hw.ImpactPoint;
                     res.fwdWallNormZ = hw.ImpactNormal.Z;
@@ -11236,7 +12472,7 @@ SlopeCorridorResult ScanSlopeAwareCorridor(void* world, const LivingActor& a,
         const float endGroundZ   = useFull420 ? gz2    : gz1;
 
         // 2. Cast knee (+50cm) & chest (+118cm) rays PARALLEL to real ground slope!
-        //    Ignore any hit with ImpactNormal.Z >= 0.62f (walkable ground) or living infantry!
+        //    Ignore any hit with ImpactNormal.Z >= 0.70f (walkable ground) or living infantry!
         float clearCm = probeLen;
         const float ex = a.pos.X + dx * probeLen;
         const float ey = a.pos.Y + dy * probeLen;
@@ -11247,9 +12483,9 @@ SlopeCorridorResult ScanSlopeAwareCorridor(void* world, const LivingActor& a,
             if (LineTrace(world, { a.pos.X, a.pos.Y, feetZ + 50.0f },
                           { ex, ey, endGroundZ + 50.0f },
                           2 /*ECC_Pawn*/, a.pawn, a.weapon, hk) &&
-                (hk.Flags & 1u) != 0 && hk.ImpactNormal.Z < 0.62f && !HitInfantry(hk)) {
+                (hk.Flags & 1u) != 0 && hk.ImpactNormal.Z < 0.70f && !HitInfantry(hk)) {
                 clearCm = std::min(clearCm, hk.Distance);
-                if (i == 0 && hk.ImpactNormal.Z < 0.55f && hk.Distance < 180.0f) {
+                if (i == 0 && hk.ImpactNormal.Z < 0.68f && hk.Distance < 180.0f) {
                     res.hitWallFwd   = true;
                     res.fwdWallPt    = hk.ImpactPoint;
                     res.fwdWallNormZ = hk.ImpactNormal.Z;
@@ -11258,9 +12494,9 @@ SlopeCorridorResult ScanSlopeAwareCorridor(void* world, const LivingActor& a,
             if (LineTrace(world, { a.pos.X, a.pos.Y, feetZ + 118.0f },
                           { ex, ey, endGroundZ + 118.0f },
                           2 /*ECC_Pawn*/, a.pawn, a.weapon, hc) &&
-                (hc.Flags & 1u) != 0 && hc.ImpactNormal.Z < 0.62f && !HitInfantry(hc)) {
+                (hc.Flags & 1u) != 0 && hc.ImpactNormal.Z < 0.70f && !HitInfantry(hc)) {
                 clearCm = std::min(clearCm, hc.Distance);
-                if (i == 0 && !res.hitWallFwd && hc.ImpactNormal.Z < 0.55f && hc.Distance < 180.0f) {
+                if (i == 0 && !res.hitWallFwd && hc.ImpactNormal.Z < 0.68f && hc.Distance < 180.0f) {
                     res.hitWallFwd   = true;
                     res.fwdWallPt    = hc.ImpactPoint;
                     res.fwdWallNormZ = hc.ImpactNormal.Z;
@@ -11277,7 +12513,7 @@ SlopeCorridorResult ScanSlopeAwareCorridor(void* world, const LivingActor& a,
             if (LineTrace(world, { a.pos.X, a.pos.Y, feetZ + 26.0f },
                           { a.pos.X + dx * 140.0f, a.pos.Y + dy * 140.0f, shinEndZ + 26.0f },
                           2 /*ECC_Pawn*/, a.pawn, a.weapon, hs) &&
-                (hs.Flags & 1u) != 0 && hs.ImpactNormal.Z < 0.62f && !HitInfantry(hs)) {
+                (hs.Flags & 1u) != 0 && hs.ImpactNormal.Z < 0.70f && !HitInfantry(hs)) {
                 clearCm = std::min(clearCm, hs.Distance);
             }
         }
@@ -11396,6 +12632,18 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
     auto stepVaultOrClimb = [&]() -> bool {
         if (IsNativelyVaulting(a.moveComp)) return true;
 
+        // Deep trench climb link (155..195cm) -> directly use verified deep climb fallback without poisoning links!
+        if (br.vaultDeepLink) {
+            const FVector deepTarget{ br.vaultObsPos.X, br.vaultObsPos.Y, br.vaultObsPos.Z };
+            br.vaultDeepLink = false;
+            if (TryDeepTrenchClimbFallback(world, a, br, deepTarget, now, traceBudget)) {
+                return true;
+            }
+            const float obsYaw = std::atan2(br.vaultObsPos.Y - a.pos.Y, br.vaultObsPos.X - a.pos.X);
+            enterSlopeDetour(true, obsYaw, true);
+            return false;
+        }
+
         // Complete smooth pre-vault body alignment (~0.12-0.22s) and re-scan at aligned yaw
         if (br.vaultAligning) {
             SetBotRunning(a.pawn, br, false);
@@ -11421,8 +12669,17 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
                     }
                 }
             }
-            // Vault rejected after alignment -> blacklist obstacle & transition cleanly to SlopeDetour!
-            if (br.vaultObsNormalZ < 0.55f) {
+            // Native vault rejected after alignment -> try deep trench climb if there is a valid flat rim 44..195cm up!
+            const FVector rimHint{
+                a.pos.X + std::cos(br.vaultTargetYaw) * 115.0f,
+                a.pos.Y + std::sin(br.vaultTargetYaw) * 115.0f,
+                feet.Z
+            };
+            if (TryDeepTrenchClimbFallback(world, a, br, rimHint, now, traceBudget)) {
+                return true;
+            }
+            // Still rejected -> blacklist obstacle & transition cleanly to SlopeDetour!
+            if (br.vaultObsNormalZ < 0.70f) {
                 HLLNav::ReportObstacle(feet, br.vaultObsPos, br.crowdIdx, br.vaultObsNormalZ);
             }
             br.noVaultPos   = a.pos;
@@ -11441,6 +12698,12 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
             br.vaultStandRetryAt = 0.0f;
         }
 
+        // CRITICAL FIX: NEVER blacklist/ReportObstacle during vault cooldown! Simply return to NavFollow and keep walking!
+        if (now < br.nextVaultAt) {
+            br.locoState = LocoState::NavFollow;
+            return false;
+        }
+
         const bool wasCrouched = (a.stance == 1 || br.stance == 1);
         if (TryNativeVault(a, br, now, br.hasVaultNormal ? &br.vaultObsNormal : nullptr)) {
             br.offMeshFailCount = 0;
@@ -11454,13 +12717,21 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
             return true;
         }
 
-        // Vault rejected! For off-mesh links give 1 brief approach step if not yet stalled, else blacklist & SlopeDetour
-        if (br.vaultFromOffMesh && br.offMeshFailCount == 0 && br.stuckSec < 0.35f) {
-            br.offMeshFailCount++;
-            br.locoState = LocoState::NavFollow;
-            return false;
+        // Before blacklisting an off-mesh trench/wall link, try deep-climb fallback toward off-mesh end (if <=195cm)
+        if (br.vaultFromOffMesh) {
+            const FVector endHint{ br.vaultObsPos.X, br.vaultObsPos.Y, br.vaultObsPos.Z };
+            if (Dist2D(a.pos, endHint) <= 260.0f &&
+                TryDeepTrenchClimbFallback(world, a, br, endHint, now, traceBudget)) {
+                br.offMeshFailCount = 0;
+                return true;
+            }
+            if (br.offMeshFailCount < 2 && br.stuckSec < 1.2f) {
+                br.offMeshFailCount++;
+                br.locoState = LocoState::NavFollow;
+                return false;
+            }
         }
-        if (br.vaultObsNormalZ < 0.55f) {
+        if (br.vaultObsNormalZ < 0.70f) {
             HLLNav::ReportObstacle(feet, br.vaultObsPos, br.crowdIdx, br.vaultObsNormalZ);
         }
         br.offMeshFailCount = 0;
@@ -11505,6 +12776,16 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
         br.stuckSec += dt;
     }
 
+    // 6-second net-displacement anchor: catches trench-pacers who shuffle >=85cm back and forth along a
+    // trench floor without ever making >=2.5m net displacement!
+    if (br.netAnchorAt < 0.0f || Dist2D(a.pos, br.netAnchorPos) >= 250.0f || Dist2D(a.pos, cmd.goal) < 400.0f) {
+        br.netAnchorPos = a.pos;
+        br.netAnchorAt  = now;
+    } else if ((now - br.netAnchorAt) >= 6.0f && !br.targetPawn && !br.suppressingSmoke) {
+        br.stuckSec    = std::max(br.stuckSec, 4.2f);
+        br.netAnchorAt = now - 3.5f; // keep escalating if still trapped
+    }
+
     const HLLNav::AgentSteer steer = (br.crowdIdx >= 0) ? HLLNav::GetAgentSteer(br.crowdIdx, feet) : HLLNav::AgentSteer{};
     const float distSquadGoal = Dist2D(a.pos, squadTargetPos);
     const bool atPartialDeadEnd = steer.valid && steer.atCorridorEnd && steer.partialPath && (distSquadGoal > 2500.0f);
@@ -11525,11 +12806,12 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
     const float nearestEnemyDist = br.targetPawn
         ? br.targetDist
         : (((now - br.lastEnemyAt) < 4.5f) ? Dist2D(a.pos, br.lastEnemyPos) : 1e9f);
-    const bool humanTooClose = g_hasCachedHumanPos && (Dist2D(a.pos, g_cachedHumanPos) < 2500.0f);
-    // Allow verified ground-snapped local step-over even in-combat when stuck >= 10s with distant (>25m) enemies
-    // (fixes 32.8s open-desert LOS stalemate behind low ruin walls while keeping CQB fights pop-free!)
-    const bool inCombatStepOver = !outOfCombat && !humanTooClose && (a.stance != 2 && br.stance != 2) &&
-                                  (br.stuckSec >= 10.0f) && (nearestEnemyDist > 2500.0f);
+    const bool humanTooClose = IsNearAnyHuman(a.pos, 2500.0f);
+    // Allow verified ground-snapped local step-over even in-combat when stuck >= 10s (>25m enemy) OR >= 12s even near human
+    // so bots trapped in Kursk trenches near the player never freeze for 30-60s!
+    const bool inCombatStepOver = !outOfCombat && (a.stance != 2 && br.stance != 2) &&
+                                  ((!humanTooClose && br.stuckSec >= 10.0f && nearestEnemyDist > 2500.0f) ||
+                                   (br.stuckSec >= 12.0f && nearestEnemyDist > 1200.0f));
 
     // Helper: enter/step State 3 LaneEscape; returns true if bot performed clean ground-snapped step-over/redeploy
     auto runLaneEscape = [&](float fallbackDirX, float fallbackDirY) -> bool {
@@ -11624,7 +12906,10 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
                         haveEscapePos = true;
                     }
                 }
-            } else if (!haveEscapePos && (outOfCombat || br.stuckSec >= 15.0f)) {
+            }
+            // Independent fallback (no `else if` lockout!): if a close defender (<55m) still found no local step-over
+            // out of a Kursk trench, fall back cleanly to the closest friendly spawn location!
+            if (!haveEscapePos && (outOfCombat || br.stuckSec >= 14.0f)) {
                 haveEscapePos = FindClosestFriendlySpawnLocation(world, gameState, a, escapeGoal, spawnPos);
             }
 
@@ -11673,7 +12958,10 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
             }
         }
 
-        // Step A: Find local reachable NavMesh ramp / escape detour via SampleTacticalPoints + HasConnectedPath!
+        // Step A: Find local reachable NavMesh ramp / escape detour (respect 1.6s cooldown so LaneEscape never thrashes!)
+        if (now < br.laneEscapeStepACooldownAt && br.locoState == LocoState::LaneEscape) {
+            return false;
+        }
         HLLNav::Vec3 escapePts[10]{};
         const int got = HLLNav::SampleTacticalPoints(feet, 500.0f, 1250.0f, g_rngState, escapePts, 10);
         HLLNav::Vec3 goalNav{};
@@ -11699,6 +12987,7 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
         br.locoStateSince = now;
         br.locoStateUntil = now + 2.40f;
         br.locoCooldownAt = now + 1.50f;
+        br.laneEscapeStepACooldownAt = now + 1.60f;
         br.partialEndSec  = 0.0f;
         br.sideSign       = -br.sideSign;
         g_stats.unstuckFixes++;
@@ -11746,14 +13035,29 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
             break;
         }
 
-        // Trigger -> State 1 VaultOrClimb on DetourCrowd Off-Mesh link
-        if (steer.wantOffMesh) {
-            const HLLNav::Vec3 linkPos = steer.hasNextCorner ? steer.nextCorner : steer.offMeshEnd;
+        // Trigger -> State 4 DropDown on downward Off-Mesh link (POLYAREA_DROP_DOWN or end.Z < start.Z - 35cm)
+        // NEVER invoke TryNativeVault on downward drop/slope links!
+        if (steer.wantOffMesh && steer.offMeshDrop) {
+            br.locoState         = LocoState::DropDown;
+            br.locoStateSince    = now;
+            br.locoStateUntil    = now + 2.65f;
+            br.locoWaypoint      = { steer.offMeshEnd.X, steer.offMeshEnd.Y, steer.offMeshEnd.Z };
+            br.locoMoveYaw       = std::atan2(br.locoWaypoint.Y - a.pos.Y, br.locoWaypoint.X - a.pos.X);
+            if (a.stance != 0) CommitBotStanceNow(a.pawn, br, 0, now); // stand up cleanly to step off edge
+            moveDirX  = std::cos(br.locoMoveYaw);
+            moveDirY  = std::sin(br.locoMoveYaw);
+            moveScale = 1.0f;
+            break;
+        }
+
+        // Trigger -> State 1 VaultOrClimb on upward DetourCrowd Off-Mesh link (ONLY when close <85cm & not on cooldown!)
+        if (steer.wantOffMesh && now >= br.nextVaultAt) {
             br.locoState         = LocoState::VaultOrClimb;
             br.locoStateSince    = now;
             br.vaultFromOffMesh  = true;
+            br.vaultDeepLink     = steer.offMeshDeep;
             br.hasVaultNormal    = false;
-            br.vaultObsPos       = linkPos;
+            br.vaultObsPos       = steer.offMeshEnd;
             br.vaultObsNormalZ   = 0.0f;
             br.vaultStandRetryAt = 0.0f;
             if (stepVaultOrClimb()) return;
@@ -11772,10 +13076,16 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
         if (wantForwardProbe && traceBudget >= 2) {
             br.locoProbeAt = now + ((br.stuckSec >= 0.45f) ? 0.22f : 0.35f);
             const ForwardProbeResult pr = ProbeSlopeAwareForwardLedge(world, a, feet.Z, moveDirX, moveDirY, traceBudget);
-            if (pr.kind == ForwardProbeKind::ClimbableLedge) {
+            if (pr.kind == ForwardProbeKind::DeepClimbLedge && pr.hasTopLanding && pr.hit.Distance <= 105.0f && now >= br.nextVaultAt) {
+                if (TryDeepTrenchClimbFallback(world, a, br, pr.topLanding, now, traceBudget)) {
+                    return;
+                }
+            }
+            if (pr.kind == ForwardProbeKind::ClimbableLedge && pr.hit.Distance <= 82.0f && now >= br.nextVaultAt) {
                 br.locoState         = LocoState::VaultOrClimb;
                 br.locoStateSince    = now;
                 br.vaultFromOffMesh  = false;
+                br.vaultDeepLink     = false;
                 br.hasVaultNormal    = true;
                 br.vaultObsNormal    = pr.hit.ImpactNormal;
                 br.vaultObsPos       = { pr.hit.ImpactPoint.X, pr.hit.ImpactPoint.Y, feet.Z };
@@ -11799,6 +13109,41 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
                 moveDirY  = std::sin(br.locoMoveYaw);
                 moveScale = 1.0f;
                 break;
+            }
+            // Proactive downhill/ledge step-off probe: if goal is lower than bot (>55cm below) and forward
+            // chest corridor is clear (no wall), probe 1.1..2.5m forward for a safe lower landing (44..310cm drop)!
+            if (pr.kind == ForwardProbeKind::Clear && cmd.goal.Z < feet.Z - 55.0f && traceBudget >= 4) {
+                static constexpr float kDropDists[3] = { 115.0f, 180.0f, 245.0f };
+                for (float dd : kDropDists) {
+                    if (traceBudget < 2) break;
+                    const float px = a.pos.X + moveDirX * dd;
+                    const float py = a.pos.Y + moveDirY * dd;
+                    float gz = 0.0f, nz = 0.0f;
+                    traceBudget--;
+                    if (GroundHeightAt(world, a.pawn, px, py, feet.Z + 75.0f, 390.0f, gz, nz) &&
+                        nz >= 0.72f && (feet.Z - gz) >= 44.0f && (feet.Z - gz) <= 310.0f &&
+                        !HLLNav::IsPointInDeepWater({ px, py, gz })) {
+                        FHitResult_UE425 edgeChk{};
+                        traceBudget--;
+                        const bool edgeBlocked = LineTrace(world,
+                            { a.pos.X, a.pos.Y, feet.Z + 52.0f },
+                            { px, py, feet.Z + 52.0f },
+                            0 /*ECC_WorldStatic*/, a.pawn, a.weapon, edgeChk) && (edgeChk.Flags & 1u) != 0;
+                        if (!edgeBlocked) {
+                            br.locoState      = LocoState::DropDown;
+                            br.locoStateSince = now;
+                            br.locoStateUntil = now + 2.65f;
+                            br.locoWaypoint   = { px, py, gz };
+                            br.locoMoveYaw    = std::atan2(py - a.pos.Y, px - a.pos.X);
+                            if (a.stance != 0) CommitBotStanceNow(a.pawn, br, 0, now);
+                            moveDirX  = std::cos(br.locoMoveYaw);
+                            moveDirY  = std::sin(br.locoMoveYaw);
+                            moveScale = 1.0f;
+                            break;
+                        }
+                    }
+                }
+                if (br.locoState == LocoState::DropDown) break;
             }
         }
 
@@ -11871,32 +13216,64 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
     }
 
     case LocoState::LaneEscape: {
-        // Step B clean ground-snapped step-over/redeploy if out-of-combat >= 5.2s, spawnTrapped, or in-combat >= 10s
+        // Step B clean ground-snapped step-over/redeploy if out-of-combat >= 5.2s, spawnTrapped, or in-combat >= 10-12s
         if (now >= br.nextRedeployAt && ((outOfCombat && (br.stuckSec >= 5.2f || spawnTrapped)) || inCombatStepOver)) {
             if (runLaneEscape(std::cos(br.locoMoveYaw), std::sin(br.locoMoveYaw))) return;
         }
         if (Dist2D(a.pos, br.locoWaypoint) < 140.0f || now >= br.locoStateUntil) {
             br.locoState = LocoState::NavFollow;
         }
-        if (steer.valid && !steer.atCorridorEnd) {
-            moveDirX  = steer.moveDir.X;
-            moveDirY  = steer.moveDir.Y;
-            moveScale = br.suppressingSmoke ? 0.36f : std::max(0.35f, steer.speedScale);
-        } else {
-            const float dx = br.locoWaypoint.X - a.pos.X;
-            const float dy = br.locoWaypoint.Y - a.pos.Y;
-            const float len = std::hypot(dx, dy);
-            if (len < 32.0f) {
-                br.locoState = LocoState::NavFollow;
-                if (!computeDirectToGoal(moveDirX, moveDirY, moveScale)) {
-                    SetBotRunning(a.pawn, br, false);
-                    return;
-                }
-            } else {
-                moveDirX  = dx / len;
-                moveDirY  = dy / len;
-                moveScale = 1.0f;
+        // Always steer directly toward the chosen escape ramp br.locoWaypoint (NEVER let stale Detour steer pull back into the trench wall!)
+        const float dx = br.locoWaypoint.X - a.pos.X;
+        const float dy = br.locoWaypoint.Y - a.pos.Y;
+        const float len = std::hypot(dx, dy);
+        if (len < 32.0f) {
+            br.locoState = LocoState::NavFollow;
+            if (!computeDirectToGoal(moveDirX, moveDirY, moveScale)) {
+                SetBotRunning(a.pawn, br, false);
+                return;
             }
+        } else {
+            moveDirX  = dx / len;
+            moveDirY  = dy / len;
+            moveScale = 1.0f;
+        }
+        break;
+    }
+
+    case LocoState::DropDown: {
+        if (a.stance != 0) CommitBotStanceNow(a.pawn, br, 0, now);
+        const uint8_t curMode = a.moveComp ? *(reinterpret_cast<const uint8_t*>(a.moveComp) + 0x168) : 1u;
+        const bool landed = (curMode == 1u) && (feet.Z <= br.locoWaypoint.Z + 55.0f) &&
+                            (Dist2D(a.pos, br.locoWaypoint) < 125.0f);
+        if (landed || now >= br.locoStateUntil) {
+            br.locoState = LocoState::NavFollow;
+            if (landed) {
+                br.progressAnchorPos = a.pos;
+                br.hasProgressAnchor = true;
+                br.stuckSec          = 0.0f;
+            }
+            if (steer.valid && !steer.atCorridorEnd) {
+                moveDirX  = steer.moveDir.X;
+                moveDirY  = steer.moveDir.Y;
+                moveScale = std::max(0.35f, steer.speedScale);
+            } else if (!computeDirectToGoal(moveDirX, moveDirY, moveScale)) {
+                SetBotRunning(a.pawn, br, false);
+                return;
+            }
+            break;
+        }
+        const float dx = br.locoWaypoint.X - a.pos.X;
+        const float dy = br.locoWaypoint.Y - a.pos.Y;
+        const float len = std::hypot(dx, dy);
+        if (len > 15.0f) {
+            moveDirX  = dx / len;
+            moveDirY  = dy / len;
+            moveScale = 1.0f;
+        } else {
+            moveDirX  = std::cos(br.locoMoveYaw);
+            moveDirY  = std::sin(br.locoMoveYaw);
+            moveScale = 0.85f;
         }
         break;
     }
@@ -11915,6 +13292,54 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
     }
     }
 
+    // Direct local tangential repulsion in velocity/steering space (active EVEN inside inHoldZone!):
+    // Replaces weak far-goal nudging (~3 deg deflection) with immediate lateral separation while preserving forward progress!
+    if (g_cfg.enableDispersion && !br.hasCover && !br.mgSuppressing && br.locoState == LocoState::NavFollow) {
+        auto sqRepIt = g_dir.squads.find(SquadKey(a.team, a.platoonIdx));
+        const bool isDefRep = (sqRepIt != g_dir.squads.end() && sqRepIt->second.order.role == SquadRole::Defend);
+        const float repRad  = isDefRep ? 620.0f : 520.0f;
+        const float repRad2 = repRad * repRad;
+        float repX = 0.0f, repY = 0.0f;
+        int closeCnt = 0;
+        g_spatialGrid.Query3x3(a.pos.X, a.pos.Y, [&](const SpatialGrid::Entry& ge) {
+            if (!ge.isBot || ge.team != a.team) return;
+            const float dx = a.pos.X - ge.x;
+            const float dy = a.pos.Y - ge.y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > 4.0f && d2 < repRad2) {
+                const float d = std::sqrt(d2);
+                const float w = (repRad - d) / repRad;
+                repX += (dx / d) * w;
+                repY += (dy / d) * w;
+                closeCnt++;
+            }
+        });
+        if (closeCnt > 0) {
+            const float rLen = std::hypot(repX, repY);
+            if (rLen > 0.05f) {
+                const float rx = repX / rLen;
+                const float ry = repY / rLen;
+                // Keep mostly tangential/forward component so repulsion never reverses bots backward into walls!
+                const float fwdDot = rx * moveDirX + ry * moveDirY;
+                float tx = rx, ty = ry;
+                if (fwdDot < -0.25f) {
+                    tx -= moveDirX * (fwdDot + 0.25f);
+                    ty -= moveDirY * (fwdDot + 0.25f);
+                    const float tLen = std::hypot(tx, ty);
+                    if (tLen > 0.05f) { tx /= tLen; ty /= tLen; }
+                }
+                const float blend = std::min(0.55f, 0.22f * static_cast<float>(closeCnt));
+                const float bx = moveDirX * (1.0f - blend * 0.45f) + tx * blend;
+                const float by = moveDirY * (1.0f - blend * 0.45f) + ty * blend;
+                const float bLen = std::hypot(bx, by);
+                if (bLen > 0.05f) {
+                    moveDirX = bx / bLen;
+                    moveDirY = by / bLen;
+                }
+            }
+        }
+    }
+
     const float goalYaw = std::atan2(moveDirY, moveDirX);
     const float bodyYaw = GetActorYawRad(a.pawn);
     if (!br.hasSmoothYaw) {
@@ -11928,55 +13353,56 @@ void ExecuteBotLocomotion(void* world, void* gameState, const LivingActor& a, Bo
     const float bend = std::abs(WrapAngleRad(goalYaw - bodyYaw));
     const float bodyBend = std::abs(WrapAngleRad(br.smoothYaw - bodyYaw));
 
-    // Item 8 Zero Moonwalk guard in locomotion:
-    //   NEVER sprint backward or advance at run speed while facing >95 deg (1.66 rad) away from velocity!
+    // Movement-to-facing alignment guard in locomotion:
+    //   NEVER sprint or fast-jog sideways while facing away from movement velocity!
     bool effLookAtGoal = cmd.lookAtGoal;
     const float refAimYaw = br.hasAimBodyInit ? br.aimYaw : bodyYaw;
+    const bool activelyShooting = br.firing || br.isTargeting || br.burstFollowThrough ||
+                                  br.atEngaging || br.mgSuppressing || br.autoSuppressing || br.suppressingSmoke;
     const bool fightingCloseThreat = !br.urgentRushing && (br.targetPawn != nullptr) && (br.targetDist < 3500.0f);
     if (!effLookAtGoal) {
         const float moveRefYaw      = (speed > 45.0f) ? travelYaw : br.smoothYaw;
         const float desiredMoveDiff = std::abs(WrapAngleRad(br.desiredYaw - moveRefYaw));
         const float curAimMoveDiff  = (speed > 45.0f) ? std::abs(WrapAngleRad(refAimYaw - travelYaw)) : 0.0f;
         const float angDiff         = std::max(desiredMoveDiff, curAimMoveDiff);
-        if (br.isRunning || angDiff > 1.66f) {
-            if (fightingCloseThreat) {
-                // Actually fighting a close threat (<35m) and NOT urgent-rushing:
-                // stop to face & fight, or cap tactical backpedal gently (<= 0.36, no sprint)
+        if (br.isRunning || (!activelyShooting && angDiff > 0.45f) || angDiff > 1.25f) {
+            if (fightingCloseThreat && activelyShooting) {
+                // Actually firing/ADS at a close threat (<35m): drop sprint and step slowly or halt cleanly
                 SetBotRunning(a.pawn, br, false);
-                if (desiredMoveDiff > 1.66f) {
-                    if (br.targetDist < 1400.0f || speed > 110.0f) {
+                if (desiredMoveDiff > 0.95f) {
+                    if (br.targetDist < 1600.0f || speed > 110.0f) {
                         moveScale = 0.0f;
                     } else {
                         moveScale = std::min(moveScale, 0.36f);
                     }
                 } else {
-                    moveScale = std::min(moveScale, 0.52f);
+                    moveScale = std::min(moveScale, 0.42f);
                 }
             } else {
-                // Transiting/advancing while a contact/squadContactAim is behind/flank:
-                // drop aiming twist & force forward look (head & pelvis aligned to travelYaw)!
+                // Advancing / jogging without actively firing: ALWAYS face strictly where you run!
                 effLookAtGoal      = true;
                 br.squadContactAim = false;
                 br.alertAdsScan    = false;
             }
-        } else if (desiredMoveDiff > 1.22f) {
-            // Oblique tactical strafe (70..95 deg): cap speed cleanly
-            moveScale = std::min(moveScale, 0.52f);
+        } else if (desiredMoveDiff > 0.45f) {
+            // Deliberate tactical strafe while actively shooting/ADS: cap speed so legs match stance cleanly
+            SetBotRunning(a.pawn, br, false);
+            moveScale = std::min(moveScale, 0.42f);
         }
     }
 
     if (effLookAtGoal) {
-        // Head/rifle leads smoothly into turns; at a sharp hairpin (>74 deg) pivot cleanly without micro-shuffling.
-        const float lead = speed > 85.0f && bend < 1.15f ? 0.55f : 1.0f;
+        // Look straight along movement heading; pivot cleanly before accelerating into sharp corners (>55 deg)!
+        const float lead = speed > 85.0f && bend < 0.85f ? 0.38f : 1.0f;
         br.desiredYaw = WrapAngleRad(travelYaw + lead * WrapAngleRad(br.smoothYaw - travelYaw));
         br.desiredPitch = 0.0f;
-        if (bend > 1.30f) {
+        if (bend > 1.05f) {
             moveScale = 0.0f;
-        } else {
-            moveScale *= std::clamp((1.60f - bend) / 1.15f, 0.0f, 1.0f);
+        } else if (bend > 0.55f) {
+            moveScale *= std::clamp((1.15f - bend) / 0.65f, 0.0f, 1.0f);
         }
     } else {
-        moveScale = std::min(moveScale, 0.78f); // lateral steps while aiming
+        moveScale = std::min(moveScale, activelyShooting ? 0.48f : 0.72f); // controlled tactical movement while aiming
     }
     const float remaining = Dist2D(a.pos, cmd.goal);
     if (remaining < 70.0f) {
@@ -12024,6 +13450,11 @@ bool Init(uintptr_t gameBase, void (*logFn)(const char*, ...)) {
     g_base = gameBase;
     g_log  = logFn;
     g_ready = false;
+    g_buildTarget = HLLBuild::DetectModuleTarget(gameBase);
+    if (g_buildTarget == HLLBuild::Target::Unknown) {
+        if (g_log) g_log("HLLAI::Init FAILED: unsupported game binary (PE header mismatch)!");
+        return false;
+    }
 
     const bool ok =
         CheckSig(kRva_SetRunning,       kSig_SetRunning,      sizeof(kSig_SetRunning)) &&
@@ -12036,6 +13467,7 @@ bool Init(uintptr_t gameBase, void (*logFn)(const char*, ...)) {
         CheckSig(kRva_LineTrace,        kSig_LineTrace,       sizeof(kSig_LineTrace)) &&
         CheckSig(kRva_WeapStartFire,    kSig_WeapStartFire,   sizeof(kSig_WeapStartFire)) &&
         CheckSig(kRva_WeapStopFire,     kSig_WeapStopFire,    sizeof(kSig_WeapStopFire)) &&
+        CheckSig(kRva_WeapMeleeHitNotify, kSig_WeapMeleeHitNotify, sizeof(kSig_WeapMeleeHitNotify)) &&
         CheckSig(kRva_WeapHandleFiring, kSig_WeapHandleFiring,sizeof(kSig_WeapHandleFiring)) &&
         CheckSig(kRva_WeapHasAmmo,      kSig_WeapHasAmmo,     sizeof(kSig_WeapHasAmmo)) &&
         CheckSig(kRva_WeapGetAmmoInClip,kSig_WeapGetAmmo,     sizeof(kSig_WeapGetAmmo)) &&
@@ -12074,70 +13506,73 @@ bool Init(uintptr_t gameBase, void (*logFn)(const char*, ...)) {
         CheckSig(kRva_CompSetTickEnabled,       kSig_CompSetTickEnabled,       sizeof(kSig_CompSetTickEnabled)) &&
         CheckSig(kRva_PrimSetCastShadow,        kSig_PrimSetCastShadow,        sizeof(kSig_PrimSetCastShadow)) &&
         CheckSig(kRva_SkinnedSetForcedLOD,      kSig_SkinnedSetForcedLOD,      sizeof(kSig_SkinnedSetForcedLOD)) &&
-        *reinterpret_cast<const uintptr_t*>(gameBase + kRva_VSlot_BotFaceRotation) == gameBase + kRva_BotFaceRotation;
+        *reinterpret_cast<const uintptr_t*>(gameBase + ResolveRva(kRva_VSlot_BotFaceRotation)) == gameBase + ResolveRva(kRva_BotFaceRotation);
 
     if (!ok) {
         if (g_log) g_log("HLLAI::Init FAILED: one or more native AI signatures mismatched!");
         return false;
     }
 
-    g_fnSetRunning    = reinterpret_cast<FnSetRunning>(g_base + kRva_SetRunning);
-    g_fnSetTargeting  = reinterpret_cast<FnSetTargeting>(g_base + kRva_SetTargeting);
-    g_fnOnRepStance   = reinterpret_cast<FnOnRepStance>(g_base + kRva_OnRep_Stance);
-    g_fnSetMoveBlocked= reinterpret_cast<FnSetMoveBlocked>(g_base + kRva_SetMoveBlocked);
-    g_fnVaultScan     = reinterpret_cast<FnVaultScan>(g_base + kRva_VaultScan);
-    g_fnVaultCan      = reinterpret_cast<FnVaultCan>(g_base + kRva_VaultCan);
-    g_fnStartVault    = reinterpret_cast<FnStartVault>(g_base + kRva_StartVault);
-    g_fnLineTrace     = reinterpret_cast<FnLineTrace>(g_base + kRva_LineTrace);
-    g_defaultResp     = reinterpret_cast<const void*>(g_base + kRva_DefaultRespParam);
-    g_fnWeapStartFire = reinterpret_cast<FnWeapStartFire>(g_base + kRva_WeapStartFire);
-    g_fnWeapStopFire  = reinterpret_cast<FnWeapStopFire>(g_base + kRva_WeapStopFire);
-    g_fnWeapHandleFiring = reinterpret_cast<FnWeapVoid>(g_base + kRva_WeapHandleFiring);
-    g_fnWeapHasAmmo   = reinterpret_cast<FnWeapBool>(g_base + kRva_WeapHasAmmo);
-    g_fnWeapGetAmmo   = reinterpret_cast<FnWeapGetAmmo>(g_base + kRva_WeapGetAmmoInClip);
-    g_fnWeakObjGet    = reinterpret_cast<FnWeakObjGet>(g_base + kRva_WeakObjGet);
-    g_fnBotClass      = reinterpret_cast<FnStaticClass>(g_base + kRva_BotStaticClass);
-    g_fnCharClass     = reinterpret_cast<FnStaticClass>(g_base + kRva_CharStaticClass);
-    g_fnPSClass       = reinterpret_cast<FnStaticClass>(g_base + kRva_PSStaticClass);
-    g_fnWeapClass     = reinterpret_cast<FnStaticClass>(g_base + kRva_WeaponStaticClass);
-    g_fnSetActorLoc   = reinterpret_cast<FnK2SetActorLoc>(g_base + kRva_K2_SetActorLocation);
-    g_fnFaceRotation  = reinterpret_cast<FnFaceRotation>(g_base + kRva_BotFaceRotation);
-    g_fnCharFaceRotation = reinterpret_cast<FnFaceRotation>(g_base + kRva_CharFaceRotation);
-    g_fnCMCSetWantsProne = reinterpret_cast<FnCMCSetWantsProne>(g_base + kRva_CMCSetWantsProne);
-    g_fnAnim3PClass      = reinterpret_cast<FnStaticClass>(g_base + kRva_Anim3PStaticClass);
-    g_fnAnim3PNativeInit = reinterpret_cast<FnAnim3PNativeInit>(g_base + kRva_Anim3PNativeInit);
-    g_fnAnim3PWeapChange = reinterpret_cast<FnAnim3PWeapChange>(g_base + kRva_Anim3POnWeaponChanged);
-    g_fnAnim3PStartVault  = reinterpret_cast<FnAnim3PStartVault>(g_base + kRva_Anim3PStartVault);
-    g_fnAnim3PFinishVault = reinterpret_cast<FnAnim3PFinishVault>(g_base + kRva_Anim3PFinishVault);
-    g_fnEndVaulting      = reinterpret_cast<FnEndVaulting>(g_base + kRva_EndVaulting);
-    g_fnGrenadeWeapClass = reinterpret_cast<FnStaticClass>(g_base + kRva_GrenadeWeapClass);
-    g_fnReleaseGrenadeThrow = reinterpret_cast<FnReleaseGrenade>(g_base + kRva_ReleaseGrenadeThrow);
-    g_fnSmokeEffectClass = reinterpret_cast<FnStaticClass>(g_base + kRva_SmokeEffectClass);
-    g_fnCharEquipWeapon  = reinterpret_cast<FnCharEquipWeapon>(g_base + kRva_CharEquipWeapon);
-    g_fnWeapProjClass      = reinterpret_cast<FnStaticClass>(g_base + kRva_WeapProjStaticClass);
-    g_fnWeapTravelClass    = reinterpret_cast<FnStaticClass>(g_base + kRva_WeapTravelStaticClass);
-    g_fnWeapBallisticClass = reinterpret_cast<FnStaticClass>(g_base + kRva_WeapBallisticStaticClass);
-    g_fnShooterProjClass   = reinterpret_cast<FnStaticClass>(g_base + kRva_ShooterProjStaticClass);
-    g_fnProjMoveClass      = reinterpret_cast<FnStaticClass>(g_base + kRva_ProjMoveStaticClass);
-    g_fnHllBulletClass     = reinterpret_cast<FnStaticClass>(g_base + kRva_HllBulletStaticClass);
-    g_fnGetActorBounds     = reinterpret_cast<FnGetActorBounds>(g_base + kRva_GetActorBounds);
-    g_fnWeapCanFire        = reinterpret_cast<FnWeapBool>(g_base + kRva_WeapCanFire);
-    g_fnWeapCanReload      = reinterpret_cast<FnWeapBool>(g_base + kRva_WeapCanReload);
-    g_fnWeapStartReload    = reinterpret_cast<FnWeapStartReload>(g_base + kRva_WeapStartReload);
-    g_fnWeapGetCurrentAmmo = reinterpret_cast<FnWeapGetAmmo>(g_base + kRva_WeapGetCurrentAmmo);
-    g_fnWeapIsReloading    = reinterpret_cast<FnWeapBool>(g_base + kRva_WeapIsReloading);
-    g_fnWeapGetMuzzleLoc   = reinterpret_cast<FnWeapGetMuzzleLoc>(g_base + kRva_WeapGetMuzzleLoc);
-    g_fnMoveCompGetGravityZ= reinterpret_cast<FnMoveCompGetGravZ>(g_base + kRva_MoveCompGetGravityZ);
-    g_fnActorSetTickEnabled= reinterpret_cast<FnActorSetTickEn>(g_base + kRva_ActorSetTickEnabled);
-    g_fnActorIsTickEnabled = reinterpret_cast<FnActorIsTickEn>(g_base + kRva_ActorIsTickEnabled);
-    g_fnPrimSetCastShadow  = reinterpret_cast<FnSetCastShadow>(g_base + kRva_PrimSetCastShadow);
-    g_fnSkinnedSetForcedLOD= reinterpret_cast<FnSetForcedLOD>(g_base + kRva_SkinnedSetForcedLOD);
+    g_fnSetRunning    = reinterpret_cast<FnSetRunning>(g_base + ResolveRva(kRva_SetRunning));
+    g_fnSetTargeting  = reinterpret_cast<FnSetTargeting>(g_base + ResolveRva(kRva_SetTargeting));
+    g_fnOnRepStance   = reinterpret_cast<FnOnRepStance>(g_base + ResolveRva(kRva_OnRep_Stance));
+    g_fnSetMoveBlocked= reinterpret_cast<FnSetMoveBlocked>(g_base + ResolveRva(kRva_SetMoveBlocked));
+    g_fnVaultScan     = reinterpret_cast<FnVaultScan>(g_base + ResolveRva(kRva_VaultScan));
+    g_fnVaultCan      = reinterpret_cast<FnVaultCan>(g_base + ResolveRva(kRva_VaultCan));
+    g_fnStartVault    = reinterpret_cast<FnStartVault>(g_base + ResolveRva(kRva_StartVault));
+    g_fnLineTrace     = reinterpret_cast<FnLineTrace>(g_base + ResolveRva(kRva_LineTrace));
+    g_defaultResp     = reinterpret_cast<const void*>(g_base + ResolveRva(kRva_DefaultRespParam));
+    g_fnWeapStartFire = reinterpret_cast<FnWeapStartFire>(g_base + ResolveRva(kRva_WeapStartFire));
+    g_fnWeapStopFire  = reinterpret_cast<FnWeapStopFire>(g_base + ResolveRva(kRva_WeapStopFire));
+    g_fnWeapMeleeHitNotify = reinterpret_cast<FnWeapVoid>(g_base + ResolveRva(kRva_WeapMeleeHitNotify));
+    g_fnWeapHandleFiring = reinterpret_cast<FnWeapVoid>(g_base + ResolveRva(kRva_WeapHandleFiring));
+    g_fnWeapHasAmmo   = reinterpret_cast<FnWeapBool>(g_base + ResolveRva(kRva_WeapHasAmmo));
+    g_fnWeapGetAmmo   = reinterpret_cast<FnWeapGetAmmo>(g_base + ResolveRva(kRva_WeapGetAmmoInClip));
+    g_fnWeakObjGet    = reinterpret_cast<FnWeakObjGet>(g_base + ResolveRva(kRva_WeakObjGet));
+    g_fnBotClass      = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_BotStaticClass));
+    g_fnCharClass     = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_CharStaticClass));
+    g_fnPSClass       = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_PSStaticClass));
+    g_fnWeapClass     = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_WeaponStaticClass));
+    g_fnSetActorLoc   = reinterpret_cast<FnK2SetActorLoc>(g_base + ResolveRva(kRva_K2_SetActorLocation));
+    g_fnFaceRotation  = reinterpret_cast<FnFaceRotation>(g_base + ResolveRva(kRva_BotFaceRotation));
+    g_fnCharFaceRotation = reinterpret_cast<FnFaceRotation>(g_base + ResolveRva(kRva_CharFaceRotation));
+    g_fnCMCSetWantsProne = reinterpret_cast<FnCMCSetWantsProne>(g_base + ResolveRva(kRva_CMCSetWantsProne));
+    g_fnAnim3PClass      = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_Anim3PStaticClass));
+    g_fnAnim3PNativeInit = reinterpret_cast<FnAnim3PNativeInit>(g_base + ResolveRva(kRva_Anim3PNativeInit));
+    g_fnAnim3PWeapChange = reinterpret_cast<FnAnim3PWeapChange>(g_base + ResolveRva(kRva_Anim3POnWeaponChanged));
+    g_fnAnim3PStartVault  = reinterpret_cast<FnAnim3PStartVault>(g_base + ResolveRva(kRva_Anim3PStartVault));
+    g_fnAnim3PFinishVault = reinterpret_cast<FnAnim3PFinishVault>(g_base + ResolveRva(kRva_Anim3PFinishVault));
+    g_fnEndVaulting      = reinterpret_cast<FnEndVaulting>(g_base + ResolveRva(kRva_EndVaulting));
+    g_fnGrenadeWeapClass = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_GrenadeWeapClass));
+    g_fnReleaseGrenadeThrow = reinterpret_cast<FnReleaseGrenade>(g_base + ResolveRva(kRva_ReleaseGrenadeThrow));
+    g_fnSmokeEffectClass = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_SmokeEffectClass));
+    g_fnCharEquipWeapon  = reinterpret_cast<FnCharEquipWeapon>(g_base + ResolveRva(kRva_CharEquipWeapon));
+    g_fnWeapProjClass      = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_WeapProjStaticClass));
+    g_fnWeapTravelClass    = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_WeapTravelStaticClass));
+    g_fnWeapBallisticClass = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_WeapBallisticStaticClass));
+    g_fnShooterProjClass   = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_ShooterProjStaticClass));
+    g_fnProjMoveClass      = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_ProjMoveStaticClass));
+    g_fnHllBulletClass     = reinterpret_cast<FnStaticClass>(g_base + ResolveRva(kRva_HllBulletStaticClass));
+    g_fnGetActorBounds     = reinterpret_cast<FnGetActorBounds>(g_base + ResolveRva(kRva_GetActorBounds));
+    g_fnWeapCanFire        = reinterpret_cast<FnWeapBool>(g_base + ResolveRva(kRva_WeapCanFire));
+    g_fnWeapCanReload      = reinterpret_cast<FnWeapBool>(g_base + ResolveRva(kRva_WeapCanReload));
+    g_fnWeapStartReload    = reinterpret_cast<FnWeapStartReload>(g_base + ResolveRva(kRva_WeapStartReload));
+    g_fnWeapGetCurrentAmmo = reinterpret_cast<FnWeapGetAmmo>(g_base + ResolveRva(kRva_WeapGetCurrentAmmo));
+    g_fnWeapIsReloading    = reinterpret_cast<FnWeapBool>(g_base + ResolveRva(kRva_WeapIsReloading));
+    g_fnWeapGetMuzzleLoc   = reinterpret_cast<FnWeapGetMuzzleLoc>(g_base + ResolveRva(kRva_WeapGetMuzzleLoc));
+    g_fnMoveCompGetGravityZ= reinterpret_cast<FnMoveCompGetGravZ>(g_base + ResolveRva(kRva_MoveCompGetGravityZ));
+    g_fnActorSetTickEnabled= reinterpret_cast<FnActorSetTickEn>(g_base + ResolveRva(kRva_ActorSetTickEnabled));
+    g_fnActorIsTickEnabled = reinterpret_cast<FnActorIsTickEn>(g_base + ResolveRva(kRva_ActorIsTickEnabled));
+    g_fnPrimSetCastShadow  = reinterpret_cast<FnSetCastShadow>(g_base + ResolveRva(kRva_PrimSetCastShadow));
+    g_fnSkinnedSetForcedLOD= reinterpret_cast<FnSetForcedLOD>(g_base + ResolveRva(kRva_SkinnedSetForcedLOD));
 
     HLLNav::Init(&NavWorldTraceCallback, logFn);
+    HLLNav::SetVehicleTraceCallback(&NavVehicleTraceCallback);
     InitFlankGrReqPath();
     ClearFlankGrReqFile();
+    ClearDefGrRespawnReqFile();
     g_ready = true;
-    if (g_log) g_log("HLLAI::Init PASS: Native C++ AI Engine ready (Recast+Detour+DetourCrowd+UE4FPS_AI+3PVaultStartStop+Smoke)");
+    if (g_log) g_log("HLLAI::Init PASS [%s]: Native C++ AI Engine ready (Recast+Detour+DetourCrowd+UE4FPS_AI+3PVaultStartStop+Smoke)", HLLBuild::TargetName(g_buildTarget));
     return true;
 }
 
@@ -12163,6 +13598,7 @@ void Reset() {
     g_humanFiring       = false;
     g_cachedHumanPos    = {};
     g_hasCachedHumanPos = false;
+    g_cachedHumanPositions.clear();
     g_cachedHumanCamFwdX = 1.0f;
     g_cachedHumanCamFwdY = 0.0f;
     g_spatialGrid.Clear();
@@ -12171,10 +13607,16 @@ void Reset() {
     g_uroEnabledCount  = 0;
     g_sigGov.Reset();
     g_bots.clear();
+    g_zombieTargetClaims.clear();
+    g_zombieKillLogs = 0;
+    g_infFireReq[0] = g_infFireReq[1] = g_infFireReq[2] = InfantryFireRequest{};
+    g_tankAtReq[0]  = g_tankAtReq[1]  = g_tankAtReq[2]  = TankAtHelpRequest{};
     g_actorLastFiredAt.clear();
     g_weaponRoleTagCache.clear();
     g_flankGrReqSeq = 0;
     ClearFlankGrReqFile();
+    g_defGrRespawnReqSeq = 0;
+    ClearDefGrRespawnReqFile();
     g_smokeFirstSeen.clear();
     g_activeSmokes.clear();
     g_pendingSmokeTargets = {};
@@ -12183,6 +13625,7 @@ void Reset() {
     g_teamNextSmokeAt[0] = g_teamNextSmokeAt[1] = g_teamNextSmokeAt[2] = 0.0f;
     g_activeGarrisons.clear();
     g_nextGarrisonScanAt = 0.0f;
+    for (int t = 0; t < 3; ++t) g_enemyGrIntel[t] = {};
     g_recentFrags = {};
     g_recentFragHead = 0;
     g_pendingAtShots.clear();
@@ -12434,6 +13877,15 @@ void Tick(void* gameState, float deltaSeconds) {
             const uint8_t hs = *(p + 0xAB4);
             float hp = *reinterpret_cast<const float*>(p + 0xAA4);
             if (hs != 2 || hp <= 0.0f) return;
+            // Skip any human soldier currently hidden/paused in native OBS AdminCam ([pawn + 0x1458] & 1)
+            {
+                void* pCls = *reinterpret_cast<void* const*>(p + 0x10);
+                if (IsValidUObject(pCls) &&
+                    *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pCls) + 0x58) >= 0x1460 &&
+                    ((*(p + 0x1458)) & 1u) != 0u) {
+                    return;
+                }
+            }
 
             void* ps = *reinterpret_cast<void**>(p + 0x240);
             if (!IsValidUObject(ps) || !IsA(ps, psClass)) return;
@@ -12528,7 +13980,7 @@ void Tick(void* gameState, float deltaSeconds) {
         };
 
         const auto& pa = *reinterpret_cast<const TArrayRaw<void*>*>(gs + 0x238);
-        if (pa.Data && pa.Num > 0 && pa.Num <= 512) {
+        if (pa.Data && pa.Num > 0 && pa.Num <= 16384) {
             for (int32_t i = 0; i < pa.Num; ++i) {
                 void* ps = pa.Data[i];
                 if (!IsValidUObject(ps)) continue;
@@ -12537,13 +13989,20 @@ void Tick(void* gameState, float deltaSeconds) {
             }
         }
         const auto& botsArr = *reinterpret_cast<const TArrayRaw<void*>*>(gs + 0x760);
-        if (botsArr.Data && botsArr.Num > 0 && botsArr.Num <= 512) {
+        if (botsArr.Data && botsArr.Num > 0 && botsArr.Num <= 16384) {
             for (int32_t i = 0; i < botsArr.Num; ++i) {
                 tryAddPawn(botsArr.Data[i], true);
             }
         }
-        g_hasCachedHumanPos = hasHumanPos;
+        g_cachedHumanPositions.clear();
+        for (const auto& la : actors) {
+            if (!la.isBot && la.health > 0.0f) {
+                g_cachedHumanPositions.push_back(la.pos);
+            }
+        }
+        g_hasCachedHumanPos = hasHumanPos || !g_cachedHumanPositions.empty();
         if (hasHumanPos) g_cachedHumanPos = humanPos;
+        else if (!g_cachedHumanPositions.empty()) g_cachedHumanPos = g_cachedHumanPositions[0];
 
         // O(1) dead bot pruning via SpatialGrid pawn lookup (eliminates O(N^2) nested scan)
         for (auto it = g_bots.begin(); it != g_bots.end(); ) {
@@ -12805,6 +14264,11 @@ void Tick(void* gameState, float deltaSeconds) {
                 br.drySwapUntil        = 0.0f;
                 br.meleeCharging       = false;
                 br.nextMeleeSwingAt    = 0.0f;
+                br.zombieMeleeHitPending = false;
+                br.zombieMeleeHitAt      = 0.0f;
+                br.zombieMeleeTarget     = nullptr;
+                br.zombieWanderAt        = 0.0f;
+                br.zombieWanderAngle     = static_cast<float>(br.brainSlot) * 2.399963f;
                 br.mgSweepPhase        = Rand01();
                 br.mgTargetPriority    = 0;
                 br.burstKind           = BurstKind::None;
@@ -12881,8 +14345,10 @@ void Tick(void* gameState, float deltaSeconds) {
 
             const HLLNav::Vec3 feet{ a.pos.X, a.pos.Y, a.pos.Z - a.hh };
             const FVector vel = GetMoveVelocity(a.moveComp);
-            const float maxSpd = a.stance == 2 ? 95.0f : a.stance == 1 ? (br.isTargeting ? 125.0f : 215.0f) :
-                                 br.isTargeting ? 180.0f : (br.isRunning ? 450.0f : 310.0f);
+            const float zSpdScale = IsZombieTeamEnabled(g_cfg.zombieTeam, a.team)
+                ? std::clamp(g_cfg.zombieSpeedScale, 0.80f, 2.00f) : 1.0f;
+            const float maxSpd = (a.stance == 2 ? 95.0f : a.stance == 1 ? (br.isTargeting ? 125.0f : 215.0f) :
+                                 br.isTargeting ? 180.0f : (br.isRunning ? 450.0f : 310.0f)) * zSpdScale;
             br.crowdIdx = HLLNav::EnsureAgent(br.crowdIdx, feet, maxSpd);
             if (br.crowdIdx >= 0 && !IsNativelyVaulting(a.moveComp)) {
                 HLLNav::SyncAgentTransform(br.crowdIdx, feet, { vel.X, vel.Y, vel.Z }, maxSpd);
@@ -12970,17 +14436,21 @@ void Tick(void* gameState, float deltaSeconds) {
 
     {
         HLLPerf::ScopedTimer tBrain(HLLPerf::Section::InfBrain);
+        g_zombieTargetClaims.clear();
         for (auto& pl : plans) {
             const LivingActor& a = *pl.actor;
             BotRuntime& br       = *pl.br;
             SquadState& sq       = *pl.sq;
+            const bool isZombie  = IsZombieTeamEnabled(g_cfg.zombieTeam, a.team);
 
             const bool tookDamage = (a.health < br.lastHealth - 0.5f);
             const bool targetLost = (br.targetPawn != nullptr) && !g_spatialGrid.ContainsPawn(br.targetPawn);
-            const bool runBrain   = pl.forceWake || !br.hasLastCmd || tookDamage || targetLost || (now >= br.nextBrainAt);
+            const bool runBrain   = pl.forceWake || !br.hasLastCmd || tookDamage || targetLost ||
+                                    (isZombie && (br.zombieMeleeHitPending || (br.meleeCharging && br.targetDist < 450.0f))) ||
+                                    (now >= br.nextBrainAt);
             const bool engaged    = (br.targetPawn != nullptr) || br.firing || br.atEngaging ||
                                     br.atReloading || br.botReloading || (br.botCanReloadWaitAt > 0.0f) ||
-                                    br.meleeCharging || (br.fragWindupAt > 0.0f) || br.mgSuppressing ||
+                                    br.meleeCharging || br.zombieMeleeHitPending || (br.fragWindupAt > 0.0f) || br.mgSuppressing ||
                                     br.autoSuppressing || br.burstFollowThrough;
 
             const HLLSig::TierParams tierParams = HLLSig::ResolveTierParams(perf, br.sigTier, br.lastSigRendered);
@@ -12990,7 +14460,7 @@ void Tick(void* gameState, float deltaSeconds) {
                 ((perf.aiThink >= 2 && activeBotCount > 80 && hasHumanPos && distHumanCm > 15000.0f) ? 1.25f : 1.0f);
 
             if (runBrain) {
-                br.nextBrainAt = now + tierParams.brainPeriodSec;
+                br.nextBrainAt = now + (isZombie ? std::min(tierParams.brainPeriodSec, 0.14f) : tierParams.brainPeriodSec);
                 br.hasPendingStance  = false;
                 br.pendingStancePrio = 0;
 
@@ -12998,52 +14468,61 @@ void Tick(void* gameState, float deltaSeconds) {
                     ? std::clamp(now - br.lastCombatAt, 0.001f, 0.50f) : dt;
                 br.lastCombatAt = now;
 
-                UpdateCombat(world, a, br, sq, actors, now, combatDt, traceBudget, nearHuman,
-                             hasHumanPos ? &humanPos : nullptr, lodCooldownScale);
+                NavCommand cmd{};
+                if (isZombie) {
+                    cmd = UpdateZombieCombatAndGoal(a, br, actors, now);
+                    ResolveBotStance(world, a, br, now, traceBudget);
+                } else {
+                    UpdateCombat(world, a, br, sq, actors, now, combatDt, traceBudget, nearHuman,
+                                 hasHumanPos ? &humanPos : nullptr, lodCooldownScale);
 
-                NavCommand cmd = PlanBotTacticalGoal(a, br, sq, actors, now);
-                if (IsBotWeaponReloading(a, br) || br.botCanReloadWaitAt > 0.0f) {
-                    cmd.wantSprint = false;
-                    if (a.stance == 2) cmd.wantMove = false;
-                }
-                if (br.squadContactAim && cmd.wantMove) {
-                    const float moveGoalYaw = std::atan2(cmd.goal.Y - a.pos.Y, cmd.goal.X - a.pos.X);
-                    if (std::abs(WrapAngleRad(br.desiredYaw - moveGoalYaw)) <= 1.50f) {
-                        cmd.lookAtGoal = false;
+                    cmd = PlanBotTacticalGoal(a, br, sq, actors, now);
+                    if (IsBotWeaponReloading(a, br) || br.botCanReloadWaitAt > 0.0f) {
                         cmd.wantSprint = false;
-                    } else {
-                        // Contact is behind/flank while advancing: drop backward twist to avoid moonwalking!
-                        br.squadContactAim = false;
+                        if (a.stance == 2) cmd.wantMove = false;
                     }
-                }
-                // Combat-Zone Alert ADS Scanning for bounding / slow-advancing attackers (not sprinting/reloading,
-                // enemy direction ahead of travel so ZERO moonwalk!)
-                if (!br.targetPawn && !br.alertAdsScan && !br.squadContactAim &&
-                    !br.urgentRushing && cmd.wantMove && !cmd.wantSprint && !br.isRunning &&
-                    !IsNativelyVaulting(a.moveComp) && !br.vaultAligning && !IsBotWeaponReloading(a, br) &&
-                    sq.order.role == SquadRole::Attack && IsBotInCombatZone(a, br, sq, now)) {
-                    const float moveGoalYaw = std::atan2(cmd.goal.Y - a.pos.Y, cmd.goal.X - a.pos.X);
-                    const float prioYaw = ComputePriorityEnemyYaw(a, br, sq, now, moveGoalYaw);
-                    if (std::abs(WrapAngleRad(prioYaw - moveGoalYaw)) <= 1.05f) {
-                        ApplyAlertAdsScan(a, br, sq, now, moveGoalYaw);
-                        const float clampedOff = std::clamp(WrapAngleRad(br.desiredYaw - moveGoalYaw), -1.35f, 1.35f);
-                        br.desiredYaw = WrapAngleRad(moveGoalYaw + clampedOff);
-                        cmd.lookAtGoal = false;
+                    if (br.squadContactAim && cmd.wantMove) {
+                        const float moveGoalYaw = std::atan2(cmd.goal.Y - a.pos.Y, cmd.goal.X - a.pos.X);
+                        if (std::abs(WrapAngleRad(br.desiredYaw - moveGoalYaw)) <= 1.50f) {
+                            cmd.lookAtGoal = false;
+                            cmd.wantSprint = false;
+                        } else {
+                            // Contact is behind/flank while advancing: drop backward twist to avoid moonwalking!
+                            br.squadContactAim = false;
+                        }
                     }
+                    // Combat-Zone Alert ADS Scanning for bounding / slow-advancing attackers (not sprinting/reloading,
+                    // enemy direction ahead of travel so ZERO moonwalk!)
+                    if (!br.targetPawn && !br.alertAdsScan && !br.squadContactAim &&
+                        !br.urgentRushing && cmd.wantMove && !cmd.wantSprint && !br.isRunning &&
+                        !IsNativelyVaulting(a.moveComp) && !br.vaultAligning && !IsBotWeaponReloading(a, br) &&
+                        sq.order.role == SquadRole::Attack && IsBotInCombatZone(a, br, sq, now)) {
+                        const float moveGoalYaw = std::atan2(cmd.goal.Y - a.pos.Y, cmd.goal.X - a.pos.X);
+                        const float prioYaw = ComputePriorityEnemyYaw(a, br, sq, now, moveGoalYaw);
+                        if (std::abs(WrapAngleRad(prioYaw - moveGoalYaw)) <= 1.05f) {
+                            ApplyAlertAdsScan(a, br, sq, now, moveGoalYaw);
+                            const float clampedOff = std::clamp(WrapAngleRad(br.desiredYaw - moveGoalYaw), -1.35f, 1.35f);
+                            br.desiredYaw = WrapAngleRad(moveGoalYaw + clampedOff);
+                            cmd.lookAtGoal = false;
+                        }
+                    }
+                    // Immediately lower ADS when transitioning from alert scan into a sprint/urgent rush
+                    if (!br.alertAdsScan && cmd.wantSprint && !br.targetPawn &&
+                        (now - br.targetSeenAt) >= 1.0f && (now - br.hurtAt) >= 1.4f) {
+                        br.adsHoldUntil = 0.0f;
+                        SetBotTargeting(a.pawn, br, false, now);
+                    }
+                    ResolveBotStance(world, a, br, now, traceBudget);
                 }
-                // Immediately lower ADS when transitioning from alert scan into a sprint/urgent rush
-                if (!br.alertAdsScan && cmd.wantSprint && !br.targetPawn &&
-                    (now - br.targetSeenAt) >= 1.0f && (now - br.hurtAt) >= 1.4f) {
-                    br.adsHoldUntil = 0.0f;
-                    SetBotTargeting(a.pawn, br, false, now);
-                }
-                ResolveBotStance(world, a, br, now, traceBudget);
 
                 // Individual anti-clump soft repulsion via 3x3 SpatialGrid (ONLY on brain ticks, NOT 60Hz!):
-                // Defenders repel within 7.5m (keeps layered defense >=9m spread), attackers repel within 5.5m.
-                const bool isDefBot = (sq.order.role == SquadRole::Defend);
-                if (g_cfg.enableDispersion && cmd.wantMove && !br.hasCover && !br.mgSuppressing && (!br.inHoldZone || isDefBot)) {
-                    const float repRad = isDefBot ? 750.0f : 550.0f;
+                // Defenders repel within 7.5m (keeps layered defense >=9m spread), attackers repel within 5.5m,
+                // zombies repel within 5.2m while charging (paused only when lunging < 3.8m for a melee kill!).
+                const bool isDefBot = !isZombie && (sq.order.role == SquadRole::Defend);
+                const bool allowZombieRepel = isZombie && (!br.meleeCharging || br.targetDist > 380.0f);
+                if (g_cfg.enableDispersion && cmd.wantMove && !br.hasCover && !br.mgSuppressing &&
+                    (allowZombieRepel || (!isZombie && (!br.inHoldZone || isDefBot)))) {
+                    const float repRad = isDefBot ? 750.0f : (isZombie ? 520.0f : 550.0f);
                     const float repRad2 = repRad * repRad;
                     float repX = 0.0f, repY = 0.0f;
                     int closeCnt = 0;
@@ -13100,7 +14579,7 @@ void Tick(void* gameState, float deltaSeconds) {
                 pl.cmd = cmd;
             } else {
                 // Non-brain tick: keep active combat fire/aim/reload responsive, otherwise reuse cached lastCmd!
-                if (engaged) {
+                if (engaged && !isZombie) {
                     br.hasPendingStance  = false;
                     br.pendingStancePrio = 0;
                     const float combatDt = (br.lastCombatAt >= 0.0f)
@@ -13111,6 +14590,8 @@ void Tick(void* gameState, float deltaSeconds) {
                     if (br.hasPendingStance) {
                         ResolveBotStance(world, a, br, now, traceBudget);
                     }
+                } else if (isZombie && engaged) {
+                    br.lastCmd = UpdateZombieCombatAndGoal(a, br, actors, now);
                 } else if (a.health > br.lastHealth) {
                     br.lastHealth = a.health;
                 }
@@ -13171,11 +14652,11 @@ void Tick(void* gameState, float deltaSeconds) {
     g_stats.navAgents = navSt.activeAgents;
 
     // 4. Phase C: Apply DetourCrowd velocity, Off-Mesh Spacebar vaults, velocity-locked facing & staggered ground watchdog
-    // Reserve probes for slope-aware locomotion checks while respecting PerfAiThink trace budget scale!
+    // Reserve sufficient probes for slope-aware locomotion checks so 2 bots running corridor scans never starve the team!
     const int phaseCFloor = std::clamp(
-        static_cast<int>(static_cast<float>(activeBotCount) * aiSpec.traceBudgetScale * 0.60f),
-        std::max(12, aiSpec.traceBudgetMin / 2),
-        std::min(72, aiSpec.traceBudgetMax));
+        static_cast<int>(static_cast<float>(activeBotCount) * aiSpec.traceBudgetScale * 0.90f),
+        std::max(36, aiSpec.traceBudgetMin),
+        std::min(128, std::max(72, aiSpec.traceBudgetMax)));
     traceBudget = std::max(traceBudget, phaseCFloor);
     {
         HLLPerf::ScopedTimer tLoco(HLLPerf::Section::InfLoco);
@@ -13192,7 +14673,7 @@ void Tick(void* gameState, float deltaSeconds) {
             }
             const bool urgentLoco = (locoPeriod <= 0.0f) || IsNativelyVaulting(a.moveComp) ||
                                     br.vaultAligning || br.animVaultActive || br.firing ||
-                                    br.atEngaging || br.meleeCharging || (br.fragWindupAt > 0.0f);
+                                    br.atEngaging || br.meleeCharging || br.zombieMeleeHitPending || (br.fragWindupAt > 0.0f);
             if (urgentLoco || now >= br.nextLocoAt) {
                 const float locoDt = (br.lastLocoAt >= 0.0f)
                     ? std::clamp(now - br.lastLocoAt, 0.001f, 0.12f) : dt;
@@ -13429,6 +14910,15 @@ void Tick(void* gameState, float deltaSeconds) {
                 static_cast<long long>(g_stats.navFails), static_cast<long long>(g_stats.vaultFails),
                 static_cast<long long>(g_stats.zDrops), static_cast<long long>(g_stats.stuckRedeploys),
                 static_cast<unsigned long long>(g_stats.moonwalkTicks));
+            if (g_cfg.zombieTeam == 1u || g_cfg.zombieTeam == 2u) {
+                g_log("HLLAI zombie: team=%u spd=%.0f%% cap=%.0f%% swings=%lld hits=%lld kills=%lld",
+                      static_cast<unsigned>(g_cfg.zombieTeam),
+                      g_cfg.zombieSpeedScale * 100.0f,
+                      g_cfg.zombieCapMult * 100.0f,
+                      static_cast<long long>(g_stats.zombieSwings),
+                      static_cast<long long>(g_stats.zombieMeleeHits),
+                      static_cast<long long>(g_stats.zombieMeleeKills));
+            }
         }
         if (worstStuck && worstStuckSec >= 1.2f) {
             const auto& wb = g_bots[worstStuck->pawn];
@@ -13534,20 +15024,97 @@ TeamBattleIntel GetTeamBattleIntel(uint8_t team) {
         out.objPos[0] = td.atk.pos.X;
         out.objPos[1] = td.atk.pos.Y;
         out.objPos[2] = td.atk.pos.Z;
+        if (td.atk.hasGridCenter) {
+            out.hasObjGridCenter = true;
+            out.objGridCenter[0] = td.atk.gridCenterX;
+            out.objGridCenter[1] = td.atk.gridCenterY;
+        }
+        out.activeMyCapProg = (team == 1) ? td.atk.progAxis : td.atk.progAllies;
     } else {
         out.activeObjSector = td.def.index;
         out.objPos[0] = td.def.pos.X;
         out.objPos[1] = td.def.pos.Y;
         out.objPos[2] = td.def.pos.Z;
+        if (td.def.hasGridCenter) {
+            out.hasObjGridCenter = true;
+            out.objGridCenter[0] = td.def.gridCenterX;
+            out.objGridCenter[1] = td.def.gridCenterY;
+        }
     }
     if (td.hasDef) {
         out.defPos[0] = td.def.pos.X;
         out.defPos[1] = td.def.pos.Y;
         out.defPos[2] = td.def.pos.Z;
+        out.activeEnemyCapProg = (team == 1) ? td.def.progAllies : td.def.progAxis;
     } else {
         out.defPos[0] = out.objPos[0];
         out.defPos[1] = out.objPos[1];
         out.defPos[2] = out.objPos[2];
+    }
+    // Count owned playable sectors & compute exact oriented blue/red sector strip geometry
+    float fx = 0.0f, fy = 0.0f;
+    if (td.hasHQ) {
+        const float dx = td.oppHQ.X - td.ownHQ.X;
+        const float dy = td.oppHQ.Y - td.ownHQ.Y;
+        const float dl = std::hypot(dx, dy);
+        if (dl > 1000.0f) { fx = dx / dl; fy = dy / dl; }
+    }
+    if (fx * fx + fy * fy < 0.01f) {
+        const float rad = td.enemyApproachYawDeg * 0.0174532925f;
+        fx = std::cos(rad);
+        fy = std::sin(rad);
+    }
+    out.frontAxis[0] = fx;
+    out.frontAxis[1] = fy;
+    const float rx = -fy, ry = fx;
+
+    const int activeRow = td.hasAtk ? td.atk.row : td.def.row;
+    float minGridStepCm = 1e9f;
+    for (size_t i = 0; i < g_dir.sectors.size(); ++i) {
+        const auto& si = g_dir.sectors[i];
+        if (si.team <= 2u) out.sectorsOwned[si.team]++;
+        if (si.hasGridCenter) {
+            for (size_t j = i + 1; j < g_dir.sectors.size(); ++j) {
+                const auto& sj = g_dir.sectors[j];
+                if (!sj.hasGridCenter || si.row == sj.row) continue;
+                const float dFront = std::fabs((si.gridCenterX - sj.gridCenterX) * fx +
+                                               (si.gridCenterY - sj.gridCenterY) * fy);
+                if (dFront >= 18000.0f && dFront <= 60000.0f && dFront < minGridStepCm) {
+                    minGridStepCm = dFront;
+                }
+            }
+        }
+    }
+    out.objSectorHalfCm = (minGridStepCm < 80000.0f)
+        ? std::clamp(minGridStepCm * 0.5f, 15000.0f, 24000.0f) : 20000.0f;
+
+    // Compute exact playable blue/red strip centerline & lateral bounds from ALL tiles sharing activeRow
+    float sumFront = 0.0f;
+    float minCross = 1e30f, maxCross = -1e30f;
+    int tileCnt = 0;
+    for (const auto& t : g_dir.allTiles) {
+        if (t.row != activeRow) continue;
+        const float pf = t.x * fx + t.y * fy;
+        const float pc = t.x * rx + t.y * ry;
+        sumFront += pf;
+        if (pc < minCross) minCross = pc;
+        if (pc > maxCross) maxCross = pc;
+        tileCnt++;
+    }
+    if (tileCnt > 0) {
+        const float avgFront = sumFront / static_cast<float>(tileCnt);
+        const float avgCross = (minCross + maxCross) * 0.5f;
+        out.hasObjStripBounds   = true;
+        out.objStripCenter[0]   = avgFront * fx + avgCross * rx;
+        out.objStripCenter[1]   = avgFront * fy + avgCross * ry;
+        out.objStripHalfWidthCm = std::clamp(((maxCross - minCross) * 0.5f) + out.objSectorHalfCm,
+                                             out.objSectorHalfCm, 68000.0f);
+    }
+    out.hasOwnHQ = td.hasHQ;
+    if (td.hasHQ) {
+        out.ownHQPos[0] = td.ownHQ.X;
+        out.ownHQPos[1] = td.ownHQ.Y;
+        out.ownHQPos[2] = td.ownHQ.Z;
     }
     out.enemyApproachPos[0] = td.enemyApproachPos.X;
     out.enemyApproachPos[1] = td.enemyApproachPos.Y;
@@ -13750,6 +15317,22 @@ void NotifyAirStrikeOrdered(const AirStrikeNotice& notice) {
               n.centerX, n.centerY, n.yawRad * kRadDeg, n.halfLenCm, n.halfWidthCm,
               startDelay, endDelay);
     }
+}
+
+InfantryFireRequest GetInfantryFireRequest(uint8_t team, float now) {
+    if (!g_ready || (team != 1 && team != 2)) return InfantryFireRequest{};
+    const auto& r = g_infFireReq[team];
+    if (!r.active || now >= r.expiresAt) return InfantryFireRequest{};
+    return r;
+}
+
+void PostTankAtHelpRequest(uint8_t team, const float tankPos[3], const float threatPos[3], float now) {
+    if (!g_ready || (team != 1 && team != 2) || !tankPos || !threatPos) return;
+    auto& r = g_tankAtReq[team];
+    r.active       = true;
+    r.tankPos[0]   = tankPos[0];   r.tankPos[1]   = tankPos[1];   r.tankPos[2]   = tankPos[2];
+    r.threatPos[0] = threatPos[0]; r.threatPos[1] = threatPos[1]; r.threatPos[2] = threatPos[2];
+    r.expiresAt    = (now > 0.0f ? now : g_simTime) + 12.0f;
 }
 
 int GetInfantryClusters(uint8_t team, InfantryCluster* outClusters, int maxClusters) {

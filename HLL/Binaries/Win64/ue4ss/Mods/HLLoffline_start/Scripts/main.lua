@@ -463,14 +463,51 @@ local enlistI18n={
     ["ru"]={page="ВЕРБОВКА",joinTip="Запустить выбранную офлайн-карту и режим",joinBtn="ВОЙТИ НА СЕРВЕР",catOnly="Только каталог",locTag="Локально",noEntry="Нет отдельного входа",cycle="Нажмите ещё раз для смены",srvFmt="ЛОКАЛЬНЫЕ СЕРВЕРЫ   %d   ·   Офлайн",flt="Локально",stillMenu="Всё ещё в меню; загрузка не подтверждена",openFail="Не удалось открыть выбранную карту, выберите другую"},
   },
 }
+local botFixDirCache
+local botFixSearchDirs
+local function getBotFixSearchDirs()
+    if botFixSearchDirs then return botFixSearchDirs end
+    local list={"ue4ss/Mods/HLLBotFix/","HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/","Mods/HLLBotFix/"}
+    if debug and debug.getinfo then
+        local okSrc,src=pcall(function() return debug.getinfo(1,"S").source end)
+        if okSrc and type(src)=="string" and src:sub(1,1)=="@" then
+            local norm=src:sub(2):gsub("\\","/")
+            local modsDir=norm:match("^(.*/[Mm]ods)/[^/]+/[Ss]cripts/[^/]+$")
+            if modsDir then
+                local cand=modsDir.."/HLLBotFix/"
+                local dup=false
+                for _,d in ipairs(list) do if d==cand then dup=true;break end end
+                if not dup then list[#list+1]=cand end
+            end
+        end
+    end
+    botFixSearchDirs=list
+    return list
+end
+local function findBotFixDir()
+    if botFixDirCache then return botFixDirCache end
+    if not io or not io.open then return nil end
+    for _,probe in ipairs({"solo.ini","vehicles.tsv","bays.tsv"}) do
+        for _,d in ipairs(getBotFixSearchDirs()) do
+            local f=io.open(d..probe,"r")
+            if f then f:close();botFixDirCache=d;return d end
+        end
+    end
+end
+local function botFixFileCandidates(name)
+    local out,seen={},{}
+    local cached=findBotFixDir()
+    if cached then out[1]=cached..name;seen[out[1]]=true end
+    for _,d in ipairs(getBotFixSearchDirs()) do
+        local p=d..name
+        if not seen[p] then out[#out+1]=p;seen[p]=true end
+    end
+    return out
+end
 local function syncEnlistLang()
     if not (io and io.open) then return enlistI18n.lang end
     if not enlistI18n.iniDir then
-        for _,d in ipairs({"ue4ss/Mods/HLLBotFix/","Mods/HLLBotFix/",
-            "f:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/"}) do
-            local p=io.open(d.."solo.ini","r")
-            if p then p:close();enlistI18n.iniDir=d;break end
-        end
+        enlistI18n.iniDir=findBotFixDir()
     end
     if enlistI18n.iniDir then
         local f=io.open(enlistI18n.iniDir.."solo.ini","r")
@@ -522,16 +559,6 @@ local function safe(f,...)
     if not ok then report(err) end
     return ok
 end
-local botFixDirCache
-local function findBotFixDir()
-    if botFixDirCache then return botFixDirCache end
-    if not io or not io.open then return nil end
-    for _,d in ipairs({"ue4ss/Mods/HLLBotFix/","Mods/HLLBotFix/",
-        "F:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/"}) do
-        local f=io.open(d.."solo.ini","r")
-        if f then f:close();botFixDirCache=d;return d end
-    end
-end
 local function appendBotFixLog(s)
     log(s)
     if not io or not io.open then return end
@@ -546,15 +573,185 @@ local function appendBotFixLog(s)
         end
     end)
 end
+local abilityAssetsIndexed=false
+local abilityAssetsCatalog={}
+local function readSoloFactionOptsFresh()
+    local f1,f2=0,0
+    if io and io.open then
+        local d=findBotFixDir()
+        local f=d and io.open(d.."solo.ini","r") or nil
+        if f then
+            for line in f:lines() do
+                local v1=line:match("^%s*FactionTeam1%s*=%s*(%d+)")
+                if v1 then f1=math.max(0,math.min(6,math.floor(tonumber(v1) or 0))) end
+                local v2=line:match("^%s*FactionTeam2%s*=%s*(%d+)")
+                if v2 then f2=math.max(0,math.min(6,math.floor(tonumber(v2) or 0))) end
+            end
+            f:close()
+        end
+    end
+    return f1,f2
+end
+local function classifyAbilityPathLua(path)
+    local low=tostring(path or ""):lower()
+    if low=="" then return -1 end
+    local function hasTok(tok)
+        return low:find("[^%w]"..tok.."[^%w]")~=nil or low:match("^"..tok.."[^%w]")~=nil or low:match("[^%w]"..tok.."$")~=nil
+    end
+    local isDesert=(low:find("desert",1,true) or low:find("_na",1,true) or low:find("elalamein",1,true)
+        or low:find("tobruk",1,true) or low:find("africa",1,true) or low:find("dak",1,true)
+        or low:find("8th",1,true) or low:find("eighth",1,true))~=nil
+    if low:find("dak",1,true) or low:find("afrikakorps",1,true)
+        or (isDesert and (hasTok("ger") or low:find("germany",1,true) or hasTok("axis"))) then
+        return 4
+    end
+    if low:find("8th",1,true) or low:find("eighth",1,true) or hasTok("b8a")
+        or (isDesert and (hasTok("gb") or hasTok("uk") or hasTok("com") or low:find("brit",1,true) or low:find("allies",1,true))) then
+        return 5
+    end
+    if low:find("soviet",1,true) or low:find("russia",1,true) or low:find("ussr",1,true)
+        or hasTok("rus") or hasTok("ru") or hasTok("sov")
+        or ((low:find("kursk",1,true) or low:find("stalingrad",1,true) or low:find("kharkov",1,true)) and low:find("allies",1,true)) then
+        return 2
+    end
+    if low:find("commonwealth",1,true) or low:find("british",1,true) or low:find("britain",1,true)
+        or hasTok("gb") or hasTok("uk") or hasTok("com") or hasTok("brit") or low:find("canadian",1,true)
+        or (low:find("driel",1,true) and low:find("allies",1,true)) then
+        return isDesert and 5 or 3
+    end
+    if low:find("unitedstates",1,true) or low:find("american",1,true) or hasTok("usa") or hasTok("us") or low:find("allies_us",1,true) then
+        return 1
+    end
+    if low:find("germany",1,true) or low:find("german",1,true) or low:find("wehrmacht",1,true) or hasTok("ger") or low:find("axis_ger",1,true) then
+        return isDesert and 4 or 0
+    end
+    return -1
+end
+local function indexAndPreloadCustomFactionAbilities(targetMap)
+    local d=findBotFixDir()
+    if not abilityAssetsIndexed then
+        local list,seen={},{}
+        local function addEntry(pkg,an)
+            if not pkg or pkg=="" or not an or an=="" then return end
+            local full=pkg.."."..an
+            if not seen[full] then
+                seen[full]=true
+                list[#list+1]=full
+            end
+        end
+        pcall(function()
+            local reg=StaticFindObject("/Script/AssetRegistry.Default__AssetRegistryHelpers")
+            local registry=(reg and reg:IsValid()) and reg:GetAssetRegistry() or nil
+            local foldersToScan,folderSeen={},{}
+            local function addFolder(fp)
+                if type(fp)=="string" and fp:sub(1,6)=="/Game/" and not folderSeen[fp] then
+                    folderSeen[fp]=true
+                    foldersToScan[#foldersToScan+1]=fp
+                end
+            end
+            -- Step 1: Inspect any already-loaded UHLLMapAbilityData objects via FindAllOf to learn their exact cooked parent folder!
+            local loadedAbs=FindAllOf("HLLMapAbilityData")
+            if type(loadedAbs)=="table" then
+                for _,ab in ipairs(loadedAbs) do
+                    if ab and ab:IsValid() then
+                        local fn=pcall(function() return ab:GetFullName() end) and ab:GetFullName() or ""
+                        local pkg,an=fn:match("(/Game/[%w_/%-]+)%.([%w_%-]+)$")
+                        if pkg and an then
+                            addEntry(pkg,an)
+                            local parent=pkg:match("^(.+)/[^/]+$")
+                            if parent then
+                                addFolder(parent)
+                                local grand=parent:match("^(.+)/[^/]+$")
+                                if grand and grand~="/Game" then addFolder(grand) end
+                            end
+                        end
+                    end
+                end
+            end
+            -- Step 2: Query AssetRegistry across discovered folders + common HLL gameplay/ability roots
+            if registry and registry:IsValid() then
+                local rows={}
+                pcall(function() registry:GetAssetsByClass(FName("HLLMapAbilityData",1),rows,true) end)
+                for i=1,(type(rows)=="table" and #rows or 0) do
+                    local v=rows[i]
+                    local pk=pcall(function() return v.PackageName:ToString() end) and v.PackageName:ToString() or nil
+                    local an=pcall(function() return v.AssetName:ToString() end) and v.AssetName:ToString() or nil
+                    addEntry(pk,an)
+                end
+                for _,fp in ipairs({
+                    "/Game/Blueprints/Abilities","/Game/Blueprints/Commander","/Game/Blueprints/Meta",
+                    "/Game/Blueprints/Data","/Game/Blueprints/DataTables","/Game/Blueprints/Gameplay",
+                    "/Game/Blueprints/GameModes","/Game/Blueprints/Factions","/Game/Blueprints/Teams",
+                    "/Game/Blueprints/Maps","/Game/Gameplay","/Game/Data","/Game/Abilities",
+                    "/Game/Commander","/Game/Meta","/Game/DataTables","/Game/Factions","/Game/Teams"
+                }) do
+                    addFolder(fp)
+                end
+                for _,folder in ipairs(foldersToScan) do
+                    local r2={}
+                    pcall(function() registry:GetAssetsByPath(FName(folder,1),r2,true,false) end)
+                    for i=1,(type(r2)=="table" and #r2 or 0) do
+                        local v=r2[i]
+                        local cls=pcall(function() return v.AssetClass:ToString() end) and v.AssetClass:ToString() or ""
+                        local pk=pcall(function() return v.PackageName:ToString() end) and v.PackageName:ToString() or nil
+                        local an=pcall(function() return v.AssetName:ToString() end) and v.AssetName:ToString() or nil
+                        if cls=="HLLMapAbilityData" or (an and an:lower():find("defaultabilities",1,true)) or (an and an:lower():find("abilitydata",1,true)) then
+                            addEntry(pk,an)
+                        end
+                    end
+                end
+            end
+        end)
+        if #list>0 then
+            abilityAssetsIndexed=true
+            abilityAssetsCatalog=list
+            if d and io and io.open then
+                pcall(function()
+                    local tmp=d.."ability_assets.tsv.tmp"
+                    local dst=d.."ability_assets.tsv"
+                    local f=io.open(tmp,"w")
+                    if f then
+                        for _,p in ipairs(list) do
+                            f:write(p.."\n")
+                        end
+                        f:close()
+                        if os and os.remove then pcall(os.remove,dst) end
+                        if os and os.rename then pcall(os.rename,tmp,dst) end
+                    end
+                end)
+            end
+            appendBotFixLog(("[HLLFaction] Indexed UHLLMapAbilityData assets=%d"):format(#list))
+        end
+    end
+    local f1,f2=readSoloFactionOptsFresh()
+    if (f1>0 or f2>0) and #abilityAssetsCatalog>0 and LoadAsset then
+        local wantFacs={}
+        if f1>0 then wantFacs[f1-1]=true end
+        if f2>0 then wantFacs[f2-1]=true end
+        -- Include base factions for desert variants (DAK->GER, B8A->COM)
+        if wantFacs[4] then wantFacs[0]=true end
+        if wantFacs[5] then wantFacs[3]=true end
+        local mapLow=tostring(targetMap or ""):lower()
+        local wantSkm=(mapLow:find("skirmish",1,true)~=nil or mapLow:find("_skm",1,true)~=nil)
+        local loadedCnt=0
+        for _,objPath in ipairs(abilityAssetsCatalog) do
+            local fac=classifyAbilityPathLua(objPath)
+            local low=objPath:lower()
+            local isSkm=(low:find("skirmish",1,true)~=nil or low:find("_skm",1,true)~=nil)
+            if wantFacs[fac] and (isSkm==wantSkm or not isSkm) and not low:find("test",1,true) then
+                local okL=pcall(function() LoadAsset(objPath) end)
+                if okL then loadedCnt=loadedCnt+1 end
+            end
+        end
+        if loadedCnt>0 then
+            appendBotFixLog(("[HLLFaction] Preloaded %d custom UHLLMapAbilityData asset(s) before StartListenServer (f1=%d f2=%d)"):format(
+                loadedCnt,f1,f2))
+        end
+    end
+end
 local function setLeavingFlag(on)
     if not io or not io.open then return end
-    local d=findBotFixDir()
-    local paths={}
-    if d then paths[#paths+1]=d.."leaving_match.flag" end
-    for _,p in ipairs({"ue4ss/Mods/HLLBotFix/leaving_match.flag","Mods/HLLBotFix/leaving_match.flag",
-        "F:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/leaving_match.flag"}) do
-        if p~=paths[1] then paths[#paths+1]=p end
-    end
+    local paths=botFixFileCandidates("leaving_match.flag")
     if on then
         for _,p in ipairs(paths) do
             local wrote=false
@@ -577,6 +774,46 @@ local function setLeavingFlag(on)
 end
 local autoTestArmed=false
 local autoTestSeenSince=nil
+local lanJoinArmed=false
+local lanJoinSeenSince=nil
+local pveAutoHostArmed=false
+local lanIniCache={at=-99,multi=false,pve=false,maxPlayers=16,forceSameTeam=1,humanTeam=0,port=7777}
+local function readLanIniFlags()
+    local clk=(os and os.clock) and os.clock() or 0
+    if clk-lanIniCache.at<1.0 then return lanIniCache end
+    lanIniCache.at=clk
+    local lanEn,pveEn,maxP,forceSame,hTeam,port=0,0,16,1,0,7777
+    pcall(function()
+        if os and os.getenv and os.getenv("HLL_PVE_SERVER")=="1" then pveEn=1;lanEn=1 end
+    end)
+    if io and io.open then
+        local d=findBotFixDir()
+        if d then
+            local f=io.open(d.."solo.ini","r")
+            if f then
+                for line in f:lines() do
+                    local k,v=line:match("^([%a][%w_]*)=(%d+)")
+                    if k=="LanEnabled" then lanEn=(tonumber(v)~=0) and 1 or 0
+                    elseif k=="PvEServerMode" then pveEn=(tonumber(v)~=0) and 1 or 0
+                    elseif k=="LanMaxPlayers" then maxP=math.max(2,math.min(32,tonumber(v) or 16))
+                    elseif k=="LanForceSameTeam" then forceSame=(tonumber(v)~=0) and 1 or 0
+                    elseif k=="LanHumanTeam" then hTeam=math.max(0,math.min(2,tonumber(v) or 0))
+                    elseif k=="LanPort" then port=math.max(1024,math.min(65535,tonumber(v) or 7777)) end
+                end
+                f:close()
+            end
+        end
+    end
+    lanIniCache.multi=(lanEn==1 or pveEn==1)
+    lanIniCache.pve=(pveEn==1)
+    lanIniCache.maxPlayers=maxP
+    lanIniCache.forceSameTeam=forceSame
+    lanIniCache.humanTeam=hTeam
+    lanIniCache.port=port
+    return lanIniCache
+end
+local quickLaunchSeenSince=nil
+local quickLaunchArmed=false
 local autoTestEnv=false
 pcall(function() autoTestEnv=(os and os.getenv and os.getenv("HLL_AUTOTEST")=="1")==true end)
 local teardownUnits
@@ -601,6 +838,7 @@ local function track()
             if teardownUnits then pcall(teardownUnits,x,true) end
             if state then state.busy=false;state.fromReturn=true;state.pressed=nil end
             autoTestArmed=false;autoTestSeenSince=nil
+            quickLaunchArmed=false;quickLaunchSeenSince=nil
             session=nil
         end
         return
@@ -1130,6 +1368,7 @@ local function join(s)
         x.listen=true; x.scenario=item.row[2]
         if x.listen then
             action=function()
+                safe(indexAndPreloadCustomFactionAbilities,target)
                 log("Local StartListenServer map="..target)
                 gi:StartListenServer(target)
             end
@@ -1416,6 +1655,133 @@ local function forceLocal(s,why)
     list:SetVisibility(0)
     log("Enlist local source="..why.." page="..tostring(s.openedPage).." rows="..list:GetChildrenCount())
 end
+local function tryDismissTitleSplash()
+    for _,clsName in ipairs({"HLLSplashScreenDesktop","SplashScreenWidget_C","HLLUI_SplashScreen"}) do
+        for _,w in ipairs(FindAllOf(clsName) or {}) do
+            if valid(w) and w:IsInViewport() then
+                pcall(function()
+                    if w.OnAnyKeyPressed then w:OnAnyKeyPressed()
+                    elseif w.SkipSplashScreen then w:SkipSplashScreen()
+                    else w:SetVisibility(1) end
+                end)
+            end
+        end
+    end
+end
+local function startQuickTravel(target,reason)
+    if type(target)~="string" or not target:match("^/Game/[%w_/]+$") then return false end
+    local gi=(session and valid(session.gi)) and session.gi or nil
+    if not gi then
+        for _,cand in ipairs(FindAllOf("ShooterGameInstance") or {}) do
+            if valid(cand) and cand:IsA("/Script/HLL.ShooterGameInstance") then gi=cand;break end
+        end
+    end
+    if not valid(gi) then return false end
+    local prev=session
+    local mmPath=(prev and prev.path)
+        or (pcall(function() return str(gi:GetMainMenuMap()) end) and str(gi:GetMainMenuMap()):match("^(/Game/[%w_/]+)"))
+        or "/Game/Maps/MainMenu"
+    local homeLeaf=(prev and prev.home) or mmPath:match("([^/]+)$"):lower()
+    appendBotFixLog(("=== QUICK LAUNCH TRAVEL (%s) -> %s ==="):format(tostring(reason or "panel"),target))
+    if prev and prev.active then safe(prepareSafeLeave,prev,tostring(reason or "quick travel")) end
+    if state then state.busy=true end
+    local nextLeaf=target:match("([^/]+)$"):lower()
+    local g=gs()
+    local curSt=valid(g) and g:GetGameState(gi) or nil
+    local oldWorld=valid(curSt) and curSt:GetFullName() or ""
+    local nextSession={
+        gi=gi,
+        home=homeLeaf,
+        path=mmPath,
+        round=true,
+        explorer=false,
+        listen=true,
+        quickLaunch=true,
+        expected=nextLeaf,
+        travelPending=true,
+        travelFromWorld=oldWorld,
+        travelStartedAt=(os and os.clock) and os.clock() or 0,
+    }
+    session=nextSession
+    local delayMs=(prev and prev.active) and 400 or 250
+    ExecuteInGameThreadWithDelay(15000,function()
+        if session==nextSession and not nextSession.active then
+            safe(track)
+            if session==nextSession and not nextSession.active and valid(gi) and level(gi)==homeLeaf then
+                session=nil
+                quickLaunchArmed=false;quickLaunchSeenSince=nil
+                if state then state.busy=false end
+                log("QuickLaunch travel timeout while still on "..tostring(homeLeaf))
+            end
+        end
+    end)
+    ExecuteInGameThreadWithDelay(delayMs,function()
+        if session~=nextSession or not valid(gi) then return end
+        local g2=gs()
+        local st2=valid(g2) and g2:GetGameState(gi) or nil
+        if valid(st2) and prev and prev.active then
+            pcall(function()
+                local pa=st2.PlayerArray
+                local n=pa:GetArrayNum()
+                for i=n,1,-1 do
+                    local q=pa[i]
+                    if valid(q) and q.bIsABot==true then
+                        local own=q:GetOwner()
+                        if valid(own) and own:IsA("/Script/HLL.ShooterAIController") then
+                            pcall(function() if valid(own:K2_GetPawn()) then own:UnPossess() end end)
+                            pcall(function() own:SetLifeSpan(0.01) end)
+                        end
+                        pcall(function() q:K2_DestroyActor() end)
+                    end
+                end
+            end)
+            nextSession.travelFromWorld=st2:GetFullName()
+        end
+        nextSession.travelStartedAt=(os and os.clock) and os.clock() or 0
+        nextSession.travelPending=false
+        safe(indexAndPreloadCustomFactionAbilities,target)
+        log("QuickLaunch StartListenServer map="..target.." expected="..nextLeaf)
+        gi:StartListenServer(target)
+    end)
+    return true
+end
+local function tryConsumeQuickLaunch(gi)
+    if quickLaunchArmed or autoTestArmed or (session and session.active) or not (io and io.open) then return false end
+    if not valid(gi) or not gi:IsA("/Script/HLL.ShooterGameInstance") then return false end
+    local g=gs()
+    if not valid(g) or not valid(g:GetPlayerController(gi,0)) then return false end
+    local cur=level(gi)
+    if type(cur)~="string" or #cur==0 or cur=="none" or cur:find("transition",1,true) then return false end
+    local mmPath=pcall(function() return str(gi:GetMainMenuMap()) end) and str(gi:GetMainMenuMap()):match("^(/Game/[%w_/]+)") or "/Game/Maps/MainMenu"
+    local mmLeaf=mmPath:match("([^/]+)$"):lower()
+    local paths=botFixFileCandidates("quick_launch.txt")
+    local raw,foundPath
+    for _,pt in ipairs(paths) do
+        local f=io.open(pt,"r")
+        if f then raw=f:read("*l") or "";f:close();foundPath=pt;break end
+    end
+    if not foundPath then
+        quickLaunchSeenSince=nil
+        return false
+    end
+    pcall(tryDismissTitleSplash)
+    if cur~=mmLeaf and not (state and valid(state.menu)) then return false end
+    raw=raw:gsub("^\239\187\191","")
+    local target=raw:match("^%s*(/Game/[%w_/]+)%s*$")
+    if not target then
+        if os and os.remove then pcall(os.remove,foundPath) end
+        quickLaunchSeenSince=nil
+        return false
+    end
+    quickLaunchSeenSince=quickLaunchSeenSince or os.clock()
+    if os.clock()-quickLaunchSeenSince<0.35 then return false end
+    quickLaunchArmed=true
+    quickLaunchSeenSince=nil
+    if os and os.remove then
+        for _,pt in ipairs(paths) do pcall(os.remove,pt) end
+    end
+    return startQuickTravel(target,"quick_launch.txt")
+end
 local function tryConsumeAutoTest(gi)
     if autoTestArmed or (session and session.active) or not (io and io.open) then return false end
     if not valid(gi) or not gi:IsA("/Script/HLL.ShooterGameInstance") then return false end
@@ -1426,8 +1792,7 @@ local function tryConsumeAutoTest(gi)
     local mmPath=pcall(function() return str(gi:GetMainMenuMap()) end) and str(gi:GetMainMenuMap()):match("^(/Game/[%w_/]+)") or "/Game/Maps/MainMenu"
     local mmLeaf=mmPath:match("([^/]+)$"):lower()
     if cur~=mmLeaf and not (state and valid(state.menu)) then return false end
-    local paths={"ue4ss/Mods/HLLBotFix/autotest_map.txt","Mods/HLLBotFix/autotest_map.txt",
-        "f:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/autotest_map.txt"}
+    local paths=botFixFileCandidates("autotest_map.txt")
     local raw,foundPath
     for _,pt in ipairs(paths) do
         local f=io.open(pt,"r")
@@ -1451,16 +1816,190 @@ local function tryConsumeAutoTest(gi)
         listen=true,autoTest=true,expected=target:match("([^/]+)$"):lower()}
     ExecuteInGameThreadWithDelay(600,function()
         if valid(gi) then
+            safe(indexAndPreloadCustomFactionAbilities,target)
             log("AutoTest StartListenServer map="..target.." fromLevel="..tostring(cur))
             gi:StartListenServer(target)
         end
     end)
     return true
 end
+local lanJoinDiagLast=""
+local function tryConsumeLanJoin(gi)
+    if lanJoinArmed or autoTestArmed or quickLaunchArmed or (session and (session.active or session.client)) or not (io and io.open) then return false end
+    if not valid(gi) or not gi:IsA("/Script/HLL.ShooterGameInstance") then return false end
+    local paths=botFixFileCandidates("lan_join.txt")
+    local raw,foundPath
+    for _,pt in ipairs(paths) do
+        local f=io.open(pt,"r")
+        if f then raw=f:read("*l") or "";f:close();foundPath=pt;break end
+    end
+    if not foundPath then
+        lanJoinSeenSince=nil
+        return false
+    end
+    local g=gs()
+    local pc=valid(g) and g:GetPlayerController(gi,0) or nil
+    local cur=level(gi)
+    local mmPath=pcall(function() return str(gi:GetMainMenuMap()) end) and str(gi:GetMainMenuMap()):match("^(/Game/[%w_/]+)") or "/Game/Maps/MainMenu"
+    local mmLeaf=mmPath:match("([^/]+)$"):lower()
+    local diagSig=tostring(cur).."|"..tostring(mmLeaf).."|"..tostring(valid(pc)).."|"..tostring(state and valid(state.menu) or false)
+    if diagSig~=lanJoinDiagLast then
+        lanJoinDiagLast=diagSig
+        appendBotFixLog(("[LAN-CLIENT] Pending lan_join.txt level=%s mmLeaf=%s validPC=%s menu=%s path=%s"):format(
+            tostring(cur),tostring(mmLeaf),tostring(valid(pc)),tostring(state and valid(state.menu) or false),tostring(foundPath)))
+    end
+    if not valid(pc) then return false end
+    if type(cur)~="string" or #cur==0 or cur=="none" or cur:find("transition",1,true) then return false end
+    pcall(tryDismissTitleSplash)
+    raw=raw:gsub("^\239\187\191",""):gsub("^%s+",""):gsub("%s+$","")
+    if #raw==0 then
+        if os and os.remove then pcall(os.remove,foundPath) end
+        lanJoinSeenSince=nil
+        return false
+    end
+    lanJoinSeenSince=lanJoinSeenSince or os.clock()
+    local settle=(state and valid(state.menu)) and 0.6 or 2.5
+    if os.clock()-lanJoinSeenSince<settle then return false end
+    lanJoinArmed=true
+    lanJoinSeenSince=nil
+    if os and os.remove then
+        for _,pt in ipairs(paths) do pcall(os.remove,pt) end
+    end
+    local parts={}
+    for seg in (raw.."|"):gmatch("(.-)|") do parts[#parts+1]=seg end
+    local addr=parts[1] or ""
+    local pw=parts[2] or ""
+    local pname=parts[3] or ""
+    if #pname==0 and os and os.getenv then
+        local envName=os.getenv("HLL_OFFLINE_NAME")
+        if type(envName)=="string" and #envName>0 then pname=envName end
+    end
+    local eosId=""
+    if os and os.getenv then
+        local envEos=os.getenv("HLL_OFFLINE_PUID")
+        if type(envEos)=="string" and #envEos>=16 then eosId=envEos end
+    end
+    if #eosId==0 then
+        local h=2166136261
+        local seed=(#pname>0 and pname or "LanClient")..tostring(math.floor(os.clock()*1000))
+        for i=1,#seed do h=((h*16777619)+seed:byte(i))%4294967296 end
+        eosId=("0002%08x%08x%08x%04x"):format(h,(h*3+7)%4294967296,(h*11+31)%4294967296,(h%65535))
+    end
+    if not addr:find(":",1,true) then addr=addr..":7777" end
+    local url=addr.."?EosId="..eosId
+    if #pw>0 then url=url.."?Password="..pw end
+    if #pname>0 then url=url.."?Name="..pname.."?T17DisplayName="..pname end
+    if state then state.busy=true end
+    local joinOpts="?EosId="..eosId..(#pw>0 and ("?Password="..pw) or "")..(#pname>0 and ("?Name="..pname.."?T17DisplayName="..pname) or "")
+    session={gi=gi,home=cur,path=mmPath,round=false,explorer=false,listen=false,
+        client=true,lanJoinUrl=url,lanJoinAddr=addr,lanJoinOpts=joinOpts,
+        lanJoinAt=os.clock(),lanConnectedLogged=false,lanFallbackTried=false}
+    ExecuteInGameThreadWithDelay(450,function()
+        local pc2=valid(gi) and gs():GetPlayerController(gi,0) or nil
+        if valid(pc2) then
+            local okT,errT=pcall(function() pc2:ClientTravel(url,0,false,{A=0,B=0,C=0,D=0}) end)
+            appendBotFixLog(("[LAN-CLIENT] ClientTravel(4-arg) url=%s ok=%s err=%s"):format(url,tostring(okT),tostring(errT)))
+            if not okT then
+                local okT3,errT3=pcall(function() pc2:ClientTravel(url,0,false) end)
+                appendBotFixLog(("[LAN-CLIENT] ClientTravel(3-arg) url=%s ok=%s err=%s"):format(url,tostring(okT3),tostring(errT3)))
+                if not okT3 then
+                    local okO,errO=pcall(function() gs():OpenLevel(gi,FName(addr,1),true,session.lanJoinOpts or "") end)
+                    appendBotFixLog(("[LAN-CLIENT] OpenLevel addr=%s opts=%s ok=%s err=%s"):format(addr,tostring(session.lanJoinOpts),tostring(okO),tostring(errO)))
+                end
+            end
+        end
+    end)
+    return true
+end
+local function watchLanClient(x)
+    if not x or not x.client or not valid(x.gi) then return end
+    local cur=level(x.gi)
+    if type(cur)~="string" or #cur==0 or cur=="none" or cur:find("transition",1,true) then return end
+    local onMenu=(cur==x.home or cur=="mainmenu" or cur=="welcomescreen")
+    if onMenu then
+        if x.lanConnectedLogged then
+            appendBotFixLog(("[LAN-CLIENT] Returned to menu (%s); resetting client session"):format(tostring(cur)))
+            session=nil
+            lanJoinArmed=false
+            return
+        end
+        if not x.lanFallbackTried and (os.clock()-(x.lanJoinAt or 0))>8.0 then
+            x.lanFallbackTried=true
+            local okO,errO=pcall(function() gs():OpenLevel(x.gi,FName(x.lanJoinAddr or x.lanJoinUrl,1),true,x.lanJoinOpts or "") end)
+            appendBotFixLog(("[LAN-CLIENT] Still on %s after 8s; OpenLevel(%s) ok=%s err=%s"):format(
+                tostring(cur),tostring(x.lanJoinAddr),tostring(okO),tostring(errO)))
+        end
+        return
+    end
+    local g=gs()
+    local st=valid(g) and g:GetGameState(x.gi) or nil
+    local pc=valid(g) and g:GetPlayerController(x.gi,0) or nil
+    if not valid(st) or not valid(pc) then return end
+    local n=pcall(function() return st.PlayerArray:GetArrayNum() end) and st.PlayerArray:GetArrayNum() or 0
+    local ps=pc.PlayerState
+    local team=(valid(ps) and pcall(function() return ps.RepPlayerInfo.PlayerTeam end)) and ps.RepPlayerInfo.PlayerTeam or -1
+    if not x.lanConnectedLogged then
+        x.lanConnectedLogged=true
+        appendBotFixLog(("[LAN-CLIENT] Connected to host! map=%s players=%d localTeam=%s url=%s"):format(
+            tostring(cur),n,tostring(team),tostring(x.lanJoinUrl)))
+    elseif x.lastClientTeam~=team then
+        x.lastClientTeam=team
+        appendBotFixLog(("[LAN-CLIENT] Team synced map=%s players=%d localTeam=%s"):format(
+            tostring(cur),n,tostring(team)))
+    end
+end
+local function tryConsumePvEHost(gi)
+    if pveAutoHostArmed or lanJoinArmed or autoTestArmed or quickLaunchArmed or (session and (session.active or session.client)) then return false end
+    local lf=readLanIniFlags()
+    if not lf.pve then return false end
+    if not valid(gi) or not gi:IsA("/Script/HLL.ShooterGameInstance") then return false end
+    local g=gs()
+    if not valid(g) or not valid(g:GetPlayerController(gi,0)) then return false end
+    local cur=level(gi)
+    if type(cur)~="string" or #cur==0 or cur=="none" or cur:find("transition",1,true) then return false end
+    local mmPath=pcall(function() return str(gi:GetMainMenuMap()) end) and str(gi:GetMainMenuMap()):match("^(/Game/[%w_/]+)") or "/Game/Maps/MainMenu"
+    local mmLeaf=mmPath:match("([^/]+)$"):lower()
+    pcall(tryDismissTitleSplash)
+    if cur~=mmLeaf and not (state and valid(state.menu)) then return false end
+    pveAutoHostArmed=true
+    local target="/Game/Maps/carentan_warfare"
+    if io and io.open then
+        local d=findBotFixDir()
+        if d then
+            local f=io.open(d.."pve_map.txt","r")
+            if f then
+                local raw=(f:read("*l") or ""):gsub("^\239\187\191",""):match("^%s*(/Game/[%w_/]+)%s*$")
+                f:close()
+                if raw then target=raw end
+            end
+        end
+    end
+    if state then state.busy=true end
+    session={gi=gi,home=cur,path=mmPath,round=true,explorer=false,
+        listen=true,lanHost=true,pveServer=true,expected=target:match("([^/]+)$"):lower()}
+    ExecuteInGameThreadWithDelay(650,function()
+        if valid(gi) then
+            safe(indexAndPreloadCustomFactionAbilities,target)
+            appendBotFixLog(("[LAN-PVE] Auto-starting PvE ListenServer map=%s port=%d maxHumans=%d forceSameTeam=%d"):format(
+                target,lf.port,lf.maxPlayers,lf.forceSameTeam))
+            gi:StartListenServer(target)
+        end
+    end)
+    return true
+end
 local function pollAutoTestTitleBypass()
-    if autoTestArmed or (session and session.active) then return end
+    if session and (session.active or session.client) then
+        quickLaunchArmed=false
+        return
+    end
+    if autoTestArmed or quickLaunchArmed or lanJoinArmed or pveAutoHostArmed then return end
     for _,gi in ipairs(FindAllOf("ShooterGameInstance") or {}) do
-        if valid(gi) and tryConsumeAutoTest(gi) then return end
+        if valid(gi) then
+            if tryConsumeLanJoin(gi) then return end
+            if tryConsumeAutoTest(gi) then return end
+            if tryConsumeQuickLaunch(gi) then return end
+            if tryConsumePvEHost(gi) then return end
+        end
     end
 end
 local function attach()
@@ -1475,7 +2014,12 @@ local function attach()
                 nav.EnlistButton.PageToGoTo=gate
                 state={menu=m,nav=nav,gate=gate,b=m.Browser,enlistPage=original}
                 log("Ready: native browser, offline gate; enlist="..original.." page="..tostring(m.CurrentPage))
-                safe(function() tryConsumeAutoTest(gs():GetGameInstance(m)) end)
+                safe(function()
+                    local gi=gs():GetGameInstance(m)
+                    if not tryConsumeLanJoin(gi) and not tryConsumeAutoTest(gi) and not tryConsumeQuickLaunch(gi) then
+                        tryConsumePvEHost(gi)
+                    end
+                end)
                 return state
             end
         end
@@ -1723,7 +2267,8 @@ local LocalUnits=(function()
 local BUILD="Solo-2.0"
 local function battleMap(name)
     return type(name)=="string" and (name:find("_warfare",1,true) or name:find("_offensive",1,true)
-        or name:find("_off_",1,true) or name:find("_skirmish",1,true) or name:find("_conquest",1,true))
+        or name:find("_off_",1,true) or name:find("_skirmish",1,true) or name:find("_skm",1,true)
+        or name:find("_conquest",1,true) or name:find("_control",1,true))
 end
 -- Tunable single-player AI settings (centralized for future in-game difficulty/count panel)
 local perSide=25 -- 50 AI bots total (25 Axis vs 25 Allies = 5 squads per side)
@@ -1832,7 +2377,7 @@ local function enum(name,key,default)
 end
 local function nitems(arr,limit)
     local n=arr:GetArrayNum()
-    assert(n and n>=0 and n<=(limit or 512),"unexpected array length "..tostring(n))
+    assert(n and n>=0 and n<=(limit or 16384),"unexpected array length "..tostring(n))
     return n
 end
 local function index(arr,o)
@@ -1860,10 +2405,22 @@ local function markDeployed(gm,bot,active)
 end
 local function alone(x,st)
     local b=x.units
+    local lf=readLanIniFlags()
+    local isLanMulti=(b and b.opt and (b.opt.LanEnabled==1 or b.opt.PvEServerMode==1))
+        or (x and (x.lanHost or x.pveServer)) or lf.multi
+    local maxHumans=isLanMulti and ((b and b.opt and b.opt.LanMaxPlayers) or lf.maxPlayers or 16) or 1
     if not b then
         local n=st.PlayerArray:GetArrayNum()
         if n==1 then return true end
-        if x and x.autoTest and n>1 and n<=512 then
+        if isLanMulti and n>=1 and n<=16384 then
+            local humans=0
+            for i=1,n do
+                local q=st.PlayerArray[i]
+                if obj(q) and not q.bIsABot then humans=humans+1 end
+            end
+            if humans>=1 and humans<=maxHumans then return true end
+        end
+        if x and x.autoTest and n>1 and n<=16384 then
             local humans,bots=0,{}
             for i=1,n do
                 local q=st.PlayerArray[i]
@@ -1899,7 +2456,7 @@ local function alone(x,st)
         end
         return false
     end
-    if not n or n<1 or n>512 then return deny("count","limit=512") end
+    if not n or n<1 or n>16384 then return deny("count","limit=16384") end
     local clk=(os and os.clock) and os.clock() or nil
     if n==1 then
         local q=st.PlayerArray[1]
@@ -1912,6 +2469,7 @@ local function alone(x,st)
         return true
     end
     local seen={}
+    local humans=0
     for i=1,n do
         local q=st.PlayerArray[i]
         local key=id(q)
@@ -1922,6 +2480,12 @@ local function alone(x,st)
         if key==b.human then
             if q.bIsABot then
                 return deny("foreign",("idx=%d key=%s humanIsBot=true"):format(i,tostring(key)))
+            end
+            humans=humans+1
+        elseif isLanMulti and not q.bIsABot then
+            humans=humans+1
+            if humans>maxHumans then
+                return deny("lan_cap",("humans=%d max=%d"):format(humans,maxHumans))
             end
         elseif not b.roster[key] or not q.bIsABot then
             return deny("foreign",("idx=%d key=%s inRoster=%s isBot=%s"):format(
@@ -1959,6 +2523,76 @@ local function mgCapForTeam(b,team)
     if target<=0 then return 0 end
     return (target>30) and 3 or 2
 end
+-- Unified effective faction resolver (Req 4c: Custom Faction vs Faction, Cross-Theater & Civil War)
+-- solo.ini FactionTeam1 (Team 1 = Axis slot) / FactionTeam2 (Team 2 = Allies slot):
+--   0=Map Default, 1=GER (EFaction 0), 2=US (1), 3=RUS (2), 4=GB (3), 5=DAK (4), 6=B8A (5)
+local FACTION_OPT_INFO={
+    [1]={efac=0, code="GER", name="Germany",         mask=1,  prefix="GER", weapon="Weap_Kar98_V2",           desert=false, mg42=true},
+    [2]={efac=1, code="US",  name="UnitedStates",    mask=2,  prefix="US",  weapon="Weap_Garand_V2",          desert=false, mg42=false},
+    [3]={efac=2, code="RU",  name="Russia",          mask=4,  prefix="RU",  weapon="Weap_MosinNagant_9130_V2", desert=false, mg42=false},
+    [4]={efac=3, code="COM", name="Commonwealth",    mask=8,  prefix="COM", weapon="Weap_LeeEnfieldNo4Mk1",   desert=false, mg42=false},
+    [5]={efac=4, code="GER", name="Ger_DAK",         mask=16, prefix="GER", weapon="Weap_Kar98_V2",           desert=true,  mg42=true},
+    [6]={efac=5, code="COM", name="Brit_EighthArmy", mask=32, prefix="COM", weapon="Weap_SMLE_No1mk3",        desert=true,  mg42=false},
+}
+local function nativeFactionOptForMap(team,mapName)
+    local m=tostring(mapName or ""):lower()
+    if m:match("^elalamein") or m:match("^ela_") or m:match("^tobruk") or m:match("^tob_") then
+        return (team==1) and 5 or 6
+    end
+    if team==1 then return 1 end
+    if m:match("^driel") or m:match("^drl_") then return 4 end
+    if m:match("^kharkov") or m:match("^kursk") or m:match("^sta_") or m:match("^kha_") or m:match("^stalingrad") then
+        return 3
+    end
+    return 2
+end
+local soloFacCache={t=-99,f1=0,f2=0}
+local function readSoloCustomFactions()
+    local tnow=(os and os.clock) and os.clock() or 0
+    if soloFacCache.t>=0 and (tnow-soloFacCache.t)<2.0 then
+        return soloFacCache.f1,soloFacCache.f2
+    end
+    soloFacCache.t=tnow
+    local f1,f2=0,0
+    if io and io.open then
+        local d=findBotFixDir()
+        local f=d and io.open(d.."solo.ini","r") or nil
+        if f then
+            for line in f:lines() do
+                local v1=line:match("^%s*FactionTeam1%s*=%s*(%d+)")
+                if v1 then f1=math.max(0,math.min(6,math.floor(tonumber(v1) or 0))) end
+                local v2=line:match("^%s*FactionTeam2%s*=%s*(%d+)")
+                if v2 then f2=math.max(0,math.min(6,math.floor(tonumber(v2) or 0))) end
+            end
+            f:close()
+        end
+    end
+    soloFacCache.f1=f1;soloFacCache.f2=f2
+    return f1,f2
+end
+local function effectiveFactionOpt(b,team,mapName)
+    local optVal=0
+    local opt=(b and b.opt) or (session and session.units and session.units.opt)
+    if opt then
+        optVal=(team==1) and (opt.FactionTeam1 or 0) or (opt.FactionTeam2 or 0)
+    else
+        local f1,f2=readSoloCustomFactions()
+        optVal=(team==1) and f1 or f2
+    end
+    optVal=math.floor(tonumber(optVal) or 0)
+    if optVal>=1 and optVal<=6 then return optVal,true end
+    return nativeFactionOptForMap(team,mapName or (b and b.map) or ""),false
+end
+local function effectiveFactionInfo(b,team,mapName)
+    local optVal,overridden=effectiveFactionOpt(b,team,mapName)
+    return FACTION_OPT_INFO[optVal] or FACTION_OPT_INFO[1],overridden,optVal
+end
+local function isCivilWarMatch(b,mapName)
+    local o1=effectiveFactionOpt(b,1,mapName)
+    local o2=effectiveFactionOpt(b,2,mapName)
+    local i1,i2=FACTION_OPT_INFO[o1],FACTION_OPT_INFO[o2]
+    return (o1==o2) or (i1 and i2 and i1.code==i2.code)
+end
 local function enforceMgCap(b,bot)
     if not b or not bot or bot.roleName~="HeavyMachineGunner" then return end
     local cap=math.min(3,mgCapForTeam(b,bot.team))
@@ -1978,11 +2612,13 @@ local function enforceMgCap(b,bot)
         bot.outfit=nil
         botFixLog(("MG cap enforced team=%d cap=%d (active=%d) -> demoted %s to Rifleman"):format(
             bot.team,cap,activeMgs,tostring(bot.tag)))
-    elseif bot.team==1 then
-        bot.loadoutId=1
+    else
+        local fi=effectiveFactionInfo(b,bot.team)
+        bot.loadoutId=fi.mg42 and 1 or 0
     end
 end
 local ROCKET_LAUNCHER_TOKENS={"bazooka","panzerschreck","panzershreck","piat","m1a1rocket","panzerfaust"}
+local AT_RIFLE_TOKENS={"ptrs","boys"}
 local function isRocketLauncherName(s)
     if type(s)~="string" or s=="" then return false end
     local low=s:lower()
@@ -1992,50 +2628,55 @@ local function isRocketLauncherName(s)
     end
     return false
 end
-local function resolveAntiTankLoadoutId(b,team)
+local function isAtRifleName(s)
+    if type(s)~="string" or s=="" then return false end
+    local low=s:lower()
+    for _,tok in ipairs(AT_RIFLE_TOKENS) do
+        if low:find(tok,1,true) then return true end
+    end
+    return false
+end
+local function resolveAntiTankLoadoutId(b,team,forbidAt)
     if not b or (team~=1 and team~=2) then return 0 end
+    local forbid=(forbidAt==true)
+    local fi,overridden,fOpt=effectiveFactionInfo(b,team,b.map)
     b.atLoadoutRes=b.atLoadoutRes or {}
-    local cached=b.atLoadoutRes[team]
+    local cacheKey=tostring(team)..":"..tostring(fOpt)..(forbid and ":noat" or ":at")
+    local cached=b.atLoadoutRes[cacheKey]
     if cached then return cached.id end
-    local m=tostring(b.map or ""):lower()
-    local facName
-    if m:match("^elalamein") or m:match("^ela_") or m:match("^tobruk") or m:match("^tob_") then
-        facName=(team==1) and "Ger_DAK" or "Brit_EighthArmy"
-    elseif team==1 then
-        facName="Germany"
-    elseif m:match("^driel") or m:match("^drl_") then
-        facName="Commonwealth"
-    elseif m:match("^kharkov") or m:match("^kursk") or m:match("^sta_") or m:match("^kha_") or m:match("^stalingrad") then
-        facName="Russia"
-    else
-        facName="UnitedStates"
-    end
+    local facName=fi.name
     local wantFac
-    if obj(b.state) then
-        wantFac=read(function() return team==1 and b.state.AxisFaction or b.state.AlliedFaction end)
-    end
-    if type(wantFac)~="number" and team==b.side and obj(b.pc) and obj(b.pc.PlayerState) then
-        wantFac=read(function() return b.pc.PlayerState:GetPlayerFaction() end)
-    end
-    if type(wantFac)~="number" then
-        for _,u in ipairs(b.slots or {}) do
-            if u.team==team and obj(u.ps) then
-                local pf=read(function() return u.ps:GetPlayerFaction() end)
-                if type(pf)=="number" then wantFac=pf;break end
+    if overridden then
+        wantFac=fi.efac
+    else
+        if obj(b.state) then
+            wantFac=read(function() return team==1 and b.state.AxisFaction or b.state.AlliedFaction end)
+        end
+        if type(wantFac)~="number" and team==b.side and obj(b.pc) and obj(b.pc.PlayerState) then
+            wantFac=read(function() return b.pc.PlayerState:GetPlayerFaction() end)
+        end
+        if type(wantFac)~="number" then
+            for _,u in ipairs(b.slots or {}) do
+                if u.team==team and obj(u.ps) then
+                    local pf=read(function() return u.ps:GetPlayerFaction() end)
+                    if type(pf)=="number" then wantFac=pf;break end
+                end
             end
         end
-    end
-    if type(wantFac)~="number" then
-        wantFac=enum("EFaction",facName)
+        if type(wantFac)~="number" then
+            wantFac=enum("EFaction",facName) or fi.efac
+        end
     end
     local tl
-    -- 1. Prefer map-level loadout override if exposed on GameState/GameMode
-    for _,src in ipairs({b.state,b.gm}) do
-        if not obj(tl) and obj(src) then
-            local ovr=read(function()
-                return team==1 and src.AxisLoadoutOverrideData or src.AlliesLoadoutOverrideData
-            end)
-            if obj(ovr) and kind(ovr,"/Script/HLL.HLLTeamLoadouts") then tl=ovr end
+    -- 1. Prefer map-level loadout override ONLY when faction is NOT overridden
+    if not overridden then
+        for _,src in ipairs({b.state,b.gm}) do
+            if not obj(tl) and obj(src) then
+                local ovr=read(function()
+                    return team==1 and src.AxisLoadoutOverrideData or src.AlliesLoadoutOverrideData
+                end)
+                if obj(ovr) and kind(ovr,"/Script/HLL.HLLTeamLoadouts") then tl=ovr end
+            end
         end
     end
     -- 2. Primary lookup via UShooterGameInstance.Loadouts TMap<EFaction, UHLLTeamLoadouts*>
@@ -2090,6 +2731,45 @@ local function resolveAntiTankLoadoutId(b,team)
         local arr=read(function() return tl.AntiTank end)
         local n=arr and (read(function() return nitems(arr,16) end,0) or 0) or 0
         if n>0 then
+            if forbid then
+                local bestClean,bestNoRifle
+                for i=1,n do
+                    local lo=read(function() return arr[i] end)
+                    if lo and read(function() return lo.Availability end,0)~=2 then
+                        local items=read(function() return lo.LoadoutItems end)
+                        local cnt=items and (read(function() return nitems(items,16) end,0) or 0) or 0
+                        local hasRocket,hasAtRifle=false,false
+                        for j=1,cnt do
+                            local entry=read(function() return items[j] end)
+                            local handle=entry and read(function() return entry.LoadoutItem end)
+                            if handle then
+                                local rname=str(read(function() return handle.RowName end,""))
+                                if isRocketLauncherName(rname) then hasRocket=true end
+                                if isAtRifleName(rname) then hasAtRifle=true end
+                                local dt=read(function() return handle.DataTable end)
+                                if obj(dt) and rname~="" and rname~="None" then
+                                    local row=read(function() return dt:FindRow(rname) end)
+                                    if row then
+                                        local w=read(function() return row.Weapon end)
+                                        local wShort=obj(w) and short(w) or ""
+                                        local wFull=obj(w) and id(w) or tostring(w or "")
+                                        local dname=str(read(function() return row.DisplayName end,""))
+                                        if isRocketLauncherName(wShort) or isRocketLauncherName(wFull) or isRocketLauncherName(dname) then hasRocket=true end
+                                        if isAtRifleName(wShort) or isAtRifleName(wFull) or isAtRifleName(dname) then hasAtRifle=true end
+                                    end
+                                end
+                            end
+                        end
+                        if not hasRocket and not hasAtRifle and bestClean==nil then bestClean=i-1 end
+                        if not hasAtRifle and bestNoRifle==nil then bestNoRifle=i-1 end
+                    end
+                end
+                local chosen=(bestClean~=nil) and bestClean or ((bestNoRifle~=nil) and bestNoRifle or 0)
+                b.atLoadoutRes[cacheKey]={id=chosen,nativeRocket=false,forbidAt=true,asset=short(tl)}
+                botFixLog(("AntiTank loadout (ForbidAiAtWeapons=1) team=%d faction=%s asset=%s -> LoadoutID=%d [of %d kits]"):format(
+                    team,facName,short(tl),chosen,n))
+                return chosen
+            end
             for i=1,n do
                 local lo=read(function() return arr[i] end)
                 if lo and read(function() return lo.Availability end,0)~=2 then
@@ -2101,7 +2781,7 @@ local function resolveAntiTankLoadoutId(b,team)
                         if handle then
                             local rname=str(read(function() return handle.RowName end,""))
                             if isRocketLauncherName(rname) then
-                                b.atLoadoutRes[team]={id=i-1,nativeRocket=true,weapon=rname,asset=short(tl)}
+                                b.atLoadoutRes[cacheKey]={id=i-1,nativeRocket=true,weapon=rname,asset=short(tl)}
                                 botFixLog(("AntiTank loadout resolved team=%d faction=%s asset=%s -> LoadoutID=%d (%s) [of %d kits]"):format(
                                     team,facName,short(tl),i-1,rname,n))
                                 return i-1
@@ -2116,7 +2796,7 @@ local function resolveAntiTankLoadoutId(b,team)
                                     local dname=str(read(function() return row.DisplayName end,""))
                                     if isRocketLauncherName(wShort) or isRocketLauncherName(wFull) or isRocketLauncherName(dname) then
                                         local matched=(wShort~="" and wShort or rname)
-                                        b.atLoadoutRes[team]={id=i-1,nativeRocket=true,weapon=matched,asset=short(tl)}
+                                        b.atLoadoutRes[cacheKey]={id=i-1,nativeRocket=true,weapon=matched,asset=short(tl)}
                                         botFixLog(("AntiTank loadout resolved team=%d faction=%s asset=%s -> LoadoutID=%d (%s) [of %d kits]"):format(
                                             team,facName,short(tl),i-1,matched,n))
                                         return i-1
@@ -2127,13 +2807,86 @@ local function resolveAntiTankLoadoutId(b,team)
                     end
                 end
             end
-            b.atLoadoutRes[team]={id=0,nativeRocket=false,asset=short(tl)}
+            b.atLoadoutRes[cacheKey]={id=0,nativeRocket=false,asset=short(tl)}
             botFixLog(("AntiTank loadout team=%d faction=%s asset=%s has no native rocket kit (%d kits) -> LoadoutID=0 + rocket fallback"):format(
                 team,facName,short(tl),n))
             return 0
         end
     end
     return 0
+end
+local function preloadTargetFactionLoadouts(b,mapName)
+    local gi=session and session.gi
+    local wantSet={}
+    local anyOverridden=false
+    for team=1,2 do
+        local fi,overridden,fOpt=effectiveFactionInfo(b,team,mapName)
+        if overridden then
+            anyOverridden=true
+            wantSet[fi.efac]={team=team,fi=fi,opt=fOpt}
+        end
+    end
+    if not anyOverridden then return end
+    local sig=tostring(wantSet[0] and 1 or 0)
+    do
+        local parts={}
+        for team=1,2 do
+            local fi,ov,fOpt=effectiveFactionInfo(b,team,mapName)
+            parts[#parts+1]=tostring(team).."="..tostring(ov and fOpt or 0)
+        end
+        sig=table.concat(parts,",")
+    end
+    if b and b.preloadedLoadoutSig==sig then return end
+    local loaded={}
+    if obj(gi) then
+        pcall(function()
+            local lmap=gi.Loadouts
+            if lmap and lmap.ForEach then
+                lmap:ForEach(function(k,v)
+                    local kv=read(function() return k:get() end)
+                    local vv=read(function() return v:get() end)
+                    if type(kv)=="number" and wantSet[kv] and obj(vv) then
+                        loaded[kv]=short(vv)
+                    end
+                end)
+            end
+        end)
+    end
+    -- Also inspect UHLLSettings CDO if any target EFaction's UHLLTeamLoadouts isn't materialized in gi.Loadouts yet
+    local missing=false
+    for efac in pairs(wantSet) do
+        if not loaded[efac] then missing=true; break end
+    end
+    if missing then
+        pcall(function()
+            local settings=StaticFindObject("/Script/HLL.Default__HLLSettings")
+            if obj(settings) then
+                for _,prop in ipairs({"Loadouts","TeamLoadouts","FactionLoadouts"}) do
+                    local smap=read(function() return settings[prop] end)
+                    if smap and smap.ForEach then
+                        smap:ForEach(function(k,v)
+                            local kv=read(function() return k:get() end)
+                            if type(kv)=="number" and wantSet[kv] and not loaded[kv] then
+                                local vv=read(function() return v:get() end)
+                                if obj(vv) then
+                                    loaded[kv]=short(vv)
+                                elseif type(vv)=="string" and vv~="" then
+                                    local a=read(function() return LoadAsset(vv) end)
+                                    if obj(a) then loaded[kv]=short(a) end
+                                end
+                            end
+                        end)
+                    end
+                end
+            end
+        end)
+    end
+    if b then b.preloadedLoadoutSig=sig end
+    local summary={}
+    for efac,info in pairs(wantSet) do
+        summary[#summary+1]=("%s=%s"):format(info.fi.name,tostring(loaded[efac] or "pending"))
+    end
+    botFixLog(("CustomFaction loadouts check [%s] -> %s"):format(sig,table.concat(summary,", ")))
 end
 local function squadPlan(map)
     local roles,seen={},{}
@@ -2317,6 +3070,654 @@ local function trace(b,source,a,d,width,channel)
     end
     return true,nil,nil,nil,out
 end
+-- Universal Water Volume & Roof/Elevated-Structure Guard (fixes Carentan/PHL underwater & rooftop GR/spawn bugs!)
+local _badSurfaceTokens={
+    "water","river","ocean","lake","canal","pond","swamp","flood","marsh","stream","creek","puddle","seabed",
+    "roof","house","building","barn","shed","garage","warehouse","church","chapel","bunker","wall","ruin",
+    "shop","store","hotel","factory","station","villa","farm","stable","mill","tower","ceiling","attic",
+    "balcony","canopy","awning","tent","scaffold","train","wagon","crate","container","sandbag","hedge",
+    "bush","foliage","branch","leaves","hay","wreck","road","bridge","vehicle","truck","tank","wire",
+    "fence","spawn","bot","player","tree","debris","chimney","gable","shingle","tile","gutter","truss"
+}
+local _waterIncludeTokens={"water","river","canal","swamp","flood","marsh","drown","submerg","pond","lake","ocean","sea","stream"}
+local _waterExcludeTokens={
+    "defaultphysicsvolume","watertower","waterpump","waterwheel","watermill","watertrough","watertank",
+    "waterpipe","watercan","waterfall","waterbottle","bridge","bank","dock","pier","boat","ship","barge",
+    "wall","post","sign","crate","barrel","hydrant","well","fountain","puddle","bucket","hose","sprinkler",
+    "navmesh","postprocess","lightmass","audio","cull","precomputed","blocking","foliage","grass","reed","bush","tree","rock"
+}
+local function hasWaterKeyword(nm)
+    if type(nm)~="string" or #nm==0 then return false end
+    local low=nm:lower()
+    for _,ex in ipairs(_waterExcludeTokens) do
+        if low:find(ex,1,true) then return false end
+    end
+    for _,inc in ipairs(_waterIncludeTokens) do
+        if low:find(inc,1,true) then return true end
+    end
+    return false
+end
+local function extractActorBounds(b,v)
+    local ox,oy,oz,ex,ey,ez
+    read(function()
+        local o,e={X=0,Y=0,Z=0},{X=0,Y=0,Z=0}
+        local r1,r2=v:GetActorBounds(false,o,e)
+        local bo=(type(o.X)=="number" and o) or (type(r1)=="table" and type(r1.X)=="number" and r1) or nil
+        local be=(type(e.X)=="number" and e) or (type(r2)=="table" and type(r2.X)=="number" and r2) or nil
+        if bo and be and (be.X>10 or be.Y>10) then
+            ox,oy,oz,ex,ey,ez=bo.X,bo.Y,bo.Z,be.X,be.Y,be.Z
+        end
+    end)
+    if not ox and obj(b.sys) then
+        read(function()
+            local comp=v.BrushComponent or v.StaticMeshComponent or v.RootComponent
+            if obj(comp) then
+                local o,e={X=0,Y=0,Z=0},{X=0,Y=0,Z=0}
+                local sr=0
+                b.sys:GetComponentBounds(comp,o,e,sr)
+                if type(o.X)=="number" and type(e.X)=="number" and (e.X>10 or e.Y>10) then
+                    ox,oy,oz,ex,ey,ez=o.X,o.Y,o.Z,e.X,e.Y,e.Z
+                end
+            end
+        end)
+    end
+    if not ox then
+        read(function()
+            local p=vec(v:K2_GetActorLocation())
+            local sc=vec(v:GetActorScale3D())
+            if p then
+                local sx=math.abs(sc and sc.X or 1)
+                local sy=math.abs(sc and sc.Y or 1)
+                local sz=math.abs(sc and sc.Z or 1)
+                ox,oy,oz=p.X,p.Y,p.Z
+                ex,ey,ez=math.max(100,sx*100),math.max(100,sy*100),math.max(20,sz*100)
+            end
+        end)
+    end
+    return ox,oy,oz,ex,ey,ez
+end
+local function normMapKey(s)
+    if type(s)~="string" or s=="" then return "" end
+    s=s:gsub("\\","/"):match("([^/]+)$") or s
+    s=s:gsub("%..*$","")
+    return s:lower()
+end
+local function readCppWaterVolumes(b)
+    if not io or not io.open then return nil end
+    local f
+    for _,p in ipairs(botFixFileCandidates("water_volumes.txt")) do
+        f=io.open(p,"r")
+        if f then break end
+    end
+    if not f then return nil end
+    local hdr=f:read("*l")
+    if not hdr or hdr=="" then f:close(); return nil end
+    hdr=hdr:gsub("^\239\187\191","")
+    local hdrMap=hdr:match("MAP=([^|\r\n]*)") or ""
+    local hdrCnt=tonumber(hdr:match("COUNT=(%d+)"))
+    local hdrRev=tonumber(hdr:match("REV=(%-?%d+)"))
+    if hdrCnt==nil or hdrRev==nil then f:close(); return nil end
+    local curMap=normMapKey(b and b.map or "")
+    local fileMap=normMapKey(hdrMap)
+    if fileMap~="" and curMap~="" and fileMap~=curMap then
+        f:close()
+        return nil
+    end
+    -- If same world and REV unchanged, reuse cached C++ table (even if COUNT==0, we still re-check header every 4s!)
+    if b and b.waterSource=="cpp" and b.waterVolumesWorld==b.world and b.waterFileRev==hdrRev and b.waterVolumes then
+        f:close()
+        return b.waterVolumes,hdrRev,true
+    end
+    local vols={}
+    local maxSpan=0
+    local samples={}
+    for line in f:lines() do
+        if line and line~="" then
+            local parts={}
+            for tok in (line.."|"):gmatch("([^|\r\n]*)|") do parts[#parts+1]=tok end
+            local cx,cy,cz=tonumber(parts[1]),tonumber(parts[2]),tonumber(parts[3])
+            local ex,ey,ez=tonumber(parts[4]),tonumber(parts[5]),tonumber(parts[6])
+            local ux,uy,vx,vy=tonumber(parts[7]),tonumber(parts[8]),tonumber(parts[9]),tonumber(parts[10])
+            local topZ=tonumber(parts[11])
+            local nm=parts[12] or ""
+            if cx and cy and cz and ex and ey and ez and topZ and ex>=50 and ey>=50 then
+                ux,uy=ux or 1,uy or 0
+                vx,vy=vx or 0,vy or 1
+                local ul=math.sqrt(ux*ux+uy*uy)
+                if ul>0.001 then ux,uy=ux/ul,uy/ul else ux,uy=1,0 end
+                local vl=math.sqrt(vx*vx+vy*vy)
+                if vl>0.001 then vx,vy=vx/vl,vy/vl else vx,vy=-uy,ux end
+                local isPlane=(ez<90)
+                local padXY=isPlane and 85 or 120
+                -- Reject submerged riverbeds beneath water surface (e.g. Carentan canal Z=-402 under topZ=100!)
+                local padBelow=math.max(1800,ez+300)
+                local aabbX=math.abs(ux)*(ex+padXY)+math.abs(vx)*(ey+padXY)
+                local aabbY=math.abs(uy)*(ex+padXY)+math.abs(vy)*(ey+padXY)
+                local span=math.max(ex,ey)*0.02
+                if span>maxSpan then maxSpan=span end
+                vols[#vols+1]={
+                    obb=true,
+                    cx=cx,cy=cy,cz=cz,ex=ex,ey=ey,ez=ez,
+                    ux=ux,uy=uy,vx=vx,vy=vy,
+                    padXY=padXY,padBelow=padBelow,
+                    aabbX=aabbX,aabbY=aabbY,
+                    minZ=cz-padBelow,maxZ=topZ+55,
+                    topZ=topZ,name=nm
+                }
+                if #samples<5 then
+                    samples[#samples+1]=("%s@Z=%.0f(%.0fx%.0fm)"):format(nm~="" and nm or "water",topZ,ex*0.02,ey*0.02)
+                end
+            end
+        end
+    end
+    f:close()
+    if b then
+        local prevRev=b.waterFileRev
+        local prevCnt=b.waterVolumes and #b.waterVolumes or -1
+        b.waterVolumes=vols
+        b.waterVolumesWorld=b.world
+        b.waterFileRev=hdrRev
+        b.waterSource="cpp"
+        if prevRev~=hdrRev and #vols>0 then
+            b.spawnCache={}
+            b.targetDryGoal=nil
+        end
+        if prevRev~=hdrRev or prevCnt~=#vols then
+            botFixLog(("WaterVolumes loaded from C++ map=%s count=%d rev=%d maxSpan=%.0fm sample=[%s]"):format(
+                tostring(hdrMap~="" and hdrMap or (b.map or "?")),#vols,hdrRev,maxSpan,table.concat(samples,", ")))
+        end
+    end
+    return vols,hdrRev,false
+end
+local function scanWaterVolumes(b)
+    if not b then return {} end
+    local tnow=(os and os.clock) and os.clock() or 0
+    if b.waterVolumesWorld~=b.world then
+        b.waterVolumes=nil
+        b.waterVolumesWorld=b.world
+        b.waterFileRev=nil
+        b.waterSource=nil
+        b.waterFileNextAt=0
+        b.waterFallbackNextAt=0
+    end
+    -- 1. Primary: poll C++ <HLLBotFix>\water_volumes.txt automatically every 4s (or 1.5s while count==0 / not yet loaded)
+    --    and reload immediately whenever REV changes; NEVER lock in count==0!
+    if tnow>=(b.waterFileNextAt or 0) then
+        local cppVols=readCppWaterVolumes(b)
+        if cppVols~=nil then
+            b.waterFileNextAt=tnow+((#cppVols>0) and 4.0 or 2.0)
+            return b.waterVolumes
+        end
+        b.waterFileNextAt=tnow+((b.waterVolumes and #b.waterVolumes>0) and 4.0 or 1.5)
+    elseif b.waterSource=="cpp" and b.waterVolumes then
+        return b.waterVolumes
+    end
+    -- 2. Fallback: UE4 reflection scan when water_volumes.txt isn't ready yet; retries every 4s when count==0!
+    if b.waterVolumes and #b.waterVolumes>0 and b.waterVolumesWorld==b.world then
+        return b.waterVolumes
+    end
+    if tnow<(b.waterFallbackNextAt or 0) then
+        return b.waterVolumes or {}
+    end
+    local vols={}
+    local seen={}
+    local samples={}
+    local rawHits,noBounds=0,0
+    local function tryAddWater(v,isPlane)
+        if not liveObj(b,v) then return end
+        local vk=id(v)
+        if not vk or seen[vk] or vk:find("Default__",1,true) then return end
+        local nm=short(v)
+        local isW=false
+        if not isPlane then
+            isW=read(function() return v.bWaterVolume==true end,false)
+            if not isW and hasWaterKeyword(nm) then isW=true end
+        else
+            if hasWaterKeyword(nm) then
+                isW=true
+            else
+                local meshNm=read(function()
+                    local smc=v.StaticMeshComponent
+                    return obj(smc) and obj(smc.StaticMesh) and short(smc.StaticMesh) or ""
+                end,"")
+                if hasWaterKeyword(meshNm) then isW=true; nm=nm.."("..meshNm..")" end
+            end
+        end
+        if not isW then return end
+        seen[vk]=true
+        rawHits=rawHits+1
+        local ox,oy,oz,ex,ey,ez=extractActorBounds(b,v)
+        if not ox then noBounds=noBounds+1; return end
+        -- Skip tiny props (<2m across) but ALLOW giant map-wide water planes/volumes (Carentan/PHL/Utah)!
+        if ex<100 or ey<100 then return end
+        local topZ=oz+(ez or 0)
+        local padBelow=math.max(1800,(ez or 0)+300)
+        local padXY=isPlane and 85 or 140
+        vols[#vols+1]={
+            obb=true,
+            cx=ox,cy=oy,cz=oz,ex=ex,ey=ey,ez=ez or 0,
+            ux=1,uy=0,vx=0,vy=1,
+            padXY=padXY,padBelow=padBelow,
+            aabbX=ex+padXY,aabbY=ey+padXY,
+            minX=ox-ex-padXY,maxX=ox+ex+padXY,
+            minY=oy-ey-padXY,maxY=oy+ey+padXY,
+            minZ=oz-padBelow,maxZ=topZ+55,
+            topZ=topZ,name=nm
+        }
+        if #samples<5 then
+            samples[#samples+1]=("%s@Z=%.0f(%.0fx%.0fm)"):format(nm,topZ,ex*0.02,ey*0.02)
+        end
+    end
+    for _,clsName in ipairs({"PhysicsVolume","WaterVolume","Volume"}) do
+        local list=read(function() return FindAllOf(clsName) end)
+        if type(list)=="table" then
+            for _,v in ipairs(list) do tryAddWater(v,false) end
+        end
+    end
+    local meshes=read(function() return FindAllOf("StaticMeshActor") end)
+    if type(meshes)=="table" then
+        for _,v in ipairs(meshes) do tryAddWater(v,true) end
+    end
+    b.waterVolumes=vols
+    b.waterVolumesWorld=b.world
+    b.waterSource="fallback"
+    b.waterFallbackNextAt=tnow+4.0
+    if #vols>0 or not b.waterFallbackZeroLogged then
+        if #vols==0 then b.waterFallbackZeroLogged=true end
+        botFixLog(("WaterVolumes fallback scanned map=%s count=%d raw=%d noBounds=%d sample=[%s]"):format(
+            tostring(b.map),#vols,rawHits,noBounds,table.concat(samples,", ")))
+    end
+    return vols
+end
+local function testPointInWaterVols(vols,pos,extraPadXY)
+    local padAdd=extraPadXY or 0
+    local bestTopZ=nil
+    for i=1,#vols do
+        local w=vols[i]
+        if w.obb then
+            if pos.Z>=w.minZ and pos.Z<=w.maxZ then
+                local rx=pos.X-w.cx
+                local ry=pos.Y-w.cy
+                if math.abs(rx)<=w.aabbX+padAdd and math.abs(ry)<=w.aabbY+padAdd then
+                    local du=rx*w.ux+ry*w.uy
+                    local dv=rx*w.vx+ry*w.vy
+                    if math.abs(du)<=(w.ex+w.padXY+padAdd) and math.abs(dv)<=(w.ey+w.padXY+padAdd) then
+                        if not bestTopZ or w.topZ>bestTopZ then bestTopZ=w.topZ end
+                    end
+                end
+            end
+        else
+            if pos.X>=w.minX-padAdd and pos.X<=w.maxX+padAdd and pos.Y>=w.minY-padAdd and pos.Y<=w.maxY+padAdd
+                and pos.Z>=w.minZ and pos.Z<=w.maxZ then
+                if not bestTopZ or w.topZ>bestTopZ then bestTopZ=w.topZ end
+            end
+        end
+    end
+    if bestTopZ~=nil then
+        return true,bestTopZ,math.max(0,bestTopZ-pos.Z)
+    end
+    return false,nil,0
+end
+local function pointOverWaterVolXY(vols,x,y,extraPadXY)
+    local padAdd=extraPadXY or 0
+    local bestTopZ=nil
+    for i=1,#vols do
+        local w=vols[i]
+        if w.obb then
+            local rx=x-w.cx
+            local ry=y-w.cy
+            if math.abs(rx)<=w.aabbX+padAdd and math.abs(ry)<=w.aabbY+padAdd then
+                local du=rx*w.ux+ry*w.uy
+                local dv=rx*w.vx+ry*w.vy
+                if math.abs(du)<=(w.ex+w.padXY+padAdd) and math.abs(dv)<=(w.ey+w.padXY+padAdd) then
+                    if not bestTopZ or w.topZ>bestTopZ then bestTopZ=w.topZ end
+                end
+            end
+        else
+            if x>=w.minX-padAdd and x<=w.maxX+padAdd and y>=w.minY-padAdd and y<=w.maxY+padAdd then
+                if not bestTopZ or w.topZ>bestTopZ then bestTopZ=w.topZ end
+            end
+        end
+    end
+    return bestTopZ~=nil,bestTopZ
+end
+local function nearestWaterInfo(vols,x,y)
+    local bestD=1e9
+    local nearTopZ=nil
+    for i=1,#vols do
+        local w=vols[i]
+        local d
+        if w.obb then
+            local rx=x-w.cx
+            local ry=y-w.cy
+            local du=math.abs(rx*w.ux+ry*w.uy)-w.ex
+            local dv=math.abs(rx*w.vx+ry*w.vy)-w.ey
+            local dx=du>0 and du or 0
+            local dy=dv>0 and dv or 0
+            d=math.sqrt(dx*dx+dy*dy)
+        else
+            local cx=(w.minX+w.maxX)*0.5
+            local cy=(w.minY+w.maxY)*0.5
+            local ex=(w.maxX-w.minX)*0.5
+            local ey=(w.maxY-w.minY)*0.5
+            local dx=math.max(0,math.abs(x-cx)-ex)
+            local dy=math.max(0,math.abs(y-cy)-ey)
+            d=math.sqrt(dx*dx+dy*dy)
+        end
+        if d<bestD then
+            bestD=d
+            nearTopZ=w.topZ
+        elseif d<=bestD+150 and w.topZ and (not nearTopZ or w.topZ>nearTopZ) then
+            nearTopZ=w.topZ
+        end
+    end
+    return bestD,nearTopZ
+end
+local function isWaterSplitArea(b,x,y,radiusCm)
+    local vols=scanWaterVolumes(b)
+    if #vols==0 then return false end
+    local d=nearestWaterInfo(vols,x,y)
+    return d<=((radiusCm or 3500)+5000)
+end
+local function corridorHasWaterVols(b,a,g,padCm)
+    local vols=scanWaterVolumes(b)
+    if #vols==0 or not a or not g then return false end
+    local pad=padCm or 8000
+    local minX=math.min(a.X,g.X)-pad
+    local maxX=math.max(a.X,g.X)+pad
+    local minY=math.min(a.Y,g.Y)-pad
+    local maxY=math.max(a.Y,g.Y)+pad
+    for i=1,#vols do
+        local w=vols[i]
+        local wx0=w.obb and (w.cx-w.aabbX) or w.minX
+        local wx1=w.obb and (w.cx+w.aabbX) or w.maxX
+        local wy0=w.obb and (w.cy-w.aabbY) or w.minY
+        local wy1=w.obb and (w.cy+w.aabbY) or w.maxY
+        if wx1>=minX and wx0<=maxX and wy1>=minY and wy0<=maxY then
+            return true
+        end
+    end
+    return false
+end
+local function isPointUnderwater(b,ctx,pos,extraPadXY,skipTrace)
+    if not pos then return true,0,999 end
+    -- Utah Beach submerged seabed guard
+    if b.map and b.map:find("utahbeach",1,true) and pos.Z<-3720 then return true,-3720,-3720-pos.Z end
+    -- 1. Cached C++ exact 2D OBB (or UE4 fallback) Water Volume containment check (0 raycasts!)
+    local vols=scanWaterVolumes(b)
+    local hitObb,topZ,depthCm=testPointInWaterVols(vols,pos,extraPadXY)
+    if hitObb then return true,topZ,depthCm end
+    -- 2. HLL native HLLWaterVolumeOverlap profile trace + Visibility-channel water-plane check
+    if not skipTrace and obj(b.sys) and obj(ctx) then
+        local profOut={}
+        b.queries=b.queries+1
+        local hitWaterProf=read(function()
+            return b.sys:LineTraceSingleByProfile(ctx,step(pos,0,0,1800),step(pos,0,0,-40),FName("HLLWaterVolumeOverlap"),false,{},0,profOut,true,clearColor,clearColor,0)
+        end,false)
+        if hitWaterProf then
+            local wp=vec(profOut.ImpactPoint) or vec(profOut.Location)
+            local wComp=resolveHitRef(profOut.Component)
+            local wAct=resolveHitRef(profOut.Actor) or (wComp and read(function() return wComp:GetOwner() end))
+            if wp and wp.Z>=(pos.Z-20) and (hasWaterKeyword(short(wAct)) or hasWaterKeyword(short(wComp))) then
+                return true,wp.Z,math.max(0,wp.Z-pos.Z)
+            end
+        end
+        local out={}
+        b.queries=b.queries+1
+        if b.sys:LineTraceSingle(ctx,step(pos,0,0,500),step(pos,0,0,-25),b.traceChannel or 0,false,{},0,out,true,clearColor,clearColor,0) then
+            local wp=vec(out.ImpactPoint) or vec(out.Location)
+            local wComp=resolveHitRef(out.Component)
+            local wAct=resolveHitRef(out.Actor) or (wComp and read(function() return wComp:GetOwner() end))
+            if wp and wp.Z>=(pos.Z-20) and (hasWaterKeyword(short(wAct)) or hasWaterKeyword(short(wComp))) then
+                return true,wp.Z,math.max(0,wp.Z-pos.Z)
+            end
+        end
+    end
+    return false,nil,0
+end
+-- Checks center pos AND a 4-way 4.5m halo (N/S/E/W) for water, including ground-projected drop-offs into canal water!
+local function isPointOrHaloUnderwater(b,ctx,pos,haloDistCm)
+    if not pos then return true,0,999 end
+    local inW,topZ,depth=isPointUnderwater(b,ctx,pos,0,false)
+    if inW then return true,topZ,depth end
+    local hDist=haloDistCm or 450
+    local vols=scanWaterVolumes(b)
+    local hasVols=(#vols>0)
+    local dirs={{hDist,0},{-hDist,0},{0,hDist},{0,-hDist}}
+    for i=1,4 do
+        local hx,hy=pos.X+dirs[i][1],pos.Y+dirs[i][2]
+        local hPos=v3(hx,hy,pos.Z)
+        local w1,tz1,d1=isPointUnderwater(b,ctx,hPos,0,hasVols)
+        if w1 then return true,tz1,d1 end
+        -- If halo XY overlaps a water volume (e.g. embankment lip overhanging canal), verify actual ground Z isn't submerged!
+        if hasVols then
+            local overXY,vTopZ=pointOverWaterVolXY(vols,hx,hy,0)
+            if overXY then
+                if obj(b.sys) and obj(ctx) then
+                    local hOut={}
+                    b.queries=b.queries+1
+                    local hit=b.sys:LineTraceSingle(ctx,v3(hx,hy,pos.Z+1200),v3(hx,hy,pos.Z-2500),b.traceChannel or 0,false,{},0,hOut,true,clearColor,clearColor,0)
+                    local gp=hit and (vec(hOut.ImpactPoint) or vec(hOut.Location)) or nil
+                    if gp then
+                        local w2,tz2,d2=testPointInWaterVols(vols,gp,0)
+                        if w2 then return true,tz2,d2 end
+                    elseif vTopZ and pos.Z<=vTopZ+150 then
+                        return true,vTopZ,math.max(0,vTopZ-pos.Z)
+                    end
+                elseif vTopZ and pos.Z<=vTopZ+120 then
+                    return true,vTopZ,math.max(0,vTopZ-pos.Z)
+                end
+            end
+        end
+    end
+    return false,nil,0
+end
+-- Fast Lua segment water-blocking check (15m steps across 15%..85% of a->g against OBB water volumes)
+local function isSegmentWaterBlockedLua(b,ctx,a,g)
+    if not a or not g then return false end
+    local vols=scanWaterVolumes(b)
+    if #vols==0 then return false end
+    local segLen=dist(a,g)
+    if segLen<2500 then return false end
+    local nSteps=math.max(3,math.min(28,math.floor((segLen*0.70)/1500)+1))
+    local consec=0
+    local deepHits=0
+    local tracesUsed=0
+    for i=0,nSteps do
+        local t=0.15+(0.70*i/nSteps)
+        local sx=a.X+(g.X-a.X)*t
+        local sy=a.Y+(g.Y-a.Y)*t
+        local overXY,topZ=pointOverWaterVolXY(vols,sx,sy,-25)
+        if overXY and topZ then
+            local isDeep=false
+            local isBridge=false
+            if obj(b.sys) and obj(ctx) and tracesUsed<6 then
+                tracesUsed=tracesUsed+1
+                local out={}
+                b.queries=b.queries+1
+                if b.sys:LineTraceSingle(ctx,v3(sx,sy,topZ+2500),v3(sx,sy,topZ-2500),b.traceChannel or 0,false,{},0,out,true,clearColor,clearColor,0) then
+                    local gp=vec(out.ImpactPoint) or vec(out.Location)
+                    if gp then
+                        if gp.Z>topZ+60 then
+                            isBridge=true
+                        elseif (topZ-gp.Z)>95 then
+                            isDeep=true
+                        end
+                    end
+                end
+            end
+            if not isBridge then
+                consec=consec+1
+                if isDeep then deepHits=deepHits+1 end
+                if deepHits>=1 or consec>=2 then return true end
+            else
+                consec=0
+            end
+        else
+            consec=0
+        end
+    end
+    return false
+end
+-- Async non-blocking IPC with C++ HLLBotFix (<HLLBotFix>\gr_site_req.txt / gr_site_res.txt)
+local function getGrSiteIpc(b)
+    if not b.grSiteIpc then
+        local baseSeq=((os and os.time) and ((os.time()%10000)*1000) or 1000)+1
+        b.grSiteIpc={seq=baseSeq,inflight=nil,results={},cppAvailable=nil,timeouts=0,retryCppAt=0}
+    end
+    return b.grSiteIpc
+end
+local function evalGrSiteFallback(b,ctx,pos,goalPos)
+    local inW,topZ,depth=isPointOrHaloUnderwater(b,ctx,pos,450)
+    local segBlk=(not inW) and isSegmentWaterBlockedLua(b,ctx,pos,goalPos) or false
+    return {
+        inWater=inW and 1 or 0,
+        waterDepthCm=depth or 0,
+        waterTopZ=topZ or -99999,
+        navConnected=segBlk and 0 or 1,
+        straightWaterBlocked=segBlk and 1 or 0,
+        fromCpp=false
+    }
+end
+local function pollGrSiteIpc(b,now)
+    local ipc=getGrSiteIpc(b)
+    local inf=ipc.inflight
+    if not inf then return end
+    local resLine
+    if io and io.open then
+        for _,p in ipairs(botFixFileCandidates("gr_site_res.txt")) do
+            local f=io.open(p,"r")
+            if f then
+                resLine=f:read("*l")
+                f:close()
+                break
+            end
+        end
+    end
+    if resLine and resLine~="" then
+        resLine=resLine:gsub("^\239\187\191","")
+        local parts={}
+        for tok in (resLine.."|"):gmatch("([^|\r\n]*)|") do parts[#parts+1]=tok end
+        local rSeq=tonumber(parts[1])
+        if rSeq and rSeq==inf.seq then
+            ipc.results[inf.slotKey]={
+                seq=rSeq,
+                pos=inf.pos,
+                goal=inf.goal,
+                inWater=tonumber(parts[2]) or 0,
+                waterDepthCm=tonumber(parts[3]) or 0,
+                waterTopZ=tonumber(parts[4]) or -99999,
+                navConnected=tonumber(parts[5]) or 0,
+                straightWaterBlocked=tonumber(parts[6]) or 0,
+                fromCpp=true,
+                at=now
+            }
+            ipc.inflight=nil
+            ipc.cppAvailable=true
+            ipc.timeouts=0
+            return
+        end
+    end
+    if (now-(inf.sentAt or now))>=0.75 then
+        local fb=evalGrSiteFallback(b,b.gm,inf.pos,inf.goal)
+        fb.seq=inf.seq; fb.pos=inf.pos; fb.goal=inf.goal; fb.at=now
+        ipc.results[inf.slotKey]=fb
+        ipc.inflight=nil
+        ipc.timeouts=(ipc.timeouts or 0)+1
+        if ipc.timeouts>=3 then
+            ipc.cppAvailable=false
+            ipc.retryCppAt=now+15.0
+        end
+    end
+end
+local function requestGrSiteCheck(b,ctx,slotKey,pos,goalPos,now,purpose)
+    local ipc=getGrSiteIpc(b)
+    local cached=ipc.results[slotKey]
+    if cached and cached.pos and cached.goal and dist(cached.pos,pos)<40 and dist(cached.goal,goalPos)<80 then
+        return "ready",cached
+    end
+    if ipc.cppAvailable==false and now<(ipc.retryCppAt or 0) then
+        local fb=evalGrSiteFallback(b,ctx,pos,goalPos)
+        fb.pos=pos; fb.goal=goalPos; fb.at=now
+        ipc.results[slotKey]=fb
+        return "ready",fb
+    end
+    if ipc.inflight then
+        if ipc.inflight.slotKey==slotKey then return "pending",nil end
+        return "busy",nil
+    end
+    local d=findBotFixDir()
+    if not d or not io or not io.open then
+        local fb=evalGrSiteFallback(b,ctx,pos,goalPos)
+        fb.pos=pos; fb.goal=goalPos; fb.at=now
+        ipc.results[slotKey]=fb
+        return "ready",fb
+    end
+    ipc.seq=(ipc.seq or 1000)+1
+    local seq=ipc.seq
+    local wrote=false
+    pcall(function()
+        local f=io.open(d.."gr_site_req.txt","w")
+        if f then
+            f:write(("%d|%.1f|%.1f|%.1f|%.1f|%.1f|%.1f\n"):format(
+                seq,pos.X,pos.Y,pos.Z,goalPos.X,goalPos.Y,goalPos.Z))
+            f:flush()
+            f:close()
+            wrote=true
+        end
+    end)
+    if not wrote then
+        local fb=evalGrSiteFallback(b,ctx,pos,goalPos)
+        fb.pos=pos; fb.goal=goalPos; fb.at=now
+        ipc.results[slotKey]=fb
+        return "ready",fb
+    end
+    ipc.inflight={seq=seq,slotKey=slotKey,pos=pos,goal=goalPos,sentAt=now,purpose=purpose}
+    return "pending",nil
+end
+local function isLandscapeSurface(actor,part)
+    if obj(actor) then
+        if kind(actor,"/Script/Landscape.LandscapeProxy") or kind(actor,"/Script/Landscape.Landscape") then
+            return true
+        end
+    end
+    if obj(part) then
+        if kind(part,"/Script/Landscape.LandscapeHeightfieldCollisionComponent")
+            or kind(part,"/Script/Landscape.LandscapeComponent") then
+            return true
+        end
+    end
+    local nm=(short(actor).."/"..short(part)):lower()
+    return nm:find("landscape",1,true)~=nil
+end
+local function isBadOrRoofSurface(b,ctx,pos,actor,part,allowRoad)
+    local isLand=isLandscapeSurface(actor,part)
+    if isPointUnderwater(b,ctx,pos) then return true,"water" end
+    if isLand then return false,nil end
+    local name=(short(actor).."/"..short(part)):lower()
+    if name=="-/-" then return true,"unknown" end
+    for _,k in ipairs(_badSurfaceTokens) do
+        if not (allowRoad and k=="road") and name:find(k,1,true) then
+            return true,"tok:"..k
+        end
+    end
+    -- Universal structural roof/balcony/overhang test: trace downward from pos.Z-45 ignoring hit actor!
+    -- If real ground / floor exists >=140cm underneath this non-Landscape mesh, it is a ROOF or elevated deck!
+    if obj(b.sys) and obj(ctx) then
+        local ign={}
+        if obj(actor) then ign[1]=actor end
+        local subOut={}
+        b.queries=b.queries+1
+        if b.sys:LineTraceSingle(ctx,step(pos,0,0,-45),step(pos,0,0,-2600),b.traceChannel or 0,false,ign,0,subOut,true,clearColor,clearColor,0) then
+            local subPt=vec(subOut.ImpactPoint) or vec(subOut.Location)
+            if subPt and (pos.Z-subPt.Z)>=140 then
+                return true,"roof_void"
+            end
+        end
+    end
+    return false,nil
+end
+
 local function ground(b,o,p,up,down)
     if b.noHeight then return end
     local hit,at,nz,_,out=trace(b,o,step(p,0,0,up),step(p,0,0,-down))
@@ -2365,18 +3766,25 @@ local function poseDistance(a,b)
     return math.sqrt((a.X-b.X)^2+(a.Y-b.Y)^2+(a.Z-b.Z)^2)
 end
 
-local function mapWeapon(team,name)
-    if team==1 then return "Weap_Kar98_V2" end
-    if name:match("^kharkov") or name:match("^kursk") or name:match("^sta_") or name:match("^kha_") then
-        return "Weap_MosinNagant_9130_V2"
-    end
-    if name:match("^driel") or name:match("^drl_") then return "Weap_LeeEnfieldNo4Mk1" end
-    if name:match("^elalamein") or name:match("^ela_") then return "Weap_SMLE_No1mk3" end
-    return "Weap_Garand_V2"
+local function mapWeapon(team,name,b)
+    return effectiveFactionInfo(b,team,name).weapon
+end
+local function isSkirmishMapName(map)
+    if type(map)~="string" then return false end
+    local low=map:lower()
+    return low:find("_skirmish",1,true)~=nil or low:find("_skm",1,true)~=nil
+        or low:find("_control",1,true)~=nil or low:find("_conquest",1,true)~=nil
 end
 local function isPreplacedHQ(map,h)
-    if not map or not map:find("_skirmish",1,true) or not obj(h) then return false end
-    return read(function() return kind(h,"/Game/Blueprints/Spawns/PreplacedSpawn.PreplacedSpawn_C") end,false)
+    if not obj(h) then return false end
+    if read(function() return kind(h,"/Game/Blueprints/Spawns/PreplacedSpawn.PreplacedSpawn_C") end,false) then
+        return true
+    end
+    if isSkirmishMapName(map) then
+        local nm=short(h):lower()
+        if nm:find("preplaced",1,true) then return true end
+    end
+    return false
 end
 local function getBases(st,map)
     local seen,all={},{{},{}}
@@ -2391,7 +3799,7 @@ local function getBases(st,map)
         all[team][#all[team]+1]={key=id(h),actor=h,at=p}
     end
     local list=st.RegisteredSpawns
-    for i=1,nitems(list,512) do add(list[i]) end
+    for i=1,nitems(list,1024) do add(list[i]) end
     if #all[1]==0 or #all[2]==0 then
         local function collect(cls)
             for _,h in ipairs(FindAllOf(cls) or {}) do
@@ -2399,7 +3807,7 @@ local function getBases(st,map)
             end
         end
         collect("BaseLineSectorSpawn_C")
-        if map and map:find("_skirmish",1,true) then collect("PreplacedSpawn_C") end
+        if isSkirmishMapName(map) then collect("PreplacedSpawn_C") end
     end
     return all
 end
@@ -2413,13 +3821,20 @@ local function sectorRowKey(s)
 end
 local function captureRows(st)
     local out={}
-    if st.bIgnoreSectors then return out end
     local a=st.m_sectors
-    for i=1,nitems(a,128) do
+    local nSec=read(function() return nitems(a,128) end,0) or 0
+    if nSec==0 then return out end
+    local gmType=read(function() return st.GameModeType end,0)
+    local ignoreSectors=read(function() return st.bIgnoreSectors==true end,false)
+    local isSkirmishLike=(gmType==7 or gmType==8 or ignoreSectors)
+    local boostedOut,neutralOut={},{}
+    for i=1,nSec do
         local s=a[i]
         local k=s.SectorIndex
         local hasBooster=read(function() local bs=s.CaptureBoosters; return nitems(bs,16)>0 end,false)
-        local isLiveSP=s.bInPlay and (s.bCanBeCapturedByAxisTeam or s.bCanBeCapturedByAlliedTeam or hasBooster)
+        local canA=s.bCanBeCapturedByAxisTeam==true
+        local canB=s.bCanBeCapturedByAlliedTeam==true
+        local isLiveSP=s.bInPlay and (canA or canB or hasBooster)
         if s.bInPlay and ((k~=st.AxisHQSectorIndex and k~=st.AlliedHQSectorIndex) or isLiveSP) then
             local xy=s.WorldLocation2D
             local at=vec(v3(xy.X,xy.Y,0))
@@ -2447,13 +3862,30 @@ local function captureRows(st)
                 end
             end)
             if at then
-                out[#out+1]={key=k,at=at,center=center,rad=rad or 3000,team=s.OwningTeam,order=s.Order or 0,
+                local row={key=k,at=at,center=center,rad=rad or 3000,team=s.OwningTeam,order=s.Order or 0,
                     row=sectorRowKey(s),
+                    hasBooster=hasBooster,
                     unlocked=(s.SecondsLeftTillCapProtectionOff or 0)<=0,
-                    can={s.bCanBeCapturedByAxisTeam,s.bCanBeCapturedByAlliedTeam},
+                    can={canA,canB},
                     power={s.AxisSectorPower,s.AlliedSectorPower},
                     progress={s.CaptureProgressAxis,s.CaptureProgressAllies}}
+                if isSkirmishLike then
+                    if hasBooster or canA or canB then
+                        boostedOut[#boostedOut+1]=row
+                    elseif row.team==0 then
+                        neutralOut[#neutralOut+1]=row
+                    end
+                else
+                    out[#out+1]=row
+                end
             end
+        end
+    end
+    if isSkirmishLike then
+        if #boostedOut>0 then return boostedOut end
+        if #neutralOut>0 then
+            -- Pick the middle neutral tile as the active Skirmish objective during warmup before boosters flag
+            return {neutralOut[math.ceil(#neutralOut/2)]}
         end
     end
     return out
@@ -2463,11 +3895,14 @@ local function selectGoal(b,t,p)
     for _,s in ipairs(b.rows) do
         if s.team~=t then
             local live=s.can[t] and s.unlocked
-            if live or (s.team==0 and s.unlocked and not s.can[1] and not s.can[2]) then
+            if live or (s.team==0 and s.unlocked and not s.can[1] and not s.can[2]) or s.hasBooster then
                 local score=dist(p,s.at)+(live and 0 or 1e6)+(s.team==0 and 0 or 3e5)
                 if not best or score<best then winner=s;best=score end
             end
         end
+    end
+    if not winner and (#b.rows==1) then
+        return b.rows[1]
     end
     if not winner and b.map and b.map:find("_off",1,true) then
         for _,s in ipairs(b.rows) do
@@ -2513,8 +3948,8 @@ local function updateDirector(b,now)
         atkByTeam[team]=atk
     end
     local gmType=read(function() return b.state.GameModeType end,0)
-    local isOffensive=(gmType==3) or (b.map and b.map:find("_off",1,true)~=nil) or ((atkByTeam[1]~=nil)~=(atkByTeam[2]~=nil))
-    local isSkirmish=(#b.rows==1)
+    local isSkirmish=(gmType==7 or gmType==8) or isSkirmishMapName(b.map) or (#b.rows==1)
+    local isOffensive=(not isSkirmish) and ((gmType==3) or (b.map and b.map:find("_off",1,true)~=nil) or ((atkByTeam[1]~=nil)~=(atkByTeam[2]~=nil)))
     dir.isOffensive=isOffensive
     dir.isSkirmish=isSkirmish
 
@@ -2610,38 +4045,65 @@ local function updateDirector(b,now)
         elseif not atk then
             atkQuota=0;reason="defOnly"
         else
+            -- Proportional Warfare quota synced 1:1 with C++ ai_engine.cpp!
             local eCap=def.progress[3-team] or 0
             local ePow=def.power[3-team] or 0
             local oPow=def.power[team] or 0
             local losing=(eCap>.02) or (ePow>0 and ePow>=oPow)
             local critical=(eCap>.24) or (ePow>=oPow+3)
+            local minDefKeep=(nSq>=4) and 2 or 1
+            local maxAtkCap=math.max(1,nSq-minDefKeep)
+            local function pctQuota(pct)
+                return math.max(1,math.min(maxAtkCap,math.floor((nSq*pct+50)/100)))
+            end
             if critical then
-                atkQuota=1;reason="criticalDef"
+                atkQuota=math.max(1,math.min(math.max(1,nSq-2),math.floor((nSq*18+50)/100)));reason="criticalDef"
             elseif losing then
-                atkQuota=math.min(2,math.max(1,nSq-3));reason="losingDef"
+                atkQuota=math.max(1,math.min(math.max(1,nSq-2),math.floor((nSq*35+50)/100)));reason="losingDef"
             elseif td.phase=="consolidate" then
                 local el=now-(td.phaseAt or now)
-                if el<18 then atkQuota=1;reason="probe1"
-                elseif el<38 then atkQuota=math.min(2,math.max(1,nSq-1));reason="probe2"
-                else td.phase="push";atkQuota=math.min(3,math.max(1,nSq-2));reason="probe3" end
+                if el<18 then atkQuota=pctQuota(20);reason="probe1"
+                elseif el<38 then atkQuota=pctQuota(40);reason="probe2"
+                else td.phase="push";atkQuota=pctQuota(55);reason="probe3" end
             elseif td.phase=="counter" then
                 local el=now-(td.phaseAt or now)
-                if el<25 then atkQuota=math.min(3,math.max(2,nSq-2));reason="counter"
-                else td.phase="push";atkQuota=math.min(3,math.max(1,nSq-2));reason="push" end
+                if el<25 then atkQuota=pctQuota(65);reason="counter"
+                else td.phase="push";atkQuota=pctQuota(55);reason="push" end
             else
-                atkQuota=math.min(3,math.max(1,nSq-2));reason="push"
+                atkQuota=pctQuota(55);reason="push"
             end
         end
         td.atkQuota=atkQuota;td.reason=reason
-        local hasLiveFlankGR=false
-        if isOffensive and atk and b.sysGRs then
-            local fr=b.sysGRs[team..":"..tostring(atk.key)..":atk_flank"]
-            if fr and not fr.dismantled and liveObj(b,fr.actor) and id(fr.actor)==fr.key then
-                hasLiveFlankGR=true
-            end
+        local function isLiveSysSlot(flagKey,tag)
+            if not b.sysGRs or not flagKey then return false end
+            local r=b.sysGRs[team..":"..tostring(flagKey)..":"..tag]
+            return r and not r.dismantled and liveObj(b,r.actor) and id(r.actor)==r.key
         end
-        local flankQuota=hasLiveFlankGR and (atkQuota>=4 and 2 or (atkQuota>=2 and 1 or 0)) or 0
-        local atkIdx,defIdx=0,0
+        local liveFlankTags={}
+        local liveBaseAtkTags={}
+        if atk then
+            if isLiveSysSlot(atk.key,"atk_flank_l") then liveFlankTags[#liveFlankTags+1]="atk_flank_l" end
+            if isLiveSysSlot(atk.key,"atk_flank_r") then liveFlankTags[#liveFlankTags+1]="atk_flank_r" end
+            if isLiveSysSlot(atk.key,"atk_flank")   then liveFlankTags[#liveFlankTags+1]="atk_flank"   end
+            if isLiveSysSlot(atk.key,"atk1") then liveBaseAtkTags[#liveBaseAtkTags+1]="atk1" end
+            if isLiveSysSlot(atk.key,"atk2") then liveBaseAtkTags[#liveBaseAtkTags+1]="atk2" end
+            if isLiveSysSlot(atk.key,"atk3") then liveBaseAtkTags[#liveBaseAtkTags+1]="atk3" end
+        end
+        if #liveBaseAtkTags==0 then liveBaseAtkTags={"atk1","atk2"} end
+        local liveRearDefTags={}
+        if def then
+            if isLiveSysSlot(def.key,"def_rear_l") then liveRearDefTags[#liveRearDefTags+1]="def_rear_l" end
+            if isLiveSysSlot(def.key,"def_rear_r") then liveRearDefTags[#liveRearDefTags+1]="def_rear_r" end
+            if isLiveSysSlot(def.key,"def_rear")   then liveRearDefTags[#liveRearDefTags+1]="def_rear"   end
+        end
+        -- Route 35-45% of attackers onto active Red-Zone/Flank GRs (BOTH Offensive & Warfare!) so attackers
+        -- pour in from infiltrated flanks instead of all spawning on blue-zone frontal GRs!
+        local flankQuota=0
+        if #liveFlankTags>0 and atkQuota>=2 then
+            local pct=(#liveFlankTags>=2) and 48 or 38
+            flankQuota=math.max(1,math.min(atkQuota-1,math.floor((atkQuota*pct+50)/100)))
+        end
+        local atkIdx,defIdx,flankIdx,rearDefIdx=0,0,0,0
         for i,u in ipairs(units) do
             local sec=b.sections[team][u]
             local isAtk=(atk~=nil) and (i<=atkQuota)
@@ -2651,17 +4113,25 @@ local function updateDirector(b,now)
             if isAtk then
                 atkIdx=atkIdx+1
                 if flankQuota>0 and atkIdx>(atkQuota-flankQuota) then
-                    grSlot="atk_flank"
+                    flankIdx=flankIdx+1
+                    grSlot=liveFlankTags[1+((flankIdx-1)%#liveFlankTags)]
                 else
-                    grSlot=(atkIdx%2==1) and "atk1" or "atk2"
+                    grSlot=liveBaseAtkTags[1+((atkIdx-1)%#liveBaseAtkTags)]
                 end
             else
                 defIdx=defIdx+1
-                grSlot=(isOffensive and defIdx>=3 and defIdx%2==1) and "def_rear" or "def"
+                -- Route ~65% of defenders onto rear/flank defense GRs (def_rear / def_rear_l / def_rear_r)
+                -- in BOTH Offensive & Warfare, leaving ~35% on black-circle def GR (breaks black-circle spawn clumping!)
+                if #liveRearDefTags>0 and defIdx>=2 and (defIdx%3~=1) then
+                    rearDefIdx=rearDefIdx+1
+                    grSlot=liveRearDefTags[1+((rearDefIdx-1)%#liveRearDefTags)]
+                else
+                    grSlot="def"
+                end
             end
             sec.order={role=role,goal=goal,grSlot=grSlot,reason=reason}
         end
-        local flankTag=flankQuota>0 and (",flank="..flankQuota) or ""
+        local flankTag=flankQuota>0 and (",flank="..flankQuota.."/"..#liveFlankTags) or ""
         summary[team]=("T%d=%s(atk=%d/%d,a=%s,d=%s%s)"):format(team,reason,atkQuota,nSq,
             atk and tostring(atk.key) or "-",def and tostring(def.key) or "-",flankTag)
     end
@@ -2728,11 +4198,11 @@ local function stepOffHQ(b,h,spot,yaw,relaxed,traceLimit)
 end
 local function _cmpRank(a,c) return a.w<c.w end
 local function _spotClearOfUnits(b,bot,landing,here)
-    if here and dist(landing,here)<=245 then return false end
+    if here and dist(landing,here)<=320 then return false end
     for _,other in ipairs(b.slots) do
         if other~=bot and other.alive then
             local pos=other.pos or loc(other.pawn)
-            if pos and dist(landing,pos)<175 then return false end
+            if pos and dist(landing,pos)<310 then return false end
         end
     end
     return true
@@ -2746,11 +4216,11 @@ local function deployment(b,st,bot,here,now)
     local myPlatoon=read(function()return bot.ps:GetPlatoon()end)
     local myOpKey=b.posts and b.posts[bot.team..":"..bot.unit] and b.posts[bot.team..":"..bot.unit].key
     local sp=st.RegisteredSpawns
-    for i=1,nitems(sp,512) do
+    for i=1,nitems(sp,1024) do
         local a=sp[i]
         if liveObj(b,a) and a.m_OwningTeam==bot.team and not a:IsSpawningBlocked() then
             local k=id(a)
-            if k and not seen[k] then
+            if k and not seen[k] and not isPreplacedHQ(b.map,a) and not kind(a,"/Script/HLL.BaseLineSectorSpawn") then
                 local isGr=kind(a,"/Script/HLL.Garrison")
                 local isOp=not isGr and kind(a,"/Script/HLL.Outpost")
                 local isAir=not isGr and not isOp and isDynamicSpawn(a)
@@ -2810,13 +4280,36 @@ local function deployment(b,st,bot,here,now)
         if sr and not sr.dismantled and obj(sr.actor) and id(sr.actor)==sr.key then
             prefSysKey=sr.key
         end
-        if order.grSlot=="def" or order.grSlot=="def_rear" then
-            local altTag=(order.grSlot=="def") and "def_rear" or "def"
-            local rr=b.sysGRs[keyPrefix..altTag]
-            if rr and not rr.dismantled and obj(rr.actor) and id(rr.actor)==rr.key then
-                prefRearKey=rr.key
+        if order.grSlot=="def" or order.grSlot=="def_rear" or order.grSlot=="def_rear_l" or order.grSlot=="def_rear_r" then
+            local altTags=(order.grSlot=="def") and {"def_rear_l","def_rear_r","def_rear"} or {"def","def_rear_r","def_rear_l","def_rear"}
+            for _,atag in ipairs(altTags) do
+                if atag~=order.grSlot then
+                    local rr=b.sysGRs[keyPrefix..atag]
+                    if rr and not rr.dismantled and obj(rr.actor) and id(rr.actor)==rr.key then
+                        prefRearKey=rr.key
+                        break
+                    end
+                end
             end
         end
+    end
+    b.spawnLoad=b.spawnLoad or {}
+    local function getSpawnCongestionPenalty(spKey)
+        local rec=b.spawnLoad[spKey]
+        if not rec then return 0 end
+        local dt=now-(rec.t or now)
+        if dt>=10.0 or dt<0 then b.spawnLoad[spKey]=nil; return 0 end
+        local decayed=rec.cnt*(1.0-dt/10.0)
+        return decayed*3500 -- +35m weight per recent bot within 10s -> natural load balancing across GRs!
+    end
+    local function recordSpawnLoad(spKey)
+        local rec=b.spawnLoad[spKey]
+        local cur=0
+        if rec then
+            local dt=now-(rec.t or now)
+            if dt>=0 and dt<10.0 then cur=rec.cnt*(1.0-dt/10.0) end
+        end
+        b.spawnLoad[spKey]={cnt=cur+1.0,t=now}
     end
     local myOpRow=b.posts and b.posts[bot.team..":"..bot.unit]
     local defMidRow=b.sysGRs and b.sysGRs[bot.team..":mid:def_mid"]
@@ -2829,7 +4322,9 @@ local function deployment(b,st,bot,here,now)
         local dCmp=dist(h.at,cmp)
         local weight=dCmp
         if prefSysKey and h.key==prefSysKey then
-            local bonus=(order.grSlot=="atk_flank") and 25000 or ((order.grSlot=="def" or order.grSlot=="def_rear") and 22000 or 9000)
+            local isFlankSlot=(order.grSlot=="atk_flank" or order.grSlot=="atk_flank_l" or order.grSlot=="atk_flank_r")
+            local isDefSlot=(order.grSlot=="def" or order.grSlot=="def_rear" or order.grSlot=="def_rear_l" or order.grSlot=="def_rear_r")
+            local bonus=isFlankSlot and 26000 or (isDefSlot and 22000 or 11000)
             weight=weight-bonus
         elseif prefRearKey and h.key==prefRearKey then
             weight=weight-14000
@@ -2847,13 +4342,14 @@ local function deployment(b,st,bot,here,now)
                 weight=weight+20000
             end
         end
-        if (b.recent[h.key] or -1)>now then weight=weight+550 end
+        weight=weight+getSpawnCongestionPenalty(h.key)
+        if (b.recent[h.key] or -1)>now then weight=weight+1400 end
         if (b.clogged[h.key] or -1)>now then weight=weight+1e6 end
         ranked[#ranked+1]={h=h,w=weight}
     end
     table.sort(ranked,_cmpRank)
     bot.placement=(bot.placement or 0)+1
-    local traceLimit=b.queries+8 -- Hard cap: <= 8 Lua trace probes per spawn!
+    local traceLimit=b.queries+((b.births==0) and 24 or 16) -- Generous trace budget so Skirmish/HQ probes never starve before pass 2!
     local maxTries=math.min(3,#ranked)
     local tried=0
     for idx=1,#ranked do
@@ -2889,12 +4385,14 @@ local function deployment(b,st,bot,here,now)
             local startC=((bot.num+bot.life+bot.placement)%nC)
             local checkedCached=0
             for ci=0,nC-1 do
-                if b.queries>=traceLimit or checkedCached>=2 then break end
+                if b.queries>=traceLimit or checkedCached>=3 then break end
                 local entry=cache.spots[1+((startC+ci)%nC)]
-                if entry and entry.pos and _spotClearOfUnits(b,bot,entry.pos,here) then
+                if entry and entry.pos and not isPointUnderwater(b,which.actor,step(entry.pos,0,0,-99),0,true)
+                    and _spotClearOfUnits(b,bot,entry.pos,here) then
                     checkedCached=checkedCached+1
                     if spaceForInfantry(b,which,entry.pos) then
                         b.recent[which.key]=now+1.4;b.clogged[which.key]=nil
+                        recordSpawnLoad(which.key)
                         return {pose=trans(entry.pos,entry.exit or yaw),pos=entry.pos,hq=which,near=entry.near==true}
                     end
                 end
@@ -2906,28 +4404,46 @@ local function deployment(b,st,bot,here,now)
             local relaxedPost=post and pass==2
             for i=1,4 do
                 if b.queries>=traceLimit then break end
-                local a=yaw+2.4*(i+bot.num+bot.life+bot.faults)+bot.placement*.61
+                local a=yaw+2.399963*(i+bot.num+bot.life+bot.faults)+bot.placement*.61
                 local radius
                 if relaxedPost then
-                    radius=220+45*i
+                    radius=340+120*i
                 else
-                    radius=(post and 340 or 275)+65*i+(bot.num%3)*26
+                    -- Wide 5.5m..13.5m spawn dispersion ring around GR/OPs (breaks immediate post-spawn clumping!)
+                    radius=(post and 550 or 380)+180*i+(bot.num%4)*45
                 end
                 if sample then
                     a=b.playerBase.yaw+((bot.num%5)-2)*.19+((i-1)*1.9)+bot.faults*.93+math.floor(bot.num/12)*.8+(bot.placement-1)*.7
-                    radius=370+(bot.num%4)*98+25*i
+                    radius=420+(bot.num%4)*120+45*i
                 end
                 local p=step(sample or which.at,radius*math.cos(a),radius*math.sin(a))
-                local landing
+                local landing,landActor,landComp
                 if post then
                     if relaxedPost then
-                        landing=ground(b,which.actor,step(p,0,0,99),140,320)
-                        if landing and math.abs(landing.Z-which.at.Z-99)>180 then landing=nil end
+                        landing,landActor,landComp=ground(b,which.actor,step(p,0,0,99),140,340)
+                        if landing and math.abs(landing.Z-which.at.Z-99)>190 then landing=nil end
                     else
-                        landing=ground(b,which.actor,step(p,0,0,99),95,280)
-                        if landing and math.abs(landing.Z-which.at.Z-99)>85 then landing=nil end
+                        landing,landActor,landComp=ground(b,which.actor,step(p,0,0,99),95,300)
+                        if landing and math.abs(landing.Z-which.at.Z-99)>105 then landing=nil end
                     end
-                else landing=sample and (ground(b,which.actor,p,95,355) or step(p,0,0,12)) or landingAt(b,which,p) end
+                else
+                    if sample then
+                        landing,landActor,landComp=ground(b,which.actor,p,95,355)
+                        if not landing then landing=step(p,0,0,12) end
+                    else
+                        landing,landActor,landComp=landingAt(b,which,p)
+                        if not landing and pass==2 then
+                            landing,landActor,landComp=ground(b,which.actor,step(p,0,0,350),450,1200)
+                        end
+                    end
+                end
+                if landing and isPointUnderwater(b,which.actor,step(landing,0,0,-99)) then
+                    landing=nil
+                elseif landing and landActor and not isLandscapeSurface(landActor,landComp) then
+                    local badSurf,badWhy=isBadOrRoofSurface(b,which.actor,step(landing,0,0,-99),landActor,landComp,true)
+                    -- On HQ / PreplacedSpawn anchors, allow flat concrete/compound/spawn floors (only block water & elevated roofs!)
+                    if badSurf and (post or badWhy=="water" or badWhy=="roof_void") then landing=nil end
+                end
                 if not landing then
                     failGround=failGround+1
                 elseif not _spotClearOfUnits(b,bot,landing,here) then
@@ -2943,17 +4459,18 @@ local function deployment(b,st,bot,here,now)
                         failExit=failExit+1
                     elseif not which.actor:IsSpawningBlocked() and which.actor.m_OwningTeam==bot.team then
                         if not cache then
-                            cache={at=which.at,exp=now+8.0,spots={}}
+                            cache={at=which.at,exp=now+10.0,spots={}}
                             b.spawnCache[which.key]=cache
                         else
-                            cache.exp=now+8.0
+                            cache.exp=now+10.0
                         end
-                        if #cache.spots<12 then
+                        if #cache.spots<24 then
                             cache.spots[#cache.spots+1]={pos=landing,exit=exit,near=(sample~=nil and sample~=false)}
                         else
-                            cache.spots[1+((bot.num+bot.placement)%12)]={pos=landing,exit=exit,near=(sample~=nil and sample~=false)}
+                            cache.spots[1+((bot.num+bot.placement)%24)]={pos=landing,exit=exit,near=(sample~=nil and sample~=false)}
                         end
                         b.recent[which.key]=now+1.4;b.clogged[which.key]=nil
+                        recordSpawnLoad(which.key)
                         return {pose=trans(landing,exit),pos=landing,hq=which,near=sample~=nil and sample~=false}
                     end
                 end
@@ -2961,11 +4478,11 @@ local function deployment(b,st,bot,here,now)
         end
         if b.queries<traceLimit and (post or #pool>1) then b.clogged[which.key]=now+5.5 end
         b.clogLog=b.clogLog or {}
-        if b.queries<traceLimit and now>=(b.clogLog[which.key] or 0) then
+        if now>=(b.clogLog[which.key] or 0) then
             b.clogLog[which.key]=now+12
-            note(("spawn clogged %s (%s) bot=%s ground=%d clear=%d space=%d exit=%d at=%.0f,%.0f,%.0f"):format(
+            note(("spawn clogged %s (%s) bot=%s ground=%d clear=%d space=%d exit=%d q=%d/%d at=%.0f,%.0f,%.0f"):format(
                 short(which.actor),post and (which.gr and "GR" or (which.op and "OP" or "POST")) or "HQ",
-                bot.tag,failGround,failClear,failSpace,failExit,which.at.X,which.at.Y,which.at.Z))
+                bot.tag,failGround,failClear,failSpace,failExit,b.queries,traceLimit,which.at.X,which.at.Y,which.at.Z))
         end
         if tried>=maxTries then break end
     end
@@ -3459,9 +4976,10 @@ local function identify(b,bot,ps)
     if not bot.playerNumber then bot.playerNumber=60000+bot.num end
     ps.PlayerId=bot.playerNumber
     if bot.roleName=="AntiTank" then
-        bot.loadoutId=resolveAntiTankLoadoutId(b,bot.team)
-    elseif bot.team==1 and bot.roleName=="HeavyMachineGunner" then
-        bot.loadoutId=1
+        bot.loadoutId=resolveAntiTankLoadoutId(b,bot.team,b.opt and b.opt.ForbidAiAtWeapons==1)
+    elseif bot.roleName=="HeavyMachineGunner" then
+        local fi=effectiveFactionInfo(b,bot.team)
+        bot.loadoutId=fi.mg42 and 1 or 0
     end
     local info=ps.RepPlayerInfo
     info.PlayerTeam=bot.team;info.PlayerRole=bot.roleId or b.role;info.LoadoutID=bot.loadoutId or 0
@@ -3544,19 +5062,15 @@ local Looks=(function()
         byName[cat]={}
         for _,r in ipairs(rows) do byName[cat][r[1]:lower()]=r end
     end
-    local function faction(team,map)
-        if map:match("^elalamein") or map:match("^ela_") then return team==1 and 16 or 32 end
-        if team==1 then return 1 end
-        if map:match("^driel") or map:match("^drl_") then return 8 end
-        if map:match("^kharkov") or map:match("^kursk") or map:match("^sta_") or map:match("^kha_") then return 4 end
-        return 2
+    local function faction(team,map,b)
+        return effectiveFactionInfo(b,team,map).mask
     end
     local function eligible(r,f,role)
         return r and type(role)=="number" and role>=0 and role<=16 and (r[2]&f)~=0 and (r[3]&(1<<role))~=0
     end
-    local function lookup(cat,key,team,map,role)
+    local function lookup(cat,key,team,map,role,b)
         local r=byName[cat] and byName[cat][key:lower()]
-        if eligible(r,faction(team,map),role) then return r end
+        if eligible(r,faction(team,map,b),role) then return r end
     end
     local function pick(cat,f,role,used)
         local score,choices
@@ -3591,7 +5105,7 @@ local Looks=(function()
         if i<1 then i=1 elseif i>#arr then i=#arr end
         return arr[i]
     end
-    local function pickUnified(f,roleId,num,opt)
+    local function pickUnified(f,roleId,num,opt,team,civilWar)
         local out={}
         local isTanker=(roleId==11 or roleId==12)
         if isTanker then
@@ -3608,10 +5122,20 @@ local Looks=(function()
                 out.Helmet=byName.Helmet[tid:lower()]
             end
         else
+            local cwShift=(civilWar and team==2)
             local wantFam
-            if f==1 then wantFam=pickByIdx(gerUniformFams,opt.GerUniform)
-            elseif f==2 then wantFam=pickByIdx(usUniformFams,opt.UsUniform)
-            elseif f==4 then wantFam=pickByIdx(rusUniformFams,opt.RusUniform)
+            if f==1 then
+                local gi=math.floor(tonumber(opt.GerUniform) or 0)
+                if cwShift then gi=(gi+2)%#gerUniformFams end
+                wantFam=pickByIdx(gerUniformFams,gi)
+            elseif f==2 then
+                local ui=math.floor(tonumber(opt.UsUniform) or 0)
+                if cwShift then ui=(ui+3)%#usUniformFams end
+                wantFam=pickByIdx(usUniformFams,ui)
+            elseif f==4 then
+                local ri=math.floor(tonumber(opt.RusUniform) or 0)
+                if cwShift then ri=(ri+5)%#rusUniformFams end
+                wantFam=pickByIdx(rusUniformFams,ri)
             elseif f==8 then wantFam="GB"
             elseif f==16 then wantFam="DAK"
             elseif f==32 then wantFam="Uniform"
@@ -3626,12 +5150,30 @@ local Looks=(function()
             end
             if not out.Uniform then out.Uniform=famFallback end
             local wantHat
-            if f==1 then wantHat=pickByIdx(gerHelmetIds,opt.GerHelmet)
-            elseif f==2 then wantHat=pickByIdx(usHelmetIds,opt.UsHelmet)
-            elseif f==4 then wantHat=pickByIdx(rusHelmetIds,opt.RusHelmet)
-            elseif f==8 then wantHat=pickByIdx(gbHelmetIds,opt.GbHelmet)
-            elseif f==16 then wantHat=pickByIdx(dakHelmetIds,opt.DakHelmet)
-            elseif f==32 then wantHat=pickByIdx(gbDesertHelmetIds,opt.GbDesertHelmet)
+            if f==1 then
+                local gh=math.floor(tonumber(opt.GerHelmet) or 0)
+                if cwShift then gh=(gh+2)%#gerHelmetIds end
+                wantHat=pickByIdx(gerHelmetIds,gh)
+            elseif f==2 then
+                local uh=math.floor(tonumber(opt.UsHelmet) or 0)
+                if cwShift then uh=(uh+2)%#usHelmetIds end
+                wantHat=pickByIdx(usHelmetIds,uh)
+            elseif f==4 then
+                local rh=math.floor(tonumber(opt.RusHelmet) or 0)
+                if cwShift then rh=(rh+2)%#rusHelmetIds end
+                wantHat=pickByIdx(rusHelmetIds,rh)
+            elseif f==8 then
+                local bh=math.floor(tonumber(opt.GbHelmet) or 0)
+                if cwShift then bh=(bh+1)%#gbHelmetIds end
+                wantHat=pickByIdx(gbHelmetIds,bh)
+            elseif f==16 then
+                local dh=math.floor(tonumber(opt.DakHelmet) or 0)
+                if cwShift then dh=(dh+1)%#dakHelmetIds end
+                wantHat=pickByIdx(dakHelmetIds,dh)
+            elseif f==32 then
+                local dh=math.floor(tonumber(opt.GbDesertHelmet) or 0)
+                if cwShift then dh=(dh+1)%#gbDesertHelmetIds end
+                wantHat=pickByIdx(gbDesertHelmetIds,dh)
             elseif f==64 then wantHat="CAN_01" end
             local hr=wantHat and byName.Helmet[wantHat:lower()]
             if hr and (hr[2]&f)~=0 then out.Helmet=hr end
@@ -3663,10 +5205,10 @@ local Looks=(function()
     end
     local function plan(b,s,map)
         if s.outfit then return s.outfit end
-        local f=faction(s.team,map)
+        local f=faction(s.team,map,b)
         local opt=b.opt or {}
         if (opt.UniformMode or 0)==0 or not s.unit or not (b.sections and b.sections[s.team] and b.sections[s.team][s.unit]) then
-            s.outfit=pickUnified(f,s.roleId or 0,s.num or 1,opt)
+            s.outfit=pickUnified(f,s.roleId or 0,s.num or 1,opt,s.team,isCivilWarMatch(b,map))
             return s.outfit
         end
         local q=b.sections[s.team][s.unit]
@@ -3736,7 +5278,7 @@ local Looks=(function()
     local function inspect(b,s,now)
         if not s.outfit or now<(s.checkDress or 0) or not ownsLife(b,s,s.pawn) then return end
         local age=now-s.born
-        s.checkDress=now+(age<1 and .95 or (3.7+s.num%8*.33))
+        s.checkDress=now+(age<1.5 and .25 or (3.7+s.num%8*.33))
         if (s.dressRetries or 0)>=4 then return end
         local n,report,restored=apply(s.pawn,s.outfit,b,false,true)
         if restored>0 then
@@ -3752,11 +5294,136 @@ local Looks=(function()
             end
         end
     end
-    local gerWeaps={"Weap_Kar98_V2","Weap_G43_V2","Weap_MP40_V2","Weap_STG44_V2","Weap_MG42_V2","Weap_MG34_V2","Weap_PanzerSchreck_V2","Weap_LugerP08_V2","Weap_P38_V2"}
-    local usWeaps={"Weap_Garand_V2","Weap_M1Carbine_V2","Weap_Thompson_V2","Weap_M3GreaseGun_V2","Weap_BAR_V2","Weap_M1919_V2","Weap_Bazooka_V2","Weap_M1911_V2"}
-    local rusWeaps={"Weap_MosinNagant_9130_V2","Weap_MosinNagant_M38_V2","Weap_MosinNagant_M1891_V2","Weap_SVT40_V2","Weap_PPSH41_V2","Weap_PPSH41_Drum_V2","Weap_DP-27","Weap_PTRS41_V2","Weap_Bazooka_V2","Weap_Tokarev_TT33","Weap_NagantM1895_V2"}
-    local ukWeaps={"Weap_LeeEnfieldNo4Mk1","Weap_SMLE_No1mk3","Weap_StenGun","Weap_Lanchester","Weap_GB_M1928A1_Thompson","Weap_BrenGun","Weap_LewisGun","Weap_PIAT","Weap_Bazooka_V2","Weap_BoysATRifle","Weap_WebleyMKVI","Weap_EnfieldNo2_Mk1"}
+    local gerWeaps={
+        "Weap_Kar98_V2","Weap_Kar98_Sniper_V2","Weap_Kar98_Schiessbecher_RF","Weap_Kar98_Schiessbecher_Medic","Weap_Kar98_SchiessbecherBase",
+        "Weap_G43_V2","Weap_FG42","Weap_FG42_Scoped","Weap_MP40_V2","Weap_STG44_V2",
+        "Weap_MG42_V2","Weap_MG34_V2","Weap_PanzerSchreck_V2","Weap_Flammenwefer41_V2",
+        "Weap_LugerP08_V2","Weap_P38_V2"
+    }
+    local usWeaps={
+        "Weap_Garand_V2","Weap_Garand_V2_M7","Weap_Garand_V2_M7_RF","Weap_Garand_V2_M7_Medic",
+        "Weap_M1Carbine_V2","Weap_M1903A3Springfield","Weap_M1903Springfield_Sniper_V2","Weap_Winchester_1897",
+        "Weap_Thompson_V2","Weap_M3GreaseGun_V2","Weap_BAR_V2","Weap_BAR_V2_BiPod",
+        "Weap_M1919_V2","Weap_Bazooka_V2","Weap_M22FlameThrower_V2","Weap_M1911_V2"
+    }
+    local rusWeaps={
+        "Weap_MosinNagant_9130_V2","Weap_MosinNagant_M38_V2","Weap_MosinNagant_M1891_V2","Weap_MosinNagant_9130_Sniper_V2","Weap_MosinNagant_Base",
+        "Weap_SVT40_V2","Weap_SVT40_Sniper_V2","Weap_PPSH41_V2","Weap_PPSH41_Drum_V2",
+        "Weap_DP-27","Weap_PTRS41_V2","Weap_Bazooka_V2",
+        "Weap_Tokarev_TT33","Weap_NagantM1895_V2"
+    }
+    local ukWeaps={
+        "Weap_LeeEnfieldNo4Mk1","Weap_LeeEnfieldNo4Mk1_Sniper","Weap_LeeEnfield","Weap_LeeEnfield_Carbine","Weap_LeeEnfield_Sniper",
+        "Weap_SMLE_No1mk3","Weap_SMLE_No1mk3_EY_DischargerBase","Weap_SMLE_No1mk3_EY_Discharger_Medic","Weap_SMLE_No1mk3_EY_Discharger_RF",
+        "Weap_StenGun","Weap_StenGun_MK5","Weap_StenGun_Can","Weap_Lanchester",
+        "Weap_GB_M1928A1_Thompson","Weap_GB_M1928A1_Thompson_B","Weap_GB_M1928A1_Thompson_Drum","Weap_GB_M1928A1_Thompson_Drum_B",
+        "Weap_BrenGun","Weap_LewisGun","Weap_PIAT","Weap_BoysATRifle","Weap_Bazooka_V2",
+        "Weap_WebleyMKVI","Weap_EnfieldNo2_Mk1"
+    }
     local factionWeapons={[1]=gerWeaps,[16]=gerWeaps,[2]=usWeaps,[4]=rusWeaps,[8]=ukWeaps,[32]=ukWeaps,[64]=ukWeaps}
+    local factionWeaponSet={}
+    local allFactionFirearms={}
+    for mask,list in pairs(factionWeapons) do
+        local set={}
+        for _,wn in ipairs(list) do
+            local lk=wn:lower()
+            set[lk]=true
+            allFactionFirearms[lk]=true
+        end
+        factionWeaponSet[mask]=set
+    end
+    local roleWeaponsByMask={
+        [1]={
+            HeavyMachineGunner={"Weap_MG42_V2","Weap_MG34_V2"},
+            AutomaticRifleman={"Weap_STG44_V2","Weap_FG42","Weap_MP40_V2"},
+            Assault={"Weap_MP40_V2","Weap_STG44_V2","Weap_G43_V2"},
+            Officer={"Weap_MP40_V2","Weap_G43_V2","Weap_Kar98_V2"},
+            AntiTank={"Weap_Kar98_V2","Weap_MP40_V2"},
+            Medic={"Weap_Kar98_V2","Weap_G43_V2"},
+            Support={"Weap_Kar98_V2","Weap_G43_V2"},
+            Engineer={"Weap_Kar98_V2","Weap_G43_V2"},
+            Rifleman={"Weap_Kar98_V2","Weap_G43_V2"},
+        },
+        [2]={
+            HeavyMachineGunner={"Weap_M1919_V2","Weap_BAR_V2"},
+            AutomaticRifleman={"Weap_BAR_V2","Weap_Thompson_V2"},
+            Assault={"Weap_Thompson_V2","Weap_M3GreaseGun_V2","Weap_Garand_V2"},
+            Officer={"Weap_Thompson_V2","Weap_M1Carbine_V2","Weap_Garand_V2"},
+            AntiTank={"Weap_Garand_V2","Weap_M1Carbine_V2"},
+            Medic={"Weap_M1Carbine_V2","Weap_Garand_V2"},
+            Support={"Weap_Garand_V2","Weap_M1Carbine_V2"},
+            Engineer={"Weap_Garand_V2","Weap_M1Carbine_V2"},
+            Rifleman={"Weap_Garand_V2","Weap_M1Carbine_V2"},
+        },
+        [4]={
+            HeavyMachineGunner={"Weap_DP-27","Weap_PPSH41_Drum_V2"},
+            AutomaticRifleman={"Weap_SVT40_V2","Weap_PPSH41_Drum_V2","Weap_PPSH41_V2"},
+            Assault={"Weap_PPSH41_V2","Weap_PPSH41_Drum_V2","Weap_SVT40_V2"},
+            Officer={"Weap_PPSH41_V2","Weap_SVT40_V2","Weap_MosinNagant_M38_V2"},
+            AntiTank={"Weap_MosinNagant_M38_V2","Weap_MosinNagant_9130_V2"},
+            Medic={"Weap_MosinNagant_M38_V2","Weap_MosinNagant_9130_V2"},
+            Support={"Weap_MosinNagant_M38_V2","Weap_MosinNagant_9130_V2"},
+            Engineer={"Weap_MosinNagant_M38_V2","Weap_MosinNagant_9130_V2"},
+            Rifleman={"Weap_MosinNagant_9130_V2","Weap_MosinNagant_M1891_V2"},
+        },
+        [8]={
+            HeavyMachineGunner={"Weap_LewisGun","Weap_BrenGun"},
+            AutomaticRifleman={"Weap_BrenGun","Weap_StenGun"},
+            Assault={"Weap_StenGun","Weap_Lanchester","Weap_GB_M1928A1_Thompson"},
+            Officer={"Weap_StenGun","Weap_Lanchester","Weap_LeeEnfieldNo4Mk1"},
+            AntiTank={"Weap_LeeEnfieldNo4Mk1","Weap_SMLE_No1mk3"},
+            Medic={"Weap_LeeEnfieldNo4Mk1","Weap_SMLE_No1mk3"},
+            Support={"Weap_LeeEnfieldNo4Mk1","Weap_SMLE_No1mk3"},
+            Engineer={"Weap_LeeEnfieldNo4Mk1","Weap_SMLE_No1mk3"},
+            Rifleman={"Weap_LeeEnfieldNo4Mk1","Weap_SMLE_No1mk3"},
+        },
+        [32]={
+            HeavyMachineGunner={"Weap_LewisGun","Weap_BrenGun"},
+            AutomaticRifleman={"Weap_BrenGun","Weap_GB_M1928A1_Thompson"},
+            Assault={"Weap_GB_M1928A1_Thompson","Weap_StenGun","Weap_Lanchester"},
+            Officer={"Weap_GB_M1928A1_Thompson","Weap_StenGun","Weap_SMLE_No1mk3"},
+            AntiTank={"Weap_SMLE_No1mk3","Weap_LeeEnfieldNo4Mk1"},
+            Medic={"Weap_SMLE_No1mk3","Weap_LeeEnfieldNo4Mk1"},
+            Support={"Weap_SMLE_No1mk3","Weap_LeeEnfieldNo4Mk1"},
+            Engineer={"Weap_SMLE_No1mk3","Weap_LeeEnfieldNo4Mk1"},
+            Rifleman={"Weap_SMLE_No1mk3","Weap_LeeEnfieldNo4Mk1"},
+        },
+    }
+    roleWeaponsByMask[16]=roleWeaponsByMask[1]
+    roleWeaponsByMask[64]=roleWeaponsByMask[8]
+    local atLauncherByMask={
+        [1]={"Weap_PanzerSchreck_V2"},
+        [16]={"Weap_PanzerSchreck_V2"},
+        [2]={"Weap_Bazooka_V2"},
+        [4]={"Weap_Bazooka_V2"},
+        [8]={"Weap_PIAT","Weap_Bazooka_V2"},
+        [32]={"Weap_PIAT","Weap_Bazooka_V2"},
+        [64]={"Weap_PIAT","Weap_Bazooka_V2"},
+    }
+    local function isFactionWeapon(wKey,facMask,roleName,isPrimary)
+        if type(wKey)~="string" or wKey=="" then return false end
+        local lk=wKey:lower()
+        local set=factionWeaponSet[facMask]
+        if not set then return true end
+        if isPrimary and lk=="weap_bazooka_v2" and facMask~=2 then return false end
+        if lk=="weap_bazooka_v2" and (facMask==4 or facMask==8 or facMask==32 or facMask==64) then
+            return roleName=="AntiTank"
+        end
+        return set[lk]==true
+    end
+    local function isKnownFirearm(wKey)
+        if type(wKey)~="string" or wKey=="" then return false end
+        return allFactionFirearms[wKey:lower()]==true
+    end
+    local function roleWeaponCandidates(fi,roleName)
+        local mask=fi and fi.mask or 1
+        local tbl=roleWeaponsByMask[mask] or roleWeaponsByMask[1]
+        return tbl[roleName or "Rifleman"] or tbl.Rifleman or {fi and fi.weapon or "Weap_Kar98_V2"}
+    end
+    local function atLauncherCandidates(fi)
+        local mask=fi and fi.mask or 1
+        return atLauncherByMask[mask] or {"Weap_Bazooka_V2"}
+    end
     local function collectActivePaths(b,map)
         local queue,seen={},{}
         local function push(path,isClass)
@@ -3769,12 +5436,25 @@ local Looks=(function()
         end
         push("/Game/HLL/Characters/Blueprints_V2/ABP_Rifleman_TPP_V2",true)
         push("/Game/HLL/Characters/SK_Mesh/TPP/Cosmetic/Uniforms/V3/TPP_PhysicsAssetV3",false)
+        -- Prewarm active-faction role primary weapons & AT launchers FIRST so atomic bot spawn has 0 asset hitch!
         for team=1,2 do
-            local f=faction(team,map)
+            local fi=effectiveFactionInfo(b,team,map)
+            push("/Game/Blueprints/Weapons/WeapBP_V2/"..fi.weapon,true)
+            local rTbl=roleWeaponsByMask[fi.mask] or {}
+            for _,rList in pairs(rTbl) do
+                if rList[1] then push("/Game/Blueprints/Weapons/WeapBP_V2/"..rList[1],true) end
+            end
+            for _,atW in ipairs(atLauncherByMask[fi.mask] or {}) do
+                push("/Game/Blueprints/Weapons/WeapBP_V2/"..atW,true)
+            end
+        end
+        local cw=isCivilWarMatch(b,map)
+        for team=1,2 do
+            local f=faction(team,map,b)
             local opt=b.opt or {}
             if (opt.UniformMode or 0)==0 then
                 for roleId=0,14 do
-                    local out=pickUnified(f,roleId,1,opt)
+                    local out=pickUnified(f,roleId,1,opt,team,cw)
                     if out.Uniform then push(out.Uniform[4],false) end
                     if out.Helmet then push(out.Helmet[4],false) end
                 end
@@ -3791,23 +5471,56 @@ local Looks=(function()
             end
         end
         for team=1,2 do
-            push("/Game/Blueprints/Weapons/WeapBP_V2/"..mapWeapon(team,map),true)
-            local f=faction(team,map)
+            local f=faction(team,map,b)
             for _,wn in ipairs(factionWeapons[f] or {}) do
                 push("/Game/Blueprints/Weapons/WeapBP_V2/"..wn,true)
             end
         end
         return queue
     end
-    return {lookup=lookup,plan=plan,inspect=inspect,apply=apply,collectActivePaths=collectActivePaths}
+    local function meleeWeaponCandidates(fi)
+        local code=(fi and fi.code) or "GER"
+        if code=="US" then
+            return {"Weap_Knife_US_V2","Weap_Feldspaten_GER_V2","Weap_Spade_RUS_V2","Weap_FairbairnSykes"}
+        elseif code=="RU" then
+            return {"Weap_Spade_RUS_V2","Weap_Feldspaten_GER_V2","Weap_Knife_US_V2","Weap_FairbairnSykes"}
+        elseif code=="COM" then
+            return {"Weap_FairbairnSykes","Weap_Knife_US_V2","Weap_Feldspaten_GER_V2","Weap_Spade_RUS_V2"}
+        end
+        return {"Weap_Feldspaten_GER_V2","Weap_Knife_US_V2","Weap_Spade_RUS_V2","Weap_FairbairnSykes"}
+    end
+    local function isMeleeWeaponKey(k)
+        if not k or k=="" then return false end
+        local lo=tostring(k):lower()
+        return lo:find("knife",1,true)~=nil or lo:find("spade",1,true)~=nil or
+               lo:find("feldspaten",1,true)~=nil or lo:find("fairbairn",1,true)~=nil or
+               lo:find("shovel",1,true)~=nil or lo:find("melee",1,true)~=nil
+    end
+    return {
+        lookup=lookup,plan=plan,inspect=inspect,apply=apply,collectActivePaths=collectActivePaths,
+        isFactionWeapon=isFactionWeapon,isKnownFirearm=isKnownFirearm,
+        roleWeaponCandidates=roleWeaponCandidates,atLauncherCandidates=atLauncherCandidates,
+        meleeWeaponCandidates=meleeWeaponCandidates,isMeleeWeaponKey=isMeleeWeaponKey,
+        effectiveFactionOpt=effectiveFactionOpt
+    }
 end)()
+
+local function isZombieTeam(b,team)
+    local zt=b and b.opt and b.opt.ZombieTeam or 0
+    return (zt==1 or zt==2) and (team==zt)
+end
+local function isTankBattleMode(b)
+    return b and b.opt and b.opt.TankBattleMode==1
+end
 
 local function setupModel(b,bot,gm,map)
     local p=bot.pawn
     local templateClass=bot.team==1 and gm.AxisPlayerPawnClass or gm.AlliesPlayerPawnClass
     assert(obj(templateClass),"faction pawn class unavailable")
     local src=templateClass:GetCDO()
-    local rifle=(bot.team==1 and bot.roleName=="HeavyMachineGunner") and "Weap_MG42_V2" or mapWeapon(bot.team,map)
+    local fi=effectiveFactionInfo(b,bot.team,map)
+    local roleCands=Looks.roleWeaponCandidates(fi,bot.roleName)
+    local rifle=(roleCands and roleCands[1]) or mapWeapon(bot.team,map,b)
     local outfit=Looks.plan(b,bot,map)
     local body,head,hat=outfit.Uniform[4],outfit.Head[4],outfit.Helmet[4]
     bot.checkDress=nil;bot.dressRetries=nil;bot.dressReport=nil;bot.dressProof=nil
@@ -3897,6 +5610,18 @@ local function setupModel(b,bot,gm,map)
     read(function() if obj(src.Suppression_ShakeCurve_Explosion) then p.Suppression_ShakeCurve_Explosion=src.Suppression_ShakeCurve_Explosion end end)
     p.HelmetAttachSocketName=src.HelmetAttachSocketName
     p.m_BackupTeam=bot.team
+    -- Match combat replication distance (400m) & sane 15Hz/4Hz update rate so 100 bots never
+    -- saturate ListenServer/Client bandwidth while staying buttery smooth on LAN & CloudHub relay!
+    pcall(function()
+        local srcCull=read(function() return src.NetCullDistanceSquared end,0) or 0
+        local wantCull=math.max(math.min(srcCull,2500000000.0),1600000000.0) -- >= 400m^2
+        if (read(function() return p.NetCullDistanceSquared end,0) or 0)<wantCull then
+            p.NetCullDistanceSquared=wantCull
+        end
+        p.NetUpdateFrequency=15.0
+        p.MinNetUpdateFrequency=4.0
+        p.NetPriority=1.5
+    end)
     -- Decouple ControlRotation (head/rifle AimOffset) from ActorRotation (pelvis/legs) and copy vanilla CMC locomotion tuning!
     p.bUseControllerRotationYaw=false
     read(function()
@@ -3962,38 +5687,206 @@ local function refreshBotMesh(m,init)
         pcall(_setTickIntervalZero,m)
     end
 end
+local function extractWeaponKey(w)
+    if not obj(w) then return "" end
+    local s=short(w)
+    return s:match("^(Weap_.-)_C_%d+$") or s:match("^(Weap_.-)_C$") or s
+end
+local function spawnRoleWeaponForBot(b,bot,g,gm,pose,p,cands)
+    for _,wn in ipairs(cands or {}) do
+        local cls=ref(b,"/Game/Blueprints/Weapons/WeapBP_V2/"..wn,true)
+        if obj(cls) then
+            local r=create(g,gm,cls,pose,p)
+            if obj(r) and kind(r,"/Script/HLL.ShooterWeapon") and same(r:GetOwner(),p) then
+                finish(g,r,pose)
+                if not same(r.MyPawn,p) then
+                    r.MyPawn=p
+                    r:OnRep_MyPawn()
+                end
+                pcall(function()
+                    if (r.CurrentAmmoInfo.CurrentAmmo or 0)<2 then r.CurrentAmmoInfo.CurrentAmmo=6 end
+                    if (r.CurrentClipInfo.CurrentAmmoInWeapon or 0)<1 then
+                        local mx=read(function() return r.CurrentClipInfo.MaxAmmoInClip end,0) or 0
+                        r.CurrentClipInfo.CurrentAmmoInWeapon=(mx>0) and mx or 8
+                    end
+                    r.CurrentClipInfo.bChambered=true
+                end)
+                return r,wn
+            elseif obj(r) then
+                pcall(function() r:K2_DestroyActor() end)
+            end
+        end
+    end
+    return nil,nil
+end
 local function equip(b,bot,g,gm,pose)
     assert(myBody(bot),"missing NPC controller")
     local p=bot.pawn
-    local w=p.CurrentWeapon
-    if not kind(w,"/Script/HLL.ShooterWeapon") then
-        local inv=p.Inventory
-        local count=nitems(inv,128)
-        local index1=b.primary+1
-        assert(index1>=1 and index1<=32,"unknown primary slot")
-        if count>=index1 then w=inv[index1] end
-        if not kind(w,"/Script/HLL.ShooterWeapon") then
-            local cls=ref(b,"/Game/Blueprints/Weapons/WeapBP_V2/"..bot.rifle,true)
-            assert(obj(cls),"rifle class missing "..bot.rifle)
-            local r=assert(create(g,gm,cls,pose,p),"rifle creation failed")
-            bot.spawnedGun=r
-            assert(kind(r,"/Script/HLL.ShooterWeapon") and same(r:GetOwner(),p),"invalid NPC rifle")
-            finish(g,r,pose)
-            w=r
-            if not same(w.MyPawn,p) then
-                w.MyPawn=p
-                w:OnRep_MyPawn()
+    local fi,facOverridden=effectiveFactionInfo(b,bot.team,b.map)
+    local inv=p.Inventory
+    local count=nitems(inv,128)
+    local index1=b.primary+1
+    assert(index1>=1 and index1<=32,"unknown primary slot")
+
+    -- Zombie Mod: zombie team bots ONLY carry and equip their faction melee weapon (strip ALL firearms/grenades/AT!)
+    if isZombieTeam(b,bot.team) then
+        local meleeW=nil
+        local meleeKey=nil
+        for i=1,count do
+            local iw=inv[i]
+            if obj(iw) and kind(iw,"/Script/HLL.ShooterWeapon") then
+                local ik=extractWeaponKey(iw)
+                if Looks.isMeleeWeaponKey(ik) then
+                    meleeW=iw; meleeKey=ik; break
+                end
+            end
+        end
+        if not obj(meleeW) then
+            meleeW,meleeKey=spawnRoleWeaponForBot(b,bot,g,gm,pose,p,Looks.meleeWeaponCandidates(fi))
+        end
+        if obj(meleeW) then
+            local stripped=0
+            for i=1,count do
+                local iw=inv[i]
+                if obj(iw) and not same(iw,meleeW) then
+                    inv[i]=nil
+                    pcall(function() iw:SetActorHiddenInGame(true); iw:K2_DestroyActor() end)
+                    stripped=stripped+1
+                end
             end
             for n=count+1,index1-1 do inv[n]=nil end
-            inv[index1]=w
-            assert(same(inv[index1],w),"rifle not in primary slot")
+            inv[index1]=meleeW
+            if index1>count then count=index1 end
+            for i=1,count do
+                if i~=index1 and obj(inv[i]) and same(inv[i],meleeW) then inv[i]=nil end
+            end
+            bot.spawnedGun=meleeW
+            bot.rifle=meleeKey or "Weap_Feldspaten_GER_V2"
+            p:EquipSlot(b.primary,false,false)
+            if not obj(p.CurrentWeapon) or not same(p.CurrentWeapon,meleeW) then
+                p.CurrentWeapon=meleeW
+                p:OnRep_CurrentWeapon(nil)
+            end
+            pcall(weaponAudio,meleeW,"ai-zombie-"..tostring(bot.num or 0),true)
+            local zLogK="zombieEquipLog_"..tostring(bot.team)
+            if not b[zLogK] then
+                b[zLogK]=true
+                botFixLog(("[ZOMBIE-EQUIP] team=%d faction=%s melee=%s stripped=%d"):format(
+                    bot.team,tostring(fi.name),tostring(meleeKey),stripped))
+            end
+            return meleeW
         end
+    end
+
+    local w=p.CurrentWeapon
+    if not kind(w,"/Script/HLL.ShooterWeapon") and count>=index1 then
+        w=inv[index1]
+    end
+    local needReplace=false
+    local oldKey=""
+    if kind(w,"/Script/HLL.ShooterWeapon") then
+        oldKey=extractWeaponKey(w)
+        if facOverridden then
+            if Looks.isFactionWeapon(oldKey,fi.mask,bot.roleName,true) then
+                local logK="facNativeWeapLog_"..tostring(bot.team).."_"..tostring(fi.name)
+                if not b[logK] then
+                    b[logK]=true
+                    botFixLog(("CustomFaction native inventory verified team=%d faction=%s role=%s weapon=%s"):format(
+                        bot.team,tostring(fi.name),tostring(bot.roleName),oldKey))
+                end
+            else
+                needReplace=true
+            end
+        end
+    end
+    if not kind(w,"/Script/HLL.ShooterWeapon") or needReplace then
+        local cands={}
+        for _,wn in ipairs(Looks.roleWeaponCandidates(fi,bot.roleName) or {}) do cands[#cands+1]=wn end
+        if bot.rifle and bot.rifle~="" then cands[#cands+1]=bot.rifle end
+        local newW,newKey=spawnRoleWeaponForBot(b,bot,g,gm,pose,p,cands)
+        if obj(newW) then
+            local oldW=needReplace and w or nil
+            bot.spawnedGun=newW
+            bot.rifle=newKey or bot.rifle
+            for n=count+1,index1-1 do inv[n]=nil end
+            inv[index1]=newW
+            if index1>count then count=index1 end
+            assert(same(inv[index1],newW),"rifle not in primary slot")
+            p:EquipSlot(b.primary,false,false)
+            if not obj(p.CurrentWeapon) or not same(p.CurrentWeapon,newW) then
+                p.CurrentWeapon=newW
+                p:OnRep_CurrentWeapon(nil)
+            end
+            if obj(oldW) and not same(oldW,newW) then
+                for i=1,count do
+                    if obj(inv[i]) and same(inv[i],oldW) and i~=index1 then inv[i]=nil end
+                end
+                pcall(function() oldW:SetActorHiddenInGame(true); oldW:K2_DestroyActor() end)
+            end
+            if needReplace then
+                local repK="facRepWeapLog_"..tostring(bot.team).."_"..tostring(bot.roleName)
+                if not b[repK] then
+                    b[repK]=true
+                    botFixLog(("CustomFaction weapon replaced team=%d faction=%s role=%s old=%s -> new=%s"):format(
+                        bot.team,tostring(fi.name),tostring(bot.roleName),oldKey,tostring(newKey)))
+                end
+            end
+            w=newW
+        elseif not kind(w,"/Script/HLL.ShooterWeapon") then
+            error("rifle class missing "..tostring(bot.rifle))
+        end
+    elseif not obj(p.CurrentWeapon) then
         assert(same(w.MyPawn,p),"foreign weapon")
-        -- Only on the newly created AI. Do not change a human's equipment or clips.
         p:EquipSlot(b.primary,false,false)
         if not obj(p.CurrentWeapon) then
             p.CurrentWeapon=w
             p:OnRep_CurrentWeapon(nil)
+        end
+    end
+    -- When custom faction is active, scrub any wrong-faction secondary firearms/AT launchers from Inventory
+    -- and ensure AntiTank bots carry their target custom faction's rocket launcher on the same tick!
+    if facOverridden then
+        local freedAtSlot=nil
+        local hasTargetAt=false
+        local curCount=nitems(inv,32)
+        for i=1,curCount do
+            local iw=inv[i]
+            if i~=index1 and obj(iw) and kind(iw,"/Script/HLL.ShooterWeapon") then
+                local ik=extractWeaponKey(iw)
+                if Looks.isKnownFirearm(ik) then
+                    if Looks.isFactionWeapon(ik,fi.mask,bot.roleName,false) then
+                        if isRocketLauncherName(ik) then hasTargetAt=true end
+                    else
+                        if isRocketLauncherName(ik) or isAtRifleName(ik) then freedAtSlot=freedAtSlot or i end
+                        inv[i]=nil
+                        pcall(function() iw:SetActorHiddenInGame(true); iw:K2_DestroyActor() end)
+                    end
+                end
+            end
+        end
+        if bot.roleName=="AntiTank" and not hasTargetAt and not (b.opt and b.opt.ForbidAiAtWeapons==1) and (needReplace or freedAtSlot) then
+            local atW,atKey=spawnRoleWeaponForBot(b,bot,g,gm,pose,p,Looks.atLauncherCandidates(fi))
+            if obj(atW) then
+                local targetSlot=freedAtSlot
+                if not targetSlot then
+                    for s=index1+1,8 do
+                        if s>curCount or not obj(inv[s]) then targetSlot=s; break end
+                    end
+                end
+                if targetSlot then
+                    for pad=curCount+1,targetSlot-1 do inv[pad]=nil end
+                    inv[targetSlot]=atW
+                    pcall(weaponAudio,atW,"ai-at-"..bot.num,true)
+                    local atLogK="facAtRepLog_"..tostring(bot.team).."_"..tostring(fi.name)
+                    if not b[atLogK] then
+                        b[atLogK]=true
+                        botFixLog(("CustomFaction AT launcher equipped team=%d faction=%s slot=%d weapon=%s"):format(
+                            bot.team,tostring(fi.name),targetSlot-1,tostring(atKey)))
+                    end
+                else
+                    pcall(function() atW:K2_DestroyActor() end)
+                end
+            end
         end
     end
     w=p.CurrentWeapon
@@ -4001,7 +5894,8 @@ local function equip(b,bot,g,gm,pose)
     bot.weapon=w
     -- The controller usually equips the role's native weapon before the
     -- fallback rifle is considered. The two can have unrelated skeletons.
-    bot.weaponKey=short(w):match("^(Weap_.-)_C_%d+$") or short(w):match("^(Weap_.-)_C$") or bot.rifle
+    bot.weaponKey=extractWeaponKey(w)
+    if bot.weaponKey=="" then bot.weaponKey=bot.rifle end
     bot.braced=bot.weaponKey=="Weap_M1919_V2" or bot.weaponKey=="Weap_MG34_V2" or bot.weaponKey=="Weap_MG42_V2"
         or bot.weaponKey=="Weap_LewisGun" or bot.weaponKey=="Weap_DP-27"
     bot.gunIdentity=id(w)
@@ -4080,11 +5974,20 @@ local function birth(b,bot,x,g,gm,st,spot,now)
     assert(kind(p,"/Script/HLL.ShooterBot"),"not a ShooterBot")
     bot.pawn=p;bot.body=id(p)
     p.AutoPossessAI=0;p.AutoPossessPlayer=0;p.AutoReceiveInput=0
+    -- Keep pawn hidden across finish() + Possess() + Looks.apply() + equip() so ZERO frames ever render
+    -- with the map's old native faction uniform or weapon!
+    pcall(function()
+        p:SetActorHiddenInGame(true)
+        if obj(p.Mesh) then p.Mesh:SetHiddenInGame(true,false) end
+        if obj(p.HeadMesh) then p.HeadMesh:SetHiddenInGame(true,false) end
+        if obj(p.Helmet) then p.Helmet:SetHiddenInGame(true,false) end
+    end)
     bot.stage="uniform"
     if b.births<2 then note(bot.tag.." body initialized "..short(p)) end
     setupModel(b,bot,gm,x.active)
     bot.stage="finish"
     finish(g,p,spot.pose)
+    pcall(function() p:SetActorHiddenInGame(true) end)
     assert(usableActor(b,p) and usableActor(b,bot.ai),"invalid after finish")
     assert(not obj(p:GetController()) and controlled(bot) and not obj(bot.ai:K2_GetPawn()),"busy pawn")
     bot.stage="control"
@@ -4094,12 +5997,15 @@ local function birth(b,bot,x,g,gm,st,spot,now)
     local position=loc(p)
     assert(position and dist(position,spot.hq.at)<(spot.near and 17000 or 1050),"bad spawn placement")
     bot.stage="appearance"
-    showModel(bot)
-    -- Apply outfit only where Possess() reset a mesh (skips duplicate SetSkeletalMesh/SetStaticMesh when same() matches!)
+    -- Apply target custom faction uniform + helmet + head IMMEDIATELY after Possess() while STILL hidden!
     if bot.outfit then pcall(Looks.apply,p,bot.outfit,b,false,true,false) end
-    bot.checkDress=now+2.5+(bot.num%8)*.25
+    bot.checkDress=now+0.15+(bot.num%8)*.03
     bot.stage="rifle"
+    -- Validate / replace weapon against effective custom faction on the SAME tick while STILL hidden!
     equip(b,bot,g,gm,spot.pose)
+    -- Re-verify uniform/helmet/head if Possess/equip touched any component, then unhide atomically!
+    if bot.outfit then pcall(Looks.apply,p,bot.outfit,b,false,true,false) end
+    showModel(bot)
     bot.stage="blackboard"
     local ok,res=pcall(board,b,bot)
     if not ok or not res then
@@ -4157,13 +6063,8 @@ Posts=(function()
         if not pos or not normal or normal.Z<.84 or dist(p,pos)>8 or math.abs(pos.Z+99-p.Z)>65 then return end
         local part=resolve(hit.Component)
         local actor=resolve(hit.Actor) or (part and read(function()return part:GetOwner()end))
-        local name=(short(actor).."/"..short(part)):lower()
-        for _,k in ipairs({"water","river","ocean","lake","road","bridge","vehicle","truck","tank","roof","wire","fence","spawn","bot","player","tree","debris"}) do
-            if name:find(k,1,true) then return end
-        end
-        if name=="-/-" then return end
-        -- Reject submerged Utah Beach ocean seabed (dry Utah sand is -3350..-3550; ocean floor at X=89659 is -3917..-3965!)
-        if b.map and b.map:find("utahbeach",1,true) and pos.Z<-3720 then return end
+        local bad=isBadOrRoofSurface(b,s.pawn,pos,actor,part,false)
+        if bad then return end
         return pos
     end
     local function room(b,s,p,r)
@@ -4240,11 +6141,7 @@ Posts=(function()
         return p
     end
     local function prefix(b,s)
-        if s.team==1 then return "GER" end
-        local key=mapWeapon(2,b.map)
-        if key=="Weap_MosinNagant_9130_V2" then return "RU" end
-        if key=="Weap_LeeEnfieldNo4Mk1" or key=="Weap_SMLE_No1mk3" then return "COM" end
-        return "US"
+        return effectiveFactionInfo(b,s.team,b.map).prefix
     end
     local function destroy(r)
         if obj(r.actor) and id(r.actor)==r.key then read(function()r.actor:K2_DestroyActor()end) end
@@ -4254,8 +6151,8 @@ Posts=(function()
         local faction=prefix(b,s)
         if s.manual then
             local w=short(s.pawn.CurrentWeapon):upper()
-            if s.team==2 then
-                for _,army in ipairs({"US","RU","COM","CAN"}) do if w:find("_"..army.."_",1,true) then faction=army end end
+            for _,army in ipairs({"GER","US","RU","COM","CAN"}) do
+                if w:find("_"..army.."_",1,true) or w:find("_"..army.."$",1,false) then faction=army;break end
             end
         end
         local name=faction.."_"..typ
@@ -4352,6 +6249,12 @@ Posts=(function()
         zeroField(b,u,"SuppliesCost",0)
     end
     local function zeroConstructCosts(b,now)
+        -- When native HLLBotFix C++ hooks are active, C++ owns InstantFreeBuild CDO caching & live toggle-off restoration;
+        -- in Lua-only fallback mode, respect InstantFreeBuild==0 and restore cached costs cleanly.
+        if b.nativeFix or (b.opt and b.opt.InstantFreeBuild==0) then
+            if b.freeItems then restoreCosts(b) end
+            return
+        end
         if not obj(b.hero) then return end
         if now<(b.costAt or 0) then return end
         b.costAt=now+.24
@@ -4404,11 +6307,7 @@ Posts=(function()
         end
     end
     local function teamPrefix(b,team)
-        if team==1 then return "GER" end
-        local key=mapWeapon(2,b.map)
-        if key=="Weap_MosinNagant_9130_V2" then return "RU" end
-        if key=="Weap_LeeEnfieldNo4Mk1" or key=="Weap_SMLE_No1mk3" then return "COM" end
-        return "US"
+        return effectiveFactionInfo(b,team,b.map).prefix
     end
     -- Permanent System Offensive-style Default Garrisons across ALL modes (NEVER deleted on sector shift!):
     --   * For each active Attack Strongpoint: 2 flanking Attack GRs (East & West or North & South) inside own zone.
@@ -4424,49 +6323,74 @@ Posts=(function()
         if not pos or not normal or normal.Z<(minNormalZ or .84) then return end
         local part=resolve(hit.Component)
         local actor=resolve(hit.Actor) or (part and read(function()return part:GetOwner()end))
-        local name=(short(actor).."/"..short(part)):lower()
-        for _,k in ipairs({"water","river","ocean","lake","road","bridge","vehicle","truck","tank","roof","wire","fence","spawn","bot","player","tree","debris"}) do
-            if name:find(k,1,true) then return end
-        end
-        if name=="-/-" then return end
-        -- Reject submerged Utah Beach ocean seabed (dry Utah sand is -3350..-3550; ocean floor at X=89659 is -3917..-3965!)
-        if b.map and b.map:find("utahbeach",1,true) and pos.Z<-3720 then return end
-        return pos
+        local bad,whyBad=isBadOrRoofSurface(b,ctx,pos,actor,part,false)
+        if bad then return nil,whyBad end
+        return pos,short(actor)
     end
     local function sysRoom(b,ctx,p,r)
         local a=step(p,0,0,r+32)
         b.queries=b.queries+1
         return b.sys:CapsuleTraceSingle(ctx,a,step(a,0,0,82),r,r+3,b.traceChannel or 0,false,{},0,{},true,clearColor,clearColor,0)==false
     end
-    -- Playable map bounds from the sector grid (all sectors incl. HQ rows) minus a safety margin, so no
-    -- System GR is ever placed outside the playable area (out-of-bounds kill timer zone).
+    -- Playable map bounds from the sector grid (all non-HQ combat grid squares when >=3 exist, else all sectors + HQ bays)
+    -- minus a safety margin, so no System GR is ever placed outside the playable area (out-of-bounds kill timer zone).
     local function mapBounds(b)
         local st=b.state
         if b.bounds and b.boundsWorld==b.world then return b.bounds end
+        local inPlayXs,inPlayYs={},{}
         local xs,ys={},{}
+        local allXs,allYs={},{}
+        local metaW,metaH
         read(function()
+            local meta=st.CachedMapMeta
+            if obj(meta) then
+                local mw=meta:GetSectorWidth()
+                local mh=meta:GetSectorHeight()
+                if type(mw)=="number" and mw>10000 and mw<100000 then metaW=mw end
+                if type(mh)=="number" and mh>10000 and mh<100000 then metaH=mh end
+            end
             local a=st.m_sectors
+            local axHQ=st.AxisHQSectorIndex
+            local alHQ=st.AlliedHQSectorIndex
             for i=1,nitems(a,128) do
-                local xy=a[i].WorldLocation2D
-                if xy and type(xy.X)=="number" and type(xy.Y)=="number" then xs[#xs+1]=xy.X;ys[#ys+1]=xy.Y end
+                local s=a[i]
+                local xy=s.WorldLocation2D
+                if xy and type(xy.X)=="number" and type(xy.Y)=="number" and (math.abs(xy.X)>1 or math.abs(xy.Y)>1) then
+                    allXs[#allXs+1]=xy.X; allYs[#allYs+1]=xy.Y
+                    local k=s.SectorIndex
+                    if k~=axHQ and k~=alHQ then
+                        xs[#xs+1]=xy.X; ys[#ys+1]=xy.Y
+                        if s.bInPlay then
+                            inPlayXs[#inPlayXs+1]=xy.X; inPlayYs[#inPlayYs+1]=xy.Y
+                        end
+                    end
+                end
             end
         end)
+        if #inPlayXs>=3 then xs=inPlayXs; ys=inPlayYs
+        elseif #xs<3 then xs=allXs; ys=allYs end
         if #xs<2 then return nil end
-        local function span(list)
+        local function span(list,metaStep)
             table.sort(list)
-            local step
-            for i=2,#list do
-                local d=list[i]-list[i-1]
-                if d>1000 and (not step or d<step) then step=d end
+            local step=metaStep
+            if not step then
+                for i=2,#list do
+                    local d=list[i]-list[i-1]
+                    if d>=15000 and d<=60000 and (not step or d<step) then step=d end
+                end
             end
             return list[1],list[#list],(step or 39680)*0.5
         end
-        local x0,x1,hx=span(xs)
-        local y0,y1,hy=span(ys)
+        local x0,x1,hx=span(xs,metaW)
+        local y0,y1,hy=span(ys,metaH)
+        b.rawPlayBounds={minX=x0-hx,maxX=x1+hx,minY=y0-hy,maxY=y1+hy}
+        b.rawPlayBoundsWorld=b.world
         local m=3500
         b.bounds={minX=x0-hx+m,maxX=x1+hx-m,minY=y0-hy+m,maxY=y1+hy-m}
         b.boundsWorld=b.world
-        note(("map bounds X[%.0f,%.0f] Y[%.0f,%.0f]"):format(b.bounds.minX,b.bounds.maxX,b.bounds.minY,b.bounds.maxY))
+        note(("map bounds X[%.0f,%.0f] Y[%.0f,%.0f] (raw X[%.0f,%.0f] Y[%.0f,%.0f])"):format(
+            b.bounds.minX,b.bounds.maxX,b.bounds.minY,b.bounds.maxY,
+            b.rawPlayBounds.minX,b.rawPlayBounds.maxX,b.rawPlayBounds.minY,b.rawPlayBounds.maxY))
         return b.bounds
     end
     local function clampToMap(b,x,y)
@@ -4476,25 +6400,28 @@ Posts=(function()
         local ny=math.max(bb.minY,math.min(bb.maxY,y))
         return nx,ny,(nx~=x or ny~=y)
     end
-    local function sysSite(b,ctx,x,y,relaxed)
+    local function sysSite(b,ctx,x,y,relaxed,wideGap)
         local minNZ=relaxed and .72 or .84
         local roomR=relaxed and 102 or 142
-        local p=sysFloor(b,ctx,x,y,minNZ)
-        if not p then return nil,"floor" end
+        local p,surfName=sysFloor(b,ctx,x,y,minNZ)
+        if not p then return nil,(surfName=="water") and "water" or "floor" end
+        -- Guard center AND 5m 4-way halo (+-450cm N/S/E/W) against water / canal drop-offs!
+        if isPointOrHaloUnderwater(b,ctx,p,450) then return nil,"water" end
         if not sysRoom(b,ctx,p,roomR) then return nil,"room" end
-        -- Keep >=60m between Garrisons so the 2 closest Attack GRs sit tightly side-by-side without stacking;
-        -- allow closer placement (26m normal / 22m relaxed) to non-Garrison HQ BaseLineSectorSpawns on Sector 0!
+        -- Keep wide spacing between Attack/Rear GRs (110m/95m) so the frontline stretches cleanly across the map,
+        -- while keeping black-circle Defense GR spacing tight (60m/55m) and HQ BaseLineSectorSpawns at 26m/22m.
+        local grGap=wideGap and (relaxed and 9500 or 11000) or (relaxed and 5500 or 6000)
         local sp=b.state.RegisteredSpawns
         for i=1,nitems(sp,512) do
             local a=sp[i]
             local at=loc(a)
             if at then
                 local isGrSp=kind(a,"/Script/HLL.Garrison")
-                local minGap=isGrSp and (relaxed and 5500 or 6000) or (relaxed and 2200 or 2600)
+                local minGap=isGrSp and grGap or (relaxed and 2200 or 2600)
                 if dist(p,at)<minGap then return nil,"spacing" end
             end
         end
-        -- Check walkable exits around the garrison footprint
+        -- Check walkable exits around the garrison footprint (reject immediately if any cardinal exit lands in water!)
         local footDz=relaxed and 65 or 42
         local exitDz=relaxed and 85 or 60
         local exitR=relaxed and 36 or 44
@@ -4502,30 +6429,44 @@ Posts=(function()
         for i=0,3 do
             local ang=i*math.pi/2
             local dx,dy=math.cos(ang),math.sin(ang)
-            local f=sysFloor(b,ctx,p.X+dx*148,p.Y+dy*148,minNZ)
-            local e=f and math.abs(f.Z-p.Z)<=footDz and sysFloor(b,ctx,p.X+dx*320,p.Y+dy*320,minNZ)
+            local f,fWhy=sysFloor(b,ctx,p.X+dx*148,p.Y+dy*148,minNZ)
+            if fWhy=="water" then return nil,"water" end
+            local e,eWhy=nil,nil
+            if f and math.abs(f.Z-p.Z)<=footDz then
+                e,eWhy=sysFloor(b,ctx,p.X+dx*320,p.Y+dy*320,minNZ)
+                if eWhy=="water" then return nil,"water" end
+            end
             if e and math.abs(e.Z-p.Z)<=exitDz and sysRoom(b,ctx,e,exitR) then
                 exits=exits+1
             end
         end
         if exits<1 then return nil,"exit" end
-        -- Verify at least 4 walkable spawn-ring points (3 in Phase-2 relaxed) across 8 angles at 380..500cm
-        -- (|z-p.Z|<=115 normal / <=130 relaxed, nz>=0.70) so SystemGR never sits on a steep ridge/trench edge.
+        -- Check EVERY spawn-ring point (all 8 angles at 450..620cm) with isPointUnderwater so a GR NEVER sits
+        -- on a narrow submerged lip where bots spawn into water, AND require >= 4 dry walkable ring exits (3 relaxed)!
+        local vols=scanWaterVolumes(b)
+        local hasVols=(#vols>0)
         local ringN=8
         local needRing=relaxed and 3 or 4
         local ringDz=relaxed and 130 or 115
         local ringOk=0
         for i=0,ringN-1 do
             local ang=i*(math.pi*2/ringN)
-            local ringR=380+(i%3)*60
-            local rp=sysFloor(b,ctx,p.X+math.cos(ang)*ringR,p.Y+math.sin(ang)*ringR,.70)
+            local ringR=450+(i%3)*85
+            local rx,ry=p.X+math.cos(ang)*ringR,p.Y+math.sin(ang)*ringR
+            if isPointUnderwater(b,ctx,v3(rx,ry,p.Z),0,hasVols) then return nil,"water" end
+            local rp,rWhy=sysFloor(b,ctx,rx,ry,.70)
+            if rWhy=="water" then return nil,"water" end
+            if not rp and hasVols then
+                local overXY,vTopZ=pointOverWaterVolXY(vols,rx,ry,0)
+                if overXY and vTopZ and p.Z<=vTopZ+150 then return nil,"water" end
+            end
             if rp and math.abs(rp.Z-p.Z)<=ringDz and sysRoom(b,ctx,rp,exitR) then
                 ringOk=ringOk+1
-                if ringOk>=needRing then break end
             end
-            if ringOk+(ringN-1-i)<needRing then break end
         end
         if ringOk<needRing then return nil,"exit" end
+        p._surf=surfName
+        p._ringOk=ringOk
         return p,nil
     end
     local function hqCenter(bases,team)
@@ -4569,13 +6510,13 @@ Posts=(function()
             local v=isVertical and meta:GetSectorHeight() or meta:GetSectorWidth()
             return (type(v)=="number" and v>10000 and v<100000) and v or nil
         end)
-        if flankSign==2 then
-            -- Offensive Rear Defense GR (def_rear): 45-70m behind the defending strongpoint black circle
-            -- toward defender's own HQ, validated strictly inside defender's Blue Zone and playable map bounds.
+        if flankSign==2 or flankSign==21 or flankSign==-21 then
+            -- Rear / Angled-Rear-Flank Defense GR (def_rear / def_rear_l / def_rear_r) across BOTH Offensive & Warfare!
+            -- flankSign==2: straight behind strongpoint; flankSign==21/-21: wide +-95m angled rear flanks for large armies!
             local rim=math.max(2500,math.min(6000,target.rad or 3500))
             local frontBorderProj
             local st=b.state
-            if obj(st) and not st.bIgnoreSectors then
+            if obj(st) then
                 local tOrder=target.order
                 local byOrder={}
                 local a=st.m_sectors
@@ -4611,10 +6552,13 @@ Posts=(function()
                     else frontBorderProj=curCenter-(stripW or 39680)*0.5 end
                 end
             end
+            local rearDistCm=math.max(3000,math.min(30000,((b.opt and b.opt.DefRearGrDist) or 100)*100))
+            local isSideRear=(flankSign==21 or flankSign==-21)
+            local sideRearSign=(flankSign==-21) and -1 or 1
             local minFriendlyProj=frontBorderProj and math.max(tProj+1500,frontBorderProj+2000) or (tProj+1500)
-            local desiredProj=tProj+rim+5000 -- 50m behind black circle rim (primary search spans 50..70m)
+            local desiredProj=tProj+rim+(isSideRear and math.max(4500,rearDistCm*0.75) or rearDistCm)
             local anchorProj=desiredProj
-            local anchorCross=tCross
+            local anchorCross=tCross+(isSideRear and (sideRearSign*9500) or 0)
             local bb=mapBounds(b)
             if bb then
                 local sgn=(ax~=0) and ax or ay
@@ -4630,10 +6574,11 @@ Posts=(function()
                 if anchorProj<minFriendlyProj then anchorProj=math.min(projMax,minFriendlyProj) end
                 anchorCross=math.max(cMin,math.min(cMax,anchorCross))
                 -- If the rear map/HQ boundary forced anchorProj too close to the black circle, shift laterally inward
-                if anchorProj<tProj+rim+2500 then
+                if not isSideRear and anchorProj<tProj+rim+math.min(2500,rearDistCm*0.5) then
                     local midCross=(cMin+cMax)*0.5
                     local sideDir=(anchorCross<=midCross) and 1 or -1
-                    anchorCross=math.max(cMin,math.min(cMax,tCross+sideDir*(rim+4800)))
+                    local latShift=math.max(4800,math.min(rearDistCm,12000))
+                    anchorCross=math.max(cMin,math.min(cMax,tCross+sideDir*(rim+latShift)))
                 end
             elseif hqProj-2500>tProj+1500 then
                 anchorProj=math.min(anchorProj,hqProj-2500)
@@ -4644,7 +6589,7 @@ Posts=(function()
         -- Never place Attack GRs inside the red/neutral sector: always >= 18m strictly inside friendly Blue Zone.
         local borderProj,cntAdj
         local st=b.state
-        if obj(st) and not st.bIgnoreSectors then
+        if obj(st) then
             local tOrder=target.order
             local sumT,cntT,sumAdj=0,0,0
             local adjOrder=nil
@@ -4717,34 +6662,40 @@ Posts=(function()
             world=math.max(aMin,math.min(aMax,world))
             anchorProj=world*sgn
         end
-        -- East/West (vertical map) or North/South (horizontal map) of the DETECTED black circle, just outside its rim.
-        -- On Offensive Sector 0 (cntAdj==0), ensure >=126m anchor clearance (>=118m hard floor in probeSysGR).
-        local lateral=math.max(5000,math.min(9000,(target.rad or 3000)+3500))
-        local dLong=math.abs(anchorProj-tProj)
-        if isHqSector and math.sqrt(dLong*dLong+lateral*lateral)<12600 then
-            lateral=math.max(lateral,math.sqrt(math.max(0,12600*12600-dLong*dLong)))
+        -- Wide frontline spacing for Attack GRs:
+        --   * flankSign == +1 / -1 (atk1/atk2): 105..150m laterally -> 210..300m apart (breaks single-axis clumping!)
+        --   * flankSign == 3 (atk3 for large armies >=42 bots/team): centered +50m deeper behind border!
+        local isCenterAtk3=(flankSign==3)
+        if isCenterAtk3 then
+            anchorProj=anchorProj+5200
+            if anchorProj>hqProj-hqMargin then anchorProj=hqProj-hqMargin end
         end
-        local flankCross=tCross+flankSign*lateral
+        local lateral=isCenterAtk3 and 0 or math.max(10500,math.min(15000,(target.rad or 3000)+8500))
+        local dLong=math.abs(anchorProj-tProj)
+        if not isCenterAtk3 and isHqSector and math.sqrt(dLong*dLong+lateral*lateral)<13500 then
+            lateral=math.max(lateral,math.sqrt(math.max(0,13500*13500-dLong*dLong)))
+        end
+        local flankCross=tCross+(isCenterAtk3 and 0 or (flankSign*lateral))
         -- Keep inside the playable map: if this flank would leave the map, clamp it to the edge; if the edge is
         -- too close to the black circle (or <120m on Offensive Sector 0), put this GR on the inner side instead.
-        if bb then
+        if bb and not isCenterAtk3 then
             local cMin=(cx~=0) and bb.minX or bb.minY
             local cMax=(cx~=0) and bb.maxX or bb.maxY
             if flankCross<cMin or flankCross>cMax then
                 local clamped=math.max(cMin,math.min(cMax,flankCross))
                 local clampedLat=math.abs(clamped-tCross)
-                local okEdge=clampedLat>=(target.rad or 3000)+1500
+                local okEdge=clampedLat>=(target.rad or 3000)+2500
                 if okEdge and isHqSector and math.sqrt(dLong*dLong+clampedLat*clampedLat)<12000 then okEdge=false end
                 if okEdge then
                     flankCross=clamped
                 else
-                    flankCross=math.max(cMin,math.min(cMax,tCross-flankSign*(lateral+5500)))
+                    flankCross=math.max(cMin,math.min(cMax,tCross-flankSign*(lateral+6500)))
                 end
             end
         end
-        return v3(anchorProj*ax+flankCross*cx,anchorProj*ay+flankCross*cy,0),ax,ay,cx,cy,isHqSector and 11800 or nil
+        return v3(anchorProj*ax+flankCross*cx,anchorProj*ay+flankCross*cy,0),ax,ay,cx,cy,isHqSector and 11800 or nil,borderProj
     end
-    local function spawnSysGR(b,team,target,p,now,slotKey,slotTag,relaxed)
+    local function spawnSysGR(b,team,target,p,now,slotKey,slotTag,relaxed,extraLog,siteRes)
         local faction=teamPrefix(b,team)
         local name=faction.."_Garrison"
         local cls=ref(b,"/Game/Blueprints/Spawns/"..name,true)
@@ -4766,21 +6717,21 @@ Posts=(function()
             end
             return
         end
-        local isFlank=(slotTag=="atk_flank")
-        local r={actor=a,key=id(a),team=team,flag=target.key,tag=slotTag,goal=target.at,at=p,born=now,sys=true,flank=isFlank}
+        local isFlank=(slotTag=="atk_flank" or slotTag=="atk_flank_l" or slotTag=="atk_flank_r")
+        local r={actor=a,key=id(a),team=team,flag=target.key,tag=slotTag,goal=target.at,at=p,born=now,sys=true,flank=isFlank,waterRev=b.waterFileRev,waterCnt=(b.waterVolumes and #b.waterVolumes or 0)}
         local ok,err=pcall(function()
             assert(kind(a,"/Script/HLL.Garrison"),"unexpected system GR class")
             a.m_OwningTeam=team
             a.WaveIntervalSeconds=5.0
+            a.DamageFilterType=4 -- EHLLDamageFilterType::DFT_PrePlacedGarrison (manual dismantle ONLY!)
             if not isFlank then
-                a.DamageFilterType=4 -- EHLLDamageFilterType::DFT_PrePlacedGarrison (manual dismantle ONLY!)
                 pcall(function() a.bCanBeRemovedByCommander=false end)
             end
             finish(b.game,a,pose)
             a.m_OwningTeam=team
             a.WaveIntervalSeconds=5.0
+            a.DamageFilterType=4
             if not isFlank then
-                a.DamageFilterType=4
                 pcall(function() a.bCanBeRemovedByCommander=false end)
             end
             local at=loc(a)
@@ -4803,246 +6754,32 @@ Posts=(function()
         b.sysGRs[slotKey]=r
         local centerDist=dist(r.at,target.at)/100
         local rearInfo=""
-        if slotTag=="def_rear" then
+        if slotTag=="def_rear" or slotTag=="def_rear_l" or slotTag=="def_rear_r" then
             local rimM=math.max(25,math.min(60,(target.rad or 3500)/100))
             rearInfo=(" rearOfRim=%.0fm"):format(math.max(0,centerDist-rimM))
         end
+        local surfInfo=p._surf and (" surf="..tostring(p._surf)) or ""
         local relaxInfo=relaxed and " relaxed=true" or ""
+        local resInfo=""
+        if siteRes then
+            resInfo=(" inWater=%d navConn=%d waterBlk=%d"):format(
+                siteRes.inWater or 0,siteRes.navConnected or 0,siteRes.straightWaterBlocked or 0)
+        end
+        local extraStr=(type(extraLog)=="string" and extraLog~="") and extraLog or ""
         if isFlank then
             b.directorDue=0
-            botFixLog(("SystemGR [atk_flank] spawned team=%d (%s) flag=%s dist=%.0fm at=%.0f,%.0f,%.0f normalDismantleable=true%s"):format(
-                team,name,tostring(target.key),centerDist,r.at.X,r.at.Y,r.at.Z,relaxInfo))
+            botFixLog(("SystemGR [%s] spawned team=%d (%s) flag=%s dist=%.0fm at=%.0f,%.0f,%.0f%s%s%s normalDismantleable=true%s"):format(
+                slotTag,team,name,tostring(target.key),centerDist,r.at.X,r.at.Y,r.at.Z,surfInfo,resInfo,extraStr,relaxInfo))
         else
-            botFixLog(("SystemGR [%s] spawned team=%d (%s) flag=%s dist=%.0fm%s at=%.0f,%.0f,%.0f dft=4 permanent=true%s"):format(
-                slotTag,team,name,tostring(target.key),centerDist,rearInfo,r.at.X,r.at.Y,r.at.Z,relaxInfo))
+            botFixLog(("SystemGR [%s] spawned team=%d (%s) flag=%s dist=%.0fm%s at=%.0f,%.0f,%.0f%s%s%s dft=4 permanent=true%s"):format(
+                slotTag,team,name,tostring(target.key),centerDist,rearInfo,r.at.X,r.at.Y,r.at.Z,surfInfo,resInfo,extraStr,relaxInfo))
         end
         return true
     end
-    local function adoptExistingDefGR(b,team,target,slotKey,slotTag,maxDist,now)
-        local sp=liveObj(b,b.state) and read(function() return b.state.RegisteredSpawns end) or nil
-        if not sp then return false end
-        local claimed={}
-        for _,sr in pairs(b.sysGRs or {}) do
-            if sr and sr.key then claimed[sr.key]=true end
-        end
-        local bestA,bestK,bestAt,bestD
-        local nSp=read(function() return nitems(sp,512) end,0)
-        for i=1,nSp do
-            local a=read(function() return sp[i] end)
-            if liveObj(b,a) and kind(a,"/Script/HLL.Garrison") and read(function() return a.m_OwningTeam end,0)==team then
-                local k=id(a)
-                if k and not claimed[k] then
-                    local at=loc(a)
-                    if at then
-                        local d=dist(at,target.at)
-                        if d<=maxDist and (not bestD or d<bestD) then
-                            bestA=a;bestK=k;bestAt=at;bestD=d
-                        end
-                    end
-                end
-            end
-        end
-        if not bestA then return false end
-        read(function()
-            if bestA.WaveIntervalSeconds~=5.0 then bestA.WaveIntervalSeconds=5.0 end
-        end)
-        b.sysGRs[slotKey]={actor=bestA,key=bestK,team=team,flag=target.key,tag=slotTag,goal=target.at,at=bestAt,born=now,sys=true,adopted=true}
-        botFixLog(("SystemGR [%s] adopted native team=%d (%s) flag=%s dist=%.0fm at=%.0f,%.0f,%.0f dft=%s"):format(
-            slotTag,team,short(bestA),tostring(target.key),bestD/100,bestAt.X,bestAt.Y,bestAt.Z,
-            tostring(read(function() return bestA.DamageFilterType end,4))))
-        return true
-    end
-    local function ensureSysGR(b,ctx,bases,team,target,slotTag,flankSign,now)
-        if not target then return end
-        local slotKey=team..":"..tostring(target.key)..":"..slotTag
-        local r=b.sysGRs[slotKey]
-        if r then
-            if not r.dismantled then
-                if liveObj(b,r.actor) and id(r.actor)==r.key then
-                    read(function()
-                        if not r.adopted and r.actor.DamageFilterType~=4 then r.actor.DamageFilterType=4 end
-                        if r.actor.WaveIntervalSeconds~=5.0 then r.actor.WaveIntervalSeconds=5.0 end
-                    end)
-                else
-                    r.dismantled=true;r.actor=nil
-                    botFixLog(("SystemGR [%s] team=%d flag=%s manually dismantled"):format(slotTag,team,tostring(target.key)))
-                end
-            end
-            return
-        end
-        local isBlackCircle=(flankSign==0)
-        local isRearDef=(flankSign==2)
-        -- If vanilla Offensive mode already placed a friendly Default Garrison inside/on this strongpoint,
-        -- adopt it instead of failing the 60m spacing rule or respawning a duplicate GR after dismantle!
-        if isBlackCircle then
-            local adoptRad=math.max(5800,(target.rad or 3500)+1800)
-            if adoptExistingDefGR(b,team,target,slotKey,slotTag,adoptRad,now) then return end
-        end
-        if b.queries>=24 then return end
-        local anchor,ax,ay,cx,cy,minFriendlyProj=sysAnchor(b,bases,team,target,flankSign)
-        if not anchor then
-            b.sysNoAnchor=b.sysNoAnchor or {}
-            local na=b.sysNoAnchor[slotKey]
-            if not na then
-                b.sysNoAnchor[slotKey]={since=now,logged=false}
-            elseif not na.logged and (now-na.since)>=5.0 then
-                na.logged=true
-                botFixLog(("SystemGR FAIL [%s] team=%d flag=%s reason=no_anchor"):format(
-                    tostring(slotTag),team,tostring(target.key)))
-            end
-            return
-        end
-        local pr=b.sysProbe[slotKey]
-        if not pr then
-            pr={idx=0,sweeps=0,zoneFail=0,siteFail=0,floorFail=0,roomFail=0,spacingFail=0,exitFail=0,spawnFail=0,clamped=0,failLogged=false}
-            b.sysProbe[slotKey]=pr
-        end
-        local totalProbes=isBlackCircle and 96 or 48
-        local rearRim=isRearDef and math.max(2500,math.min(6000,target.rad or 3500)) or 0
-        local tProj=target.at.X*ax+target.at.Y*ay
-        for _=1,4 do
-            local idx=pr.idx
-            if isBlackCircle and idx==48 then
-                -- Before entering Phase-2 relaxed terrain placement, check if a nearby friendly Garrison (<=95m) blocked Phase-1 via spacing
-                if adoptExistingDefGR(b,team,target,slotKey,slotTag,9500,now) then return end
-            end
-            pr.idx=(idx+1)%totalProbes
-            local px,py
-            local relaxed=false
-            if isBlackCircle then
-                if idx<48 then
-                    -- Phase 1 (0..47): strict spiral strictly inside the Strongpoint black circle
-                    local maxR=math.max(1800,math.min(6000,(target.rad or 3000)*0.8))
-                    local ang=idx*2.39996323
-                    local rad=math.min(maxR,500+math.floor(idx/4)*350)
-                    px=target.at.X+math.cos(ang)*rad
-                    py=target.at.Y+math.sin(ang)*rad
-                else
-                    -- Phase 2 (48..95): relaxed terrain fallback expanding around HQ-biased rim (stays inside Blue Zone & map bounds)
-                    relaxed=true
-                    local j=idx-48
-                    local ang=j*2.39996323
-                    local rad=800+math.floor(j/3)*380
-                    px=target.at.X+ax*1400+math.cos(ang)*rad
-                    py=target.at.Y+ay*1400+math.sin(ang)*rad
-                end
-            elseif isRearDef then
-                -- Primary 25 probes: 50-70m behind black circle rim (depth 0..20m), lateral 0..+-28m
-                -- Fallback 23 probes: wider lateral +-40..70m and depth -5m..+45m, always inside Blue Zone & outside black circle
-                local depth,lat
-                if idx<25 then
-                    local row=math.floor(idx/5)
-                    local col=idx%5
-                    local latOffs={0,1400,-1400,2800,-2800}
-                    depth=row*500
-                    lat=latOffs[col+1]
-                else
-                    local j=idx-25
-                    local row=math.floor(j/6)
-                    local col=j%6
-                    local depOffs={-500,2500,3800,5000}
-                    local latOffs={4000,-4000,5600,-5600,7200,-7200}
-                    depth=depOffs[(row%4)+1]
-                    lat=latOffs[col+1]
-                end
-                px=anchor.X+ax*depth+cx*lat
-                py=anchor.Y+ay*depth+cy*lat
-            else
-                -- On Offensive Sector 0 (minFriendlyProj~=nil), probe INWARD (-ax) from the HQ/beach map edge so
-                -- probes never pile up on bb.maxX or into Utah Beach's ocean (still keeping >=118m from target.at)!
-                -- Enable relaxed Phase-2 terrain/spacing after the first 24 probes.
-                if idx>=24 then relaxed=true end
-                local row=math.floor(idx/6)
-                local depth=minFriendlyProj and (-row*1500) or (row*1400)
-                local latIdx=(idx%6)
-                local latSign=(latIdx%2==0) and 1 or -1
-                local latMag=math.floor((latIdx+1)/2)*1500
-                px=anchor.X+ax*depth+cx*(latSign*latMag)
-                py=anchor.Y+ay*depth+cy*(latSign*latMag)
-            end
-            local clamped
-            px,py,clamped=clampToMap(b,px,py)
-            if clamped then pr.clamped=(pr.clamped or 0)+1 end
-            local validZone=true
-            if isRearDef then
-                local pProj=px*ax+py*ay
-                if minFriendlyProj and pProj<minFriendlyProj then validZone=false end
-                if validZone and dist(v3(px,py,0),target.at)<rearRim+1500 then validZone=false end
-            elseif isBlackCircle and relaxed then
-                -- Keep Phase-2 relaxed [def] on defender's side (never push enemy-ward outside the black circle)
-                local pProj=px*ax+py*ay
-                local enemyLim=math.max(2200,(target.rad or 3000)*0.8)
-                if pProj<tProj-enemyLim then validZone=false end
-            elseif not isBlackCircle then
-                -- On Offensive Sector 0, keep both Attack GRs >=118m from target.at to avoid 100m Red-Zone lock
-                if minFriendlyProj and dist(v3(px,py,0),target.at)<minFriendlyProj then validZone=false end
-            end
-            local p,siteWhy
-            if validZone then p,siteWhy=sysSite(b,ctx,px,py,relaxed) end
-            if not validZone then
-                pr.zoneFail=(pr.zoneFail or 0)+1
-            elseif not p then
-                pr.siteFail=(pr.siteFail or 0)+1
-                if siteWhy=="floor" then pr.floorFail=(pr.floorFail or 0)+1
-                elseif siteWhy=="room" then pr.roomFail=(pr.roomFail or 0)+1
-                elseif siteWhy=="spacing" then pr.spacingFail=(pr.spacingFail or 0)+1
-                elseif siteWhy=="exit" then pr.exitFail=(pr.exitFail or 0)+1 end
-            elseif spawnSysGR(b,team,target,p,now,slotKey,slotTag,relaxed) then
-                break
-            else
-                pr.spawnFail=(pr.spawnFail or 0)+1
-            end
-            if pr.idx==0 then
-                pr.sweeps=(pr.sweeps or 0)+1
-                if not pr.failLogged then
-                    pr.failLogged=true
-                    botFixLog(("SystemGR FAIL [%s] team=%d flag=%s reason=probe%d_exhausted zone=%d site=%d(f=%d,r=%d,sp=%d,ex=%d) spawn=%d clamped=%d anchor=%.0f,%.0f"):format(
-                        tostring(slotTag),team,tostring(target.key),totalProbes,pr.zoneFail or 0,pr.siteFail or 0,
-                        pr.floorFail or 0,pr.roomFail or 0,pr.spacingFail or 0,pr.exitFail or 0,
-                        pr.spawnFail or 0,pr.clamped or 0,anchor.X,anchor.Y))
-                end
-            end
-            if b.queries>=28 then break end
-        end
-    end
-    local flankAngDegs={90,80,100,72,108,65,115}
-    local flankRadii={17500,16000,19000,15000,20000}
-    local flankReqPath
-    local function readFlankGrReq()
-        if not io or not io.open then return nil end
-        if not flankReqPath then
-            local d=findBotFixDir()
-            if d then flankReqPath=d.."flank_gr_req.txt" end
-        end
-        local f
-        if flankReqPath then
-            f=io.open(flankReqPath,"r")
-        else
-            for _,p in ipairs({"ue4ss/Mods/HLLBotFix/flank_gr_req.txt","Mods/HLLBotFix/flank_gr_req.txt",
-                "F:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/flank_gr_req.txt"}) do
-                f=io.open(p,"r")
-                if f then flankReqPath=p;break end
-            end
-        end
-        if not f then return nil end
-        local line=f:read("*l")
-        f:close()
-        if not line or line=="" then return nil end
-        line=line:gsub("^\239\187\191","")
-        local seqS,teamS,secS,signS,gxS,gyS,gzS,axS,ayS=line:match(
-            "^%s*(%d+)|(%d+)|([%+%-]?%d+)|([%+%-]?%d+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|\r\n]+)")
-        local seq,team,secKey,sign=tonumber(seqS),tonumber(teamS),tonumber(secS),tonumber(signS)
-        local gx,gy,gz,ax,ay=tonumber(gxS),tonumber(gyS),tonumber(gzS),tonumber(axS),tonumber(ayS)
-        if not seq or seq<1 or (team~=1 and team~=2) or not secKey or (sign~=-1 and sign~=1)
-            or not gx or not gy or not gz or not ax or not ay then
-            return nil
-        end
-        return {seq=seq,team=team,sectorKey=secKey,flankSign=sign,goal=v3(gx,gy,gz),appX=ax,appY=ay}
-    end
-    local function flankClearOfEnemy(b,team,px,py)
+    local function flankClearOfEnemy(b,team,px,py,minD)
         local cand=v3(px,py,0)
         local enemyTeam=3-team
-        local minD=11000 -- 110m Red-Zone Anti-Lock radius (HLL locks Red-Zone GR within 100m)
+        minD=minD or 11000 -- 110m Red-Zone Anti-Lock radius (relaxed to 75m when infiltration squad physically secured spot!)
         if b.humanSide==enemyTeam and b.here and dist(cand,b.here)<minD then return false,"human" end
         for _,q in ipairs(b.slots or {}) do
             if q.alive and q.team==enemyTeam and q.pos and dist(cand,q.pos)<minD then return false,"bot" end
@@ -5070,8 +6807,671 @@ Posts=(function()
         end
         return true,nil
     end
+    -- Resolve a verified DRY ground reference point inside a strongpoint (crucial for water-split sectors
+    -- like Canal Crossing where target.at itself sits in the canal water!).
+    local function resolveTargetDryGoal(b,ctx,target)
+        if not target or not target.at then return v3(0,0,0) end
+        b.targetDryGoal=b.targetDryGoal or {}
+        -- Prefer any already-placed dry [def]/[atk_cap] SystemGR inside this strongpoint
+        for t=1,2 do
+            for _,tag in ipairs({"def","atk_cap"}) do
+                local sr=b.sysGRs and b.sysGRs[t..":"..tostring(target.key)..":"..tag]
+                if sr and not sr.dismantled and sr.at and not isPointOrHaloUnderwater(b,ctx,sr.at,450) then
+                    b.targetDryGoal[target.key]=sr.at
+                    return sr.at
+                end
+            end
+        end
+        local cached=b.targetDryGoal[target.key]
+        if cached then return cached end
+        local p0=sysFloor(b,ctx,target.at.X,target.at.Y,.65)
+        if p0 and not isPointOrHaloUnderwater(b,ctx,p0,450) then
+            b.targetDryGoal[target.key]=p0
+            return p0
+        end
+        local vols=scanWaterVolumes(b)
+        local maxR=math.max(2400,math.min(6000,(target.rad or 3500)*0.95))
+        local bestP,bestScore=nil,-1e9
+        for i=1,24 do
+            if b.queries>=26 then break end
+            local ang=i*2.39996323
+            local rad=500+math.floor(i/3)*480
+            if rad>maxR then rad=maxR end
+            local px=target.at.X+math.cos(ang)*rad
+            local py=target.at.Y+math.sin(ang)*rad
+            local p=sysFloor(b,ctx,px,py,.68)
+            if p and not isPointOrHaloUnderwater(b,ctx,p,450) then
+                local wClear,nearTopZ=nearestWaterInfo(vols,p.X,p.Y)
+                local elev=nearTopZ and (p.Z-nearTopZ) or 200
+                local sc=elev*3.0+math.min(wClear or 0,3000)*0.4-rad*0.15
+                if sc>bestScore then bestScore=sc;bestP=p end
+            end
+        end
+        if bestP then
+            b.targetDryGoal[target.key]=bestP
+            return bestP
+        end
+        return v3(target.at.X,target.at.Y,target.at.Z or 0)
+    end
+    local function adoptExistingDefGR(b,team,target,slotKey,slotTag,maxDist,now)
+        local sp=liveObj(b,b.state) and read(function() return b.state.RegisteredSpawns end) or nil
+        if not sp then return false end
+        local claimed={}
+        for _,sr in pairs(b.sysGRs or {}) do
+            if sr and sr.key then claimed[sr.key]=true end
+        end
+        local bestA,bestK,bestAt,bestD
+        local nSp=read(function() return nitems(sp,512) end,0)
+        for i=1,nSp do
+            local a=read(function() return sp[i] end)
+            if liveObj(b,a) and kind(a,"/Script/HLL.Garrison") and read(function() return a.m_OwningTeam end,0)==team then
+                local k=id(a)
+                if k and not claimed[k] then
+                    local at=loc(a)
+                    if at and not isPointOrHaloUnderwater(b,b.gm,at,450) then
+                        local d=dist(at,target.at)
+                        if d<=maxDist and (not bestD or d<bestD) then
+                            bestA=a;bestK=k;bestAt=at;bestD=d
+                        end
+                    end
+                end
+            end
+        end
+        if not bestA then return false end
+        read(function()
+            if bestA.WaveIntervalSeconds~=5.0 then bestA.WaveIntervalSeconds=5.0 end
+        end)
+        b.sysGRs[slotKey]={actor=bestA,key=bestK,team=team,flag=target.key,tag=slotTag,goal=target.at,at=bestAt,born=now,sys=true,adopted=true}
+        botFixLog(("SystemGR [%s] adopted native team=%d (%s) flag=%s dist=%.0fm at=%.0f,%.0f,%.0f dft=%s"):format(
+            slotTag,team,short(bestA),tostring(target.key),bestD/100,bestAt.X,bestAt.Y,bestAt.Z,
+            tostring(read(function() return bestA.DamageFilterType end,4))))
+        return true
+    end
+    local crossRiverRedAnglesDeg={30,55,10,80,-15,110,140,-40,170,-145}
+    local crossRiverRedRadii={12500,14500,16500,18000,11800}
+    local function ensureSysGR(b,ctx,bases,team,target,slotTag,flankSign,now)
+        if not target then return end
+        local slotKey=team..":"..tostring(target.key)..":"..slotTag
+        local r=b.sysGRs[slotKey]
+        if r then
+            if not r.dismantled then
+                if liveObj(b,r.actor) and id(r.actor)==r.key then
+                    read(function()
+                        if not r.adopted and r.actor.DamageFilterType~=4 then r.actor.DamageFilterType=4 end
+                        if r.actor.WaveIntervalSeconds~=5.0 then r.actor.WaveIntervalSeconds=5.0 end
+                    end)
+                else
+                    r.dismantled=true;r.actor=nil
+                    botFixLog(("SystemGR [%s] team=%d flag=%s manually dismantled"):format(slotTag,team,tostring(target.key)))
+                end
+            end
+            return
+        end
+        local isBlackCircle=(flankSign==0)
+        local isRearDef=(flankSign==2 or flankSign==21 or flankSign==-21)
+        local isAttackGR=(not isBlackCircle and not isRearDef)
+        -- If vanilla Offensive mode already placed a dry friendly Default Garrison inside/on this strongpoint,
+        -- adopt it instead of failing the 60m spacing rule or respawning a duplicate GR after dismantle!
+        if isBlackCircle then
+            local adoptRad=math.max(5800,(target.rad or 3500)+1800)
+            if adoptExistingDefGR(b,team,target,slotKey,slotTag,adoptRad,now) then return end
+        end
+        local pr=b.sysProbe[slotKey]
+        -- Helper: finalize an approved candidate via spawnSysGR
+        local function finalizeCandidate(cand,res)
+            local okSpawn=spawnSysGR(b,team,target,cand.p,now,slotKey,slotTag,cand.relaxed,cand.extraLog,res)
+            if okSpawn then
+                local sr=b.sysGRs[slotKey]
+                if sr and cand.crossRiver then sr.crossRiver=true end
+                if sr and cand.midCorridor then sr.midCorridor=true end
+                if isBlackCircle then
+                    b.targetDryGoal=b.targetDryGoal or {}
+                    b.targetDryGoal[target.key]=cand.p
+                end
+                b.sysProbe[slotKey]=nil
+                return true
+            end
+            if pr then pr.spawnFail=(pr.spawnFail or 0)+1 end
+            return false
+        end
+        -- 1. If a candidate is already awaiting async C++ gr_site_req.txt confirmation, check its status FIRST!
+        if pr and pr.pendingCand then
+            local cand=pr.pendingCand
+            local ipcStatus,res=requestGrSiteCheck(b,ctx,slotKey,cand.p,cand.goal,now,cand.mode)
+            if ipcStatus=="pending" or ipcStatus=="busy" then return end
+            pr.pendingCand=nil
+            local ipc=getGrSiteIpc(b)
+            ipc.results[slotKey]=nil
+            local approved=true
+            if res.inWater==1 then
+                approved=false
+                pr.waterFail=(pr.waterFail or 0)+1
+            elseif isAttackGR then
+                local corrWater=corridorHasWaterVols(b,cand.p,cand.goal,8000)
+                if cand.mode=="blue" then
+                    if res.straightWaterBlocked==1 or (corrWater and res.fromCpp and res.navConnected==0) then
+                        approved=false
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                    end
+                elseif cand.mode=="cross_river_red" then
+                    if res.straightWaterBlocked==1 then
+                        approved=false
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                    elseif res.fromCpp and res.navConnected==0 and not cand.relaxed then
+                        if not pr.fallbackRedCand then
+                            pr.fallbackRedCand={p=cand.p,goal=cand.goal,relaxed=true,mode=cand.mode,extraLog=cand.extraLog,crossRiver=true,res=res}
+                        end
+                        approved=false
+                    end
+                elseif cand.mode=="mid_dry" then
+                    if res.straightWaterBlocked==1 then
+                        approved=false
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                    elseif corrWater and res.fromCpp and res.navConnected==0 and not cand.relaxed then
+                        if not pr.fallbackMidCand then
+                            pr.fallbackMidCand={p=cand.p,goal=cand.goal,relaxed=true,mode=cand.mode,extraLog=cand.extraLog,midCorridor=true,res=res}
+                        end
+                        approved=false
+                    end
+                elseif cand.mode=="mid_bridge" then
+                    if res.straightWaterBlocked==1 and not (res.fromCpp and res.navConnected==1) then
+                        approved=false
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                    end
+                end
+            elseif isRearDef and not cand.relaxed then
+                if res.straightWaterBlocked==1 then
+                    approved=false
+                    pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                end
+            end
+            if approved then
+                if finalizeCandidate(cand,res) then return end
+            end
+        end
+        if b.queries>=24 then return end
+        local anchor,ax,ay,cx,cy,minFriendlyProj,borderProj=sysAnchor(b,bases,team,target,flankSign)
+        if not anchor then
+            b.sysNoAnchor=b.sysNoAnchor or {}
+            local na=b.sysNoAnchor[slotKey]
+            if not na then
+                b.sysNoAnchor[slotKey]={since=now,logged=false}
+            elseif not na.logged and (now-na.since)>=5.0 then
+                na.logged=true
+                botFixLog(("SystemGR FAIL [%s] team=%d flag=%s reason=no_anchor"):format(
+                    tostring(slotTag),team,tostring(target.key)))
+            end
+            return
+        end
+        if not pr then
+            pr={
+                idx=0,sweeps=0,zoneFail=0,siteFail=0,floorFail=0,roomFail=0,spacingFail=0,exitFail=0,
+                waterFail=0,waterBlockFail=0,spawnFail=0,clamped=0,failLogged=false,
+                atkPhase=isAttackGR and "blue" or nil,blueTried=0,triedRed=false,triedMid=false
+            }
+            b.sysProbe[slotKey]=pr
+        end
+        -- Helper: queue candidate for async C++ gr_site_req.txt confirmation (returns true if queued/finished)
+        local function submitCandidate(p,goalPos,relaxed,mode,extraLog,flags)
+            local cand={
+                p=p,goal=goalPos,relaxed=relaxed,mode=mode,extraLog=extraLog,
+                crossRiver=flags and flags.crossRiver==true,
+                midCorridor=flags and flags.midCorridor==true
+            }
+            local ipcStatus,res=requestGrSiteCheck(b,ctx,slotKey,p,goalPos,now,mode)
+            if ipcStatus=="ready" and res then
+                local ipc=getGrSiteIpc(b)
+                ipc.results[slotKey]=nil
+                if res.inWater==1 then
+                    pr.waterFail=(pr.waterFail or 0)+1
+                    return false
+                end
+                if isAttackGR then
+                    local corrWater=corridorHasWaterVols(b,p,goalPos,8000)
+                    if mode=="blue" and (res.straightWaterBlocked==1 or (corrWater and res.fromCpp and res.navConnected==0)) then
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                        return false
+                    elseif mode=="cross_river_red" and res.straightWaterBlocked==1 then
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                        return false
+                    elseif mode=="mid_dry" and res.straightWaterBlocked==1 then
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                        return false
+                    elseif mode=="mid_bridge" and res.straightWaterBlocked==1 and not (res.fromCpp and res.navConnected==1) then
+                        pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                        return false
+                    end
+                end
+                return finalizeCandidate(cand,res)
+            end
+            pr.pendingCand=cand
+            return true
+        end
+        local rearRim=isRearDef and math.max(2500,math.min(6000,target.rad or 3500)) or 0
+        local tProj=target.at.X*ax+target.at.Y*ay
+        local tCross=target.at.X*cx+target.at.Y*cy
+        local goalDry=isBlackCircle and target.at or resolveTargetDryGoal(b,ctx,target)
+        -- 2. BLACK-CIRCLE DEFENSE GR IN WATER-SPLIT STRONGPOINTS (e.g. Canal Crossing!):
+        --    Collect & score dry candidates inside the black circle preferring higher elevation above
+        --    nearby water (topZ + 80cm) and wide dry clearance away from canal edges!
+        if isBlackCircle and isWaterSplitArea(b,target.at.X,target.at.Y,target.rad) then
+            pr.scorePhase=pr.scorePhase or 1
+            pr.scoredCands=pr.scoredCands or {}
+            if pr.scoreReady then
+                if #pr.scoredCands>0 then
+                    local best=table.remove(pr.scoredCands,1)
+                    local extra=(" dryEmbankment=%+.0fcm waterClear=%.0fm ring=%d/8"):format(
+                        best.elevAbove or 0,(best.wClear or 0)/100,best.p._ringOk or 4)
+                    submitCandidate(best.p,best.p,best.relaxed,"def_dry",extra,nil)
+                    return
+                else
+                    pr.scoreReady=false
+                    if pr.scorePhase==1 then
+                        if adoptExistingDefGR(b,team,target,slotKey,slotTag,9500,now) then return end
+                        pr.scorePhase=2;pr.idx=0
+                    else
+                        pr.scorePhase=1;pr.idx=0;pr.sweeps=(pr.sweeps or 0)+1
+                        if not pr.failLogged then
+                            pr.failLogged=true
+                            botFixLog(("SystemGR FAIL [%s] team=%d flag=%s reason=water_split_def_exhausted water=%d site=%d spawn=%d"):format(
+                                tostring(slotTag),team,tostring(target.key),pr.waterFail or 0,pr.siteFail or 0,pr.spawnFail or 0))
+                        end
+                        return
+                    end
+                end
+            end
+            local vols=scanWaterVolumes(b)
+            local phaseProbes=36
+            local relaxed=(pr.scorePhase==2)
+            for _=1,4 do
+                local idx=pr.idx
+                pr.idx=idx+1
+                local px,py
+                if not relaxed then
+                    local maxR=math.max(1800,math.min(6000,(target.rad or 3000)*0.90))
+                    local ang=idx*2.39996323
+                    local rad=math.min(maxR,400+math.floor(idx/3)*380)
+                    px=target.at.X+math.cos(ang)*rad
+                    py=target.at.Y+math.sin(ang)*rad
+                else
+                    local ang=idx*2.39996323
+                    local rad=700+math.floor(idx/3)*460
+                    px=target.at.X+ax*1200+math.cos(ang)*rad
+                    py=target.at.Y+ay*1200+math.sin(ang)*rad
+                end
+                local clamped
+                px,py,clamped=clampToMap(b,px,py)
+                if clamped then pr.clamped=(pr.clamped or 0)+1 end
+                local validZone=true
+                if relaxed then
+                    local pProj=px*ax+py*ay
+                    local enemyLim=math.max(2200,(target.rad or 3000)*0.85)
+                    if pProj<tProj-enemyLim then validZone=false end
+                end
+                if validZone then
+                    local p,siteWhy=sysSite(b,ctx,px,py,relaxed,false)
+                    if p then
+                        local wClear,nearTopZ=nearestWaterInfo(vols,p.X,p.Y)
+                        local elevAbove=nearTopZ and (p.Z-nearTopZ) or 200
+                        local dC=dist(p,target.at)
+                        local sc=(elevAbove>=80 and 1200 or -1500)
+                            +math.min(math.max(elevAbove,-100),450)*3.0
+                            +math.min(wClear or 0,4000)*0.45
+                            +(p._ringOk or 4)*150
+                            +(dC<=(target.rad or 3000)*0.85 and 600 or -(dC-(target.rad or 3000)*0.85)*0.35)
+                            +((p._surf and tostring(p._surf):lower():find("landscape",1,true)) and 200 or 0)
+                        pr.scoredCands[#pr.scoredCands+1]={p=p,score=sc,elevAbove=elevAbove,wClear=wClear,relaxed=relaxed}
+                    else
+                        pr.siteFail=(pr.siteFail or 0)+1
+                        if siteWhy=="water" then pr.waterFail=(pr.waterFail or 0)+1
+                        elseif siteWhy=="floor" then pr.floorFail=(pr.floorFail or 0)+1
+                        elseif siteWhy=="room" then pr.roomFail=(pr.roomFail or 0)+1
+                        elseif siteWhy=="spacing" then pr.spacingFail=(pr.spacingFail or 0)+1
+                        elseif siteWhy=="exit" then pr.exitFail=(pr.exitFail or 0)+1 end
+                    end
+                else
+                    pr.zoneFail=(pr.zoneFail or 0)+1
+                end
+                if pr.idx>=phaseProbes or #pr.scoredCands>=8 then
+                    table.sort(pr.scoredCands,function(u,v) return u.score>v.score end)
+                    pr.scoreReady=true
+                    if #pr.scoredCands>0 then
+                        local best=table.remove(pr.scoredCands,1)
+                        local extra=(" dryEmbankment=%+.0fcm waterClear=%.0fm ring=%d/8"):format(
+                            best.elevAbove or 0,(best.wClear or 0)/100,best.p._ringOk or 4)
+                        submitCandidate(best.p,best.p,best.relaxed,"def_dry",extra,nil)
+                    end
+                    return
+                end
+                if b.queries>=28 then break end
+            end
+            return
+        end
+        -- 3. UNIVERSAL CROSS-RIVER SMART ATTACK GR PLACEMENT (atk1 / atk2 / atk3)
+        if isAttackGR then
+            local function siblingHasCrossRiver()
+                for _,oTag in ipairs({"atk1","atk2","atk3"}) do
+                    if oTag~=slotTag then
+                        local oKey=team..":"..tostring(target.key)..":"..oTag
+                        local oGR=b.sysGRs and b.sysGRs[oKey]
+                        local oPr=b.sysProbe and b.sysProbe[oKey]
+                        if (oGR and oGR.crossRiver) or (oPr and oPr.atkPhase=="cross_river_red") then
+                            return true
+                        end
+                    end
+                end
+                return false
+            end
+            local function enterCrossRiverRed()
+                pr.atkPhase="cross_river_red";pr.idx=0;pr.triedRed=true
+                botFixLog(("SystemGR [%s] cross-river red-zone mode team=%d flag=%s reason=water_blocked (water=%d segBlk=%d)"):format(
+                    tostring(slotTag),team,tostring(target.key),pr.waterFail or 0,pr.waterBlockFail or 0))
+            end
+            local function enterMidCorridor()
+                pr.atkPhase="mid_corridor";pr.idx=0;pr.triedMid=true
+                botFixLog(("SystemGR [%s] mid-lane bridge-corridor mode team=%d flag=%s reason=water_blocked (water=%d segBlk=%d)"):format(
+                    tostring(slotTag),team,tostring(target.key),pr.waterFail or 0,pr.waterBlockFail or 0))
+            end
+            for _=1,4 do
+                local phase=pr.atkPhase or "blue"
+                if phase=="blue" or phase=="blue_fallback" then
+                    local idx=pr.idx
+                    local totalP=48
+                    pr.idx=(idx+1)%totalP
+                    pr.blueTried=(pr.blueTried or 0)+1
+                    local relaxed=(idx>=24) or (phase=="blue_fallback")
+                    local row=math.floor(idx/6)
+                    local depth=minFriendlyProj and (-row*1500) or (row*1400)
+                    local latIdx=(idx%6)
+                    local latSign=(latIdx%2==0) and 1 or -1
+                    local latMag=math.floor((latIdx+1)/2)*1500
+                    local px=anchor.X+ax*depth+cx*(latSign*latMag)
+                    local py=anchor.Y+ay*depth+cy*(latSign*latMag)
+                    local clamped
+                    px,py,clamped=clampToMap(b,px,py)
+                    if clamped then pr.clamped=(pr.clamped or 0)+1 end
+                    local validZone=true
+                    if minFriendlyProj and dist(v3(px,py,0),target.at)<minFriendlyProj then validZone=false end
+                    if not validZone then
+                        pr.zoneFail=(pr.zoneFail or 0)+1
+                    else
+                        local p,siteWhy=sysSite(b,ctx,px,py,relaxed,true)
+                        if not p then
+                            pr.siteFail=(pr.siteFail or 0)+1
+                            if siteWhy=="water" then pr.waterFail=(pr.waterFail or 0)+1
+                            elseif siteWhy=="floor" then pr.floorFail=(pr.floorFail or 0)+1
+                            elseif siteWhy=="room" then pr.roomFail=(pr.roomFail or 0)+1
+                            elseif siteWhy=="spacing" then pr.spacingFail=(pr.spacingFail or 0)+1
+                            elseif siteWhy=="exit" then pr.exitFail=(pr.exitFail or 0)+1 end
+                        elseif phase=="blue" and isSegmentWaterBlockedLua(b,ctx,p,goalDry) then
+                            pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                        else
+                            if submitCandidate(p,goalDry,relaxed,phase=="blue" and "blue" or "blue_fallback",nil,nil) then
+                                return
+                            end
+                        end
+                    end
+                    -- Trigger Cross-River Red-Zone / Mid-Lane Bridge-Corridor ONLY when blue-zone probes hit water/river blocks!
+                    if phase=="blue" and pr.blueTried>=16 and ((pr.waterBlockFail or 0)+(pr.waterFail or 0))>=4 then
+                        if slotTag=="atk3" or siblingHasCrossRiver() then
+                            enterMidCorridor()
+                        else
+                            enterCrossRiverRed()
+                        end
+                        return
+                    end
+                    if pr.idx==0 then
+                        if phase=="blue" and ((pr.waterBlockFail or 0)+(pr.waterFail or 0))>0 then
+                            if slotTag=="atk3" or siblingHasCrossRiver() then enterMidCorridor() else enterCrossRiverRed() end
+                            return
+                        end
+                        pr.sweeps=(pr.sweeps or 0)+1
+                        if not pr.failLogged then
+                            pr.failLogged=true
+                            botFixLog(("SystemGR FAIL [%s] team=%d flag=%s reason=probe%d_exhausted zone=%d site=%d(w=%d,wb=%d,f=%d,r=%d,sp=%d,ex=%d) spawn=%d clamped=%d anchor=%.0f,%.0f"):format(
+                                tostring(slotTag),team,tostring(target.key),totalP,pr.zoneFail or 0,pr.siteFail or 0,
+                                pr.waterFail or 0,pr.waterBlockFail or 0,pr.floorFail or 0,pr.roomFail or 0,pr.spacingFail or 0,pr.exitFail or 0,
+                                pr.spawnFail or 0,pr.clamped or 0,anchor.X,anchor.Y))
+                        end
+                    end
+                elseif phase=="cross_river_red" then
+                    local nAng=#crossRiverRedAnglesDeg
+                    local nRad=#crossRiverRedRadii
+                    local totalRed=nAng*nRad
+                    if pr.idx>=totalRed then
+                        if pr.fallbackRedCand then
+                            local fb=pr.fallbackRedCand;pr.fallbackRedCand=nil
+                            if finalizeCandidate(fb,fb.res) then return end
+                        end
+                        if not pr.triedMid then enterMidCorridor()
+                        else pr.atkPhase="blue_fallback";pr.idx=0 end
+                        return
+                    end
+                    local idx=pr.idx
+                    pr.idx=idx+1
+                    local relaxed=(idx>=math.floor(totalRed/2))
+                    local radIdx=math.floor(idx/nAng)+1
+                    local angIdx=(idx%nAng)+1
+                    local rCm=crossRiverRedRadii[radIdx] or 14500
+                    local angRad=math.rad(crossRiverRedAnglesDeg[angIdx] or 30)
+                    local sideSign=(flankSign==-1) and -1 or 1
+                    -- Basis: lat = flank side (sideSign*c), fwd = across river into Red Zone (-a)
+                    local dirX=math.cos(angRad)*(sideSign*cx)+math.sin(angRad)*(-ax)
+                    local dirY=math.cos(angRad)*(sideSign*cy)+math.sin(angRad)*(-ay)
+                    local px,py,clamped=clampToMap(b,goalDry.X+dirX*rCm,goalDry.Y+dirY*rCm)
+                    local cand2d=v3(px,py,0)
+                    local dTarget=dist(cand2d,target.at)
+                    local dGoal=dist(cand2d,goalDry)
+                    -- Strictly 115m..190m from strongpoint AND outside 100m enemy lock radius (108m safety margin)!
+                    if dTarget<11500 or dTarget>19500 or dGoal<11200 then
+                        pr.zoneFail=(pr.zoneFail or 0)+1
+                    elseif not flankClearOfEnemy(b,team,px,py,10800) then
+                        pr.zoneFail=(pr.zoneFail or 0)+1
+                    else
+                        local p,siteWhy=sysSite(b,ctx,px,py,relaxed,true)
+                        if not p then
+                            pr.siteFail=(pr.siteFail or 0)+1
+                            if siteWhy=="water" then pr.waterFail=(pr.waterFail or 0)+1 end
+                        elseif isSegmentWaterBlockedLua(b,ctx,p,goalDry) then
+                            pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                        else
+                            if submitCandidate(p,goalDry,relaxed,"cross_river_red"," crossRiverRedZone=true",{crossRiver=true}) then
+                                return
+                            end
+                        end
+                    end
+                elseif phase=="mid_corridor" then
+                    local sideSign=(flankSign==-1) and -1 or 1
+                    local lats={0,sideSign*4500,-sideSign*4500,sideSign*9000,sideSign*13500,-sideSign*9000,
+                        sideSign*18000,-sideSign*13500,sideSign*22500,-sideSign*18000,sideSign*27000,-sideSign*22500}
+                    local depths={0,2600,5200}
+                    local nLat=#lats
+                    local totalMid=nLat*#depths
+                    if pr.idx>=totalMid then
+                        if pr.fallbackMidCand then
+                            local fb=pr.fallbackMidCand;pr.fallbackMidCand=nil
+                            if finalizeCandidate(fb,fb.res) then return end
+                        end
+                        if not pr.triedRed then enterCrossRiverRed()
+                        else pr.atkPhase="blue_fallback";pr.idx=0 end
+                        return
+                    end
+                    local idx=pr.idx
+                    pr.idx=idx+1
+                    local relaxed=(idx>=math.floor(totalMid/2))
+                    local depIdx=math.floor(idx/nLat)+1
+                    local latIdx=(idx%nLat)+1
+                    local baseProj=(borderProj or (tProj+18000))+2200
+                    local depth=depths[depIdx] or 0
+                    local lat=lats[latIdx] or 0
+                    local pProj=baseProj+(minFriendlyProj and (-depth) or depth)
+                    local pCross=tCross+lat
+                    local px,py=clampToMap(b,pProj*ax+pCross*cx,pProj*ay+pCross*cy)
+                    local validZone=true
+                    if minFriendlyProj and dist(v3(px,py,0),target.at)<minFriendlyProj then validZone=false end
+                    if not validZone then
+                        pr.zoneFail=(pr.zoneFail or 0)+1
+                    else
+                        local p,siteWhy=sysSite(b,ctx,px,py,relaxed,true)
+                        if not p then
+                            pr.siteFail=(pr.siteFail or 0)+1
+                            if siteWhy=="water" then pr.waterFail=(pr.waterFail or 0)+1 end
+                        else
+                            local luaBlk=isSegmentWaterBlockedLua(b,ctx,p,goalDry)
+                            if not luaBlk then
+                                if submitCandidate(p,goalDry,relaxed,"mid_dry"," midLaneCorridor=true",{midCorridor=true}) then
+                                    return
+                                end
+                            elseif relaxed then
+                                -- In Phase-2 relaxed bridge-corridor pass, query C++ NavMesh connectivity to accept true bridge approaches!
+                                if submitCandidate(p,goalDry,true,"mid_bridge"," midLaneBridge=true",{midCorridor=true}) then
+                                    return
+                                end
+                            else
+                                pr.waterBlockFail=(pr.waterBlockFail or 0)+1
+                            end
+                        end
+                    end
+                end
+                if b.queries>=28 then break end
+            end
+            return
+        end
+        -- 4. STANDARD NON-WATER-SPLIT DEFENSE GR (def / atk_cap) & REAR DEFENSE GR (def_rear / def_rear_l / def_rear_r)
+        local totalProbes=isBlackCircle and 96 or 48
+        for _=1,4 do
+            local idx=pr.idx
+            if isBlackCircle and idx==48 then
+                -- Before entering Phase-2 relaxed terrain placement, check if a dry nearby friendly Garrison (<=95m) blocked Phase-1 via spacing
+                if adoptExistingDefGR(b,team,target,slotKey,slotTag,9500,now) then return end
+            end
+            pr.idx=(idx+1)%totalProbes
+            local px,py
+            local relaxed=false
+            if isBlackCircle then
+                if idx<48 then
+                    -- Phase 1 (0..47): strict spiral strictly inside the Strongpoint black circle
+                    local maxR=math.max(1800,math.min(6000,(target.rad or 3000)*0.8))
+                    local ang=idx*2.39996323
+                    local rad=math.min(maxR,500+math.floor(idx/4)*350)
+                    px=target.at.X+math.cos(ang)*rad
+                    py=target.at.Y+math.sin(ang)*rad
+                else
+                    -- Phase 2 (48..95): relaxed terrain fallback expanding around HQ-biased rim (stays inside Blue Zone & map bounds)
+                    relaxed=true
+                    local j=idx-48
+                    local ang=j*2.39996323
+                    local rad=800+math.floor(j/3)*380
+                    px=target.at.X+ax*1400+math.cos(ang)*rad
+                    py=target.at.Y+ay*1400+math.sin(ang)*rad
+                end
+            else
+                -- Rear defense GR (def_rear / def_rear_l / def_rear_r):
+                -- Primary 25 probes: 50-70m behind black circle rim (depth 0..20m), lateral 0..+-28m
+                -- Fallback 23 probes: wider lateral +-40..70m and depth -5m..+45m, always inside Blue Zone & outside black circle
+                if idx>=25 then relaxed=true end
+                local depth,lat
+                if idx<25 then
+                    local row=math.floor(idx/5)
+                    local col=idx%5
+                    local latOffs={0,1400,-1400,2800,-2800}
+                    depth=row*500
+                    lat=latOffs[col+1]
+                else
+                    local j=idx-25
+                    local row=math.floor(j/6)
+                    local col=j%6
+                    local depOffs={-500,2500,3800,5000}
+                    local latOffs={4000,-4000,5600,-5600,7200,-7200}
+                    depth=depOffs[(row%4)+1]
+                    lat=latOffs[col+1]
+                end
+                px=anchor.X+ax*depth+cx*lat
+                py=anchor.Y+ay*depth+cy*lat
+            end
+            local clamped
+            px,py,clamped=clampToMap(b,px,py)
+            if clamped then pr.clamped=(pr.clamped or 0)+1 end
+            local validZone=true
+            if isRearDef then
+                local pProj=px*ax+py*ay
+                if minFriendlyProj and pProj<minFriendlyProj then validZone=false end
+                if validZone and dist(v3(px,py,0),target.at)<rearRim+1500 then validZone=false end
+            elseif isBlackCircle and relaxed then
+                -- Keep Phase-2 relaxed [def] on defender's side (never push enemy-ward outside the black circle)
+                local pProj=px*ax+py*ay
+                local enemyLim=math.max(2200,(target.rad or 3000)*0.8)
+                if pProj<tProj-enemyLim then validZone=false end
+            end
+            local p,siteWhy
+            if validZone then p,siteWhy=sysSite(b,ctx,px,py,relaxed,not isBlackCircle) end
+            if not validZone then
+                pr.zoneFail=(pr.zoneFail or 0)+1
+            elseif not p then
+                pr.siteFail=(pr.siteFail or 0)+1
+                if siteWhy=="water" then pr.waterFail=(pr.waterFail or 0)+1
+                elseif siteWhy=="floor" then pr.floorFail=(pr.floorFail or 0)+1
+                elseif siteWhy=="room" then pr.roomFail=(pr.roomFail or 0)+1
+                elseif siteWhy=="spacing" then pr.spacingFail=(pr.spacingFail or 0)+1
+                elseif siteWhy=="exit" then pr.exitFail=(pr.exitFail or 0)+1 end
+            elseif submitCandidate(p,isBlackCircle and p or goalDry,relaxed,isBlackCircle and "def" or "def_rear",nil,nil) then
+                return
+            end
+            if pr.idx==0 then
+                pr.sweeps=(pr.sweeps or 0)+1
+                if not pr.failLogged then
+                    pr.failLogged=true
+                    botFixLog(("SystemGR FAIL [%s] team=%d flag=%s reason=probe%d_exhausted zone=%d site=%d(w=%d,f=%d,r=%d,sp=%d,ex=%d) spawn=%d clamped=%d anchor=%.0f,%.0f"):format(
+                        tostring(slotTag),team,tostring(target.key),totalProbes,pr.zoneFail or 0,pr.siteFail or 0,
+                        pr.waterFail or 0,pr.floorFail or 0,pr.roomFail or 0,pr.spacingFail or 0,pr.exitFail or 0,
+                        pr.spawnFail or 0,pr.clamped or 0,anchor.X,anchor.Y))
+                end
+            end
+            if b.queries>=28 then break end
+        end
+    end
+    local flankAngDegs={90,80,100,72,108,65,115}
+    local flankRadii={17500,16000,19000,15000,20000}
+    local flankReqPath
+    local function readFlankGrReq()
+        if not io or not io.open then return nil end
+        if not flankReqPath then
+            local d=findBotFixDir()
+            if d then flankReqPath=d.."flank_gr_req.txt" end
+        end
+        local f
+        if flankReqPath then
+            f=io.open(flankReqPath,"r")
+        else
+            for _,p in ipairs(botFixFileCandidates("flank_gr_req.txt")) do
+                f=io.open(p,"r")
+                if f then flankReqPath=p;break end
+            end
+        end
+        if not f then return nil end
+        local line=f:read("*l")
+        f:close()
+        if not line or line=="" then return nil end
+        line=line:gsub("^\239\187\191","")
+        local parts={}
+        for tok in (line.."|"):gmatch("([^|\r\n]*)|") do parts[#parts+1]=tok end
+        local seq,team,secKey,sign=tonumber(parts[1]),tonumber(parts[2]),tonumber(parts[3]),tonumber(parts[4])
+        local gx,gy,gz,ax,ay=tonumber(parts[5]),tonumber(parts[6]),tonumber(parts[7]),tonumber(parts[8]),tonumber(parts[9])
+        if not seq or seq<1 or (team~=1 and team~=2) or not secKey or (sign~=-1 and sign~=1)
+            or not gx or not gy or not gz or not ax or not ay then
+            return nil
+        end
+        local mode=parts[10]
+        local customPos
+        if mode=="infil" then
+            local ix,iy,iz=tonumber(parts[11]),tonumber(parts[12]),tonumber(parts[13])
+            if ix and iy and iz then customPos=v3(ix,iy,iz) end
+        end
+        return {seq=seq,team=team,sectorKey=secKey,flankSign=sign,goal=v3(gx,gy,gz),appX=ax,appY=ay,mode=mode,customPos=customPos}
+    end
     local function tickFlankGR(b,ctx,isOff,atkByTeam,now)
-        if not b.opt or b.opt.OffFlankGR~=1 or not isOff then
+        -- Supports BOTH Offensive stalemate flank GRs AND Offensive/Warfare Infiltration Squad flank GRs (Left & Right)!
+        if not b.opt or b.opt.OffFlankGR~=1 then
             b.flankGrJob=nil
             return
         end
@@ -5079,29 +7479,36 @@ Posts=(function()
             b.flankReqPollAt=now+0.5
             local req=readFlankGrReq()
             if req then
-                local sig=("%d:%d:%d:%d:%.0f:%.0f"):format(req.seq,req.team,req.sectorKey,req.flankSign,req.goal.X,req.goal.Y)
-                if sig~=b.flankGrSeenSig then
-                    local atk=atkByTeam[req.team]
-                    if atk and atk.key==req.sectorKey then
-                        b.flankGrSeenSig=sig
-                        local slotKey=req.team..":"..tostring(atk.key)..":atk_flank"
-                        local existing=b.sysGRs and b.sysGRs[slotKey]
-                        if existing and not existing.dismantled and liveObj(b,existing.actor) and id(existing.actor)==existing.key then
-                            botFixLog(("SystemGR [atk_flank] req seq=%d skipped (already live) team=%d flag=%s"):format(
-                                req.seq,req.team,tostring(atk.key)))
-                        else
-                            local alen=math.sqrt(req.appX*req.appX+req.appY*req.appY)
-                            local baseAng=(alen>0.001) and math.atan(req.appY/alen,req.appX/alen) or 0
-                            b.flankGrJob={
-                                seq=req.seq,team=req.team,target=atk,sectorKey=req.sectorKey,
-                                flankSign=req.flankSign,goal=req.goal,baseAng=baseAng,
-                                idx=0,enemyFails=0,oobFails=0,siteFails=0,spawnFails=0
-                            }
-                            botFixLog(("SystemGR [atk_flank] accepted req seq=%d team=%d flag=%s sign=%d goal=%.0f,%.0f app=%.2f,%.2f"):format(
-                                req.seq,req.team,tostring(atk.key),req.flankSign,req.goal.X,req.goal.Y,req.appX,req.appY))
+                local isInfil=(req.mode=="infil" and req.customPos~=nil)
+                if not isInfil and not isOff then
+                    -- Stalemate timer flank GR remains Offensive-only; Infiltration flank GR works in BOTH modes!
+                else
+                    local sig=("%d:%d:%d:%d:%s:%.0f:%.0f"):format(req.seq,req.team,req.sectorKey,req.flankSign,tostring(req.mode or ""),req.goal.X,req.goal.Y)
+                    if sig~=b.flankGrSeenSig then
+                        local atk=atkByTeam[req.team]
+                        if atk and atk.key==req.sectorKey then
+                            b.flankGrSeenSig=sig
+                            local slotTag=(req.flankSign<0) and "atk_flank_l" or "atk_flank_r"
+                            local slotKey=req.team..":"..tostring(atk.key)..":"..slotTag
+                            local existing=b.sysGRs and b.sysGRs[slotKey]
+                            if existing and not existing.dismantled and liveObj(b,existing.actor) and id(existing.actor)==existing.key then
+                                botFixLog(("SystemGR [%s] req seq=%d skipped (already live) team=%d flag=%s"):format(
+                                    slotTag,req.seq,req.team,tostring(atk.key)))
+                            else
+                                local alen=math.sqrt(req.appX*req.appX+req.appY*req.appY)
+                                local baseAng=(alen>0.001) and math.atan(req.appY/alen,req.appX/alen) or 0
+                                b.flankGrJob={
+                                    seq=req.seq,team=req.team,target=atk,sectorKey=req.sectorKey,
+                                    flankSign=req.flankSign,slotTag=slotTag,slotKey=slotKey,
+                                    goal=req.goal,baseAng=baseAng,isInfil=isInfil,customPos=req.customPos,
+                                    idx=0,enemyFails=0,oobFails=0,siteFails=0,spawnFails=0
+                                }
+                                botFixLog(("SystemGR [%s] accepted req seq=%d mode=%s team=%d flag=%s sign=%d goal=%.0f,%.0f"):format(
+                                    slotTag,req.seq,isInfil and "infil" or "stalemate",req.team,tostring(atk.key),req.flankSign,req.goal.X,req.goal.Y))
+                            end
+                        elseif atk then
+                            b.flankGrSeenSig=sig
                         end
-                    elseif atk then
-                        b.flankGrSeenSig=sig
                     end
                 end
             end
@@ -5113,43 +7520,58 @@ Posts=(function()
             b.flankGrJob=nil
             return
         end
-        local slotKey=job.team..":"..tostring(atk.key)..":atk_flank"
+        local slotTag=job.slotTag or "atk_flank"
+        local slotKey=job.slotKey or (job.team..":"..tostring(atk.key)..":"..slotTag)
         local existing=b.sysGRs and b.sysGRs[slotKey]
         if existing and not existing.dismantled and liveObj(b,existing.actor) and id(existing.actor)==existing.key then
             b.flankGrJob=nil
             return
         end
+        local infilProbes=job.isInfil and 24 or 0
         local nAng,nRad=#flankAngDegs,#flankRadii
         local phaseSize=nAng*nRad
-        local totalProbes=phaseSize*2
+        local totalProbes=infilProbes+phaseSize*2
         local probesThisTick=0
         while job.idx<totalProbes and probesThisTick<4 and b.queries<28 do
             local idx=job.idx
             job.idx=idx+1
             probesThisTick=probesThisTick+1
-            local relaxed=(idx>=phaseSize)
-            local k=idx%phaseSize
-            local radIdx=math.floor(k/nAng)+1
-            local angIdx=(k%nAng)+1
-            local sideSign=job.flankSign
-            if relaxed and ((job.oobFails or 0)+(job.enemyFails or 0))>=25 then sideSign=-job.flankSign end
-            local rCm=flankRadii[radIdx]
-            local ang=job.baseAng+sideSign*math.rad(flankAngDegs[angIdx])
-            local px=job.goal.X+math.cos(ang)*rCm
-            local py=job.goal.Y+math.sin(ang)*rCm
+            local px,py,relaxed,minEnemyD
+            if idx<infilProbes and job.customPos then
+                -- Phase 0 (Infiltration Squad exact site): tight 0..45m spiral right around the infiltrated squad!
+                relaxed=(idx>=12)
+                minEnemyD=7500
+                local rCm=(idx==0) and 0 or (600+math.floor(idx/4)*950)
+                local ang=idx*2.39996323
+                px=job.customPos.X+math.cos(ang)*rCm
+                py=job.customPos.Y+math.sin(ang)*rCm
+            else
+                local j=idx-infilProbes
+                relaxed=(j>=phaseSize)
+                minEnemyD=job.isInfil and 8500 or 11000
+                local k=j%phaseSize
+                local radIdx=math.floor(k/nAng)+1
+                local angIdx=(k%nAng)+1
+                local sideSign=job.flankSign
+                if relaxed and not job.isInfil and ((job.oobFails or 0)+(job.enemyFails or 0))>=25 then sideSign=-job.flankSign end
+                local rCm=flankRadii[radIdx]
+                local ang=job.baseAng+sideSign*math.rad(flankAngDegs[angIdx])
+                px=job.goal.X+math.cos(ang)*rCm
+                py=job.goal.Y+math.sin(ang)*rCm
+            end
             local cpx,cpy,clamped=clampToMap(b,px,py)
             local dGoal=dist(v3(cpx,cpy,0),job.goal)
-            if clamped and (dGoal<14000 or dGoal>21000) then
+            if clamped and (dGoal<11000 or dGoal>23500) then
                 job.oobFails=(job.oobFails or 0)+1
             else
-                local clearE=flankClearOfEnemy(b,job.team,cpx,cpy)
+                local clearE=flankClearOfEnemy(b,job.team,cpx,cpy,minEnemyD)
                 if not clearE then
                     job.enemyFails=(job.enemyFails or 0)+1
                 else
-                    local p=sysSite(b,ctx,cpx,cpy,relaxed)
+                    local p=sysSite(b,ctx,cpx,cpy,relaxed,true)
                     if not p then
                         job.siteFails=(job.siteFails or 0)+1
-                    elseif spawnSysGR(b,job.team,atk,p,now,slotKey,"atk_flank",relaxed) then
+                    elseif spawnSysGR(b,job.team,atk,p,now,slotKey,slotTag,relaxed) then
                         b.flankGrJob=nil
                         b.directorDue=0
                         return
@@ -5160,15 +7582,15 @@ Posts=(function()
             end
         end
         if job.idx>=totalProbes then
-            botFixLog(("SystemGR FAIL [atk_flank] seq=%d team=%d flag=%s sign=%d exhausted=%d oob=%d enemyLock=%d site=%d spawn=%d"):format(
-                job.seq,job.team,tostring(job.sectorKey),job.flankSign,totalProbes,
+            botFixLog(("SystemGR FAIL [%s] seq=%d team=%d flag=%s sign=%d exhausted=%d oob=%d enemyLock=%d site=%d spawn=%d"):format(
+                slotTag,job.seq,job.team,tostring(job.sectorKey),job.flankSign,totalProbes,
                 job.oobFails or 0,job.enemyFails or 0,job.siteFails or 0,job.spawnFails or 0))
             b.flankGrJob=nil
         end
     end
     local function computeMidPoint(b,bases,team)
         local st=b.state
-        if not obj(st) or st.bIgnoreSectors then return nil end
+        if not obj(st) then return nil end
         local rowByKey={}
         local rowKeySet={}
         for _,s in ipairs(b.rows or {}) do
@@ -5377,12 +7799,128 @@ Posts=(function()
             if b.queries>=28 then break end
         end
     end
+    local defGrRespawnReqPath
+    local function readDefGrRespawnReq()
+        if not io or not io.open then return nil end
+        if not defGrRespawnReqPath then
+            local d=findBotFixDir()
+            if d then defGrRespawnReqPath=d.."def_gr_respawn_req.txt" end
+        end
+        local f
+        if defGrRespawnReqPath then
+            f=io.open(defGrRespawnReqPath,"r")
+        else
+            for _,p in ipairs(botFixFileCandidates("def_gr_respawn_req.txt")) do
+                f=io.open(p,"r")
+                if f then defGrRespawnReqPath=p;break end
+            end
+        end
+        if not f then return nil end
+        local line=f:read("*l")
+        f:close()
+        if not line or line=="" then return nil end
+        line=line:gsub("^\239\187\191","")
+        local seqS,teamS,secS,gxS,gyS,gzS=line:match(
+            "^%s*(%d+)|(%d+)|([%+%-]?%d+)|([^|]+)|([^|]+)|([^|\r\n]+)")
+        local seq,team,secKey=tonumber(seqS),tonumber(teamS),tonumber(secS)
+        local gx,gy,gz=tonumber(gxS),tonumber(gyS),tonumber(gzS)
+        if not seq or seq<1 or (team~=1 and team~=2) or not secKey or not gx or not gy or not gz then
+            return nil
+        end
+        return {seq=seq,team=team,sectorKey=secKey,goal=v3(gx,gy,gz)}
+    end
+    local function hasFriendlyGarrisonNear(b,team,pos,maxDist)
+        local sp=liveObj(b,b.state) and read(function() return b.state.RegisteredSpawns end) or nil
+        if not sp then return false end
+        local nSp=read(function() return nitems(sp,512) end,0)
+        for i=1,nSp do
+            local a=read(function() return sp[i] end)
+            if liveObj(b,a) and kind(a,"/Script/HLL.Garrison") and read(function() return a.m_OwningTeam end,0)==team then
+                local at=loc(a)
+                if at and dist(at,pos)<=maxDist then return true end
+            end
+        end
+        return false
+    end
+    local function tickDefGrRespawn(b,ctx,bases,now)
+        if not b.opt or b.opt.DefSpGrRespawn~=1 then return end
+        if now<(b.defGrRespawnPollAt or 0) then return end
+        b.defGrRespawnPollAt=now+0.5
+        local req=readDefGrRespawnReq()
+        if not req then return end
+        local sig=("%d:%d:%d"):format(req.seq,req.team,req.sectorKey)
+        if sig==b.defGrRespawnSeenSig then return end
+        b.defGrRespawnSeenSig=sig
+        local target
+        for _,s in ipairs(b.rows or {}) do
+            if s.key==req.sectorKey and s.team==req.team then
+                target=s
+                break
+            end
+        end
+        if not target then return end
+        if hasFriendlyGarrisonNear(b,req.team,target.at,4500) then
+            botFixLog(("SystemGR [def] auto-rebuild req seq=%d skipped (friendly GR already near) team=%d flag=%s"):format(
+                req.seq,req.team,tostring(target.key)))
+            return
+        end
+        local slotKey=req.team..":"..tostring(target.key)..":def"
+        b.sysGRs[slotKey]=nil
+        if b.sysProbe then b.sysProbe[slotKey]=nil end
+        if b.sysNoAnchor then b.sysNoAnchor[slotKey]=nil end
+        botFixLog(("SystemGR [def] auto-rebuild triggered seq=%d team=%d flag=%s"):format(
+            req.seq,req.team,tostring(target.key)))
+        ensureSysGR(b,ctx,bases,req.team,target,"def",0,now)
+    end
     local function tickSystemGR(b,now)
+        if isTankBattleMode(b) then return end
         if not b.rows or #b.rows==0 or b.noHeight then return end
         b.sysGRs=b.sysGRs or {}
         b.sysProbe=b.sysProbe or {}
         local ctx=b.gm
         if not obj(ctx) then return end
+        -- Refresh water volumes (auto-reloads whenever C++ REV advances or every 4s) and poll async gr_site_res.txt
+        scanWaterVolumes(b)
+        pollGrSiteIpc(b,now)
+        -- Self-healing underwater audit: if any previously spawned SystemGR is ever detected underwater
+        -- (or an early Attack GR placed before streamed water sublevels loaded is now river-blocked!),
+        -- cleanly remove & relocate it!
+        if now>=(b.waterAuditAt or 0) or (b.waterFileRev~=nil and b.waterAuditRev~=b.waterFileRev) then
+            local revBumped=(b.waterFileRev~=nil and b.waterAuditRev~=b.waterFileRev)
+            b.waterAuditAt=now+5.0
+            b.waterAuditRev=b.waterFileRev
+            for slotKey,sr in pairs(b.sysGRs) do
+                if b.queries>=20 then break end
+                if sr and not sr.dismantled and not sr.adopted and sr.at and liveObj(b,sr.actor) and id(sr.actor)==sr.key then
+                    local relocWhy=nil
+                    if isPointOrHaloUnderwater(b,ctx,sr.at,450) then
+                        relocWhy="underwater"
+                    elseif revBumped and (sr.waterCnt or 0)==0 and b.waterVolumes and #b.waterVolumes>0
+                        and (sr.tag=="atk1" or sr.tag=="atk2" or sr.tag=="atk3")
+                        and not sr.crossRiver and not sr.midCorridor and (now-(sr.born or 0))<35.0 then
+                        local tgtRow
+                        for _,row in ipairs(b.rows or {}) do
+                            if row.key==sr.flag then tgtRow=row; break end
+                        end
+                        local gDry=tgtRow and resolveTargetDryGoal(b,ctx,tgtRow) or sr.goal
+                        if gDry and isSegmentWaterBlockedLua(b,ctx,sr.at,gDry) then
+                            relocWhy="water_blocked_after_sublevel"
+                        else
+                            sr.waterRev=b.waterFileRev
+                            sr.waterCnt=#b.waterVolumes
+                        end
+                    end
+                    if relocWhy then
+                        destroy(sr)
+                        b.sysGRs[slotKey]=nil
+                        if b.sysProbe then b.sysProbe[slotKey]=nil end
+                        b.directorDue=0
+                        botFixLog(("SystemGR [%s] %s detected -> relocating team=%d flag=%s at=%.0f,%.0f,%.0f"):format(
+                            tostring(sr.tag),relocWhy,sr.team,tostring(sr.flag),sr.at.X,sr.at.Y,sr.at.Z))
+                    end
+                end
+            end
+        end
         local bases=getBases(b.state,b.map)
         local isOff=(b.director and b.director.isOffensive) or (b.map and b.map:find("_off",1,true)~=nil)
         local atkByTeam={}
@@ -5401,21 +7939,22 @@ Posts=(function()
         -- cleanly retire temporary Red-Zone atk_flank GR when attacking sector advances,
         -- and retire def_mid GR if the middle row is captured by attackers!)
         for slotKey,r in pairs(b.sysGRs) do
-            if r.flank or r.tag=="atk_flank" then
+            if r.flank or r.tag=="atk_flank" or r.tag=="atk_flank_l" or r.tag=="atk_flank_r" then
                 local curAtk=atkByTeam[r.team]
-                if not isOff or not curAtk or curAtk.key~=r.flag then
+                if not curAtk or curAtk.key~=r.flag then
                     destroy(r)
                     b.sysGRs[slotKey]=nil
                     b.directorDue=0
-                    botFixLog(("SystemGR [atk_flank] retired team=%d oldFlag=%s newFlag=%s"):format(
-                        r.team,tostring(r.flag),tostring(curAtk and curAtk.key or "none")))
+                    botFixLog(("SystemGR [%s] retired team=%d oldFlag=%s newFlag=%s"):format(
+                        tostring(r.tag),r.team,tostring(r.flag),tostring(curAtk and curAtk.key or "none")))
                 elseif not liveObj(b,r.actor) or id(r.actor)~=r.key then
                     b.sysGRs[slotKey]=nil
                     b.directorDue=0
-                    botFixLog(("SystemGR [atk_flank] team=%d flag=%s dismantled/destroyed"):format(
-                        r.team,tostring(r.flag)))
+                    botFixLog(("SystemGR [%s] team=%d flag=%s dismantled/destroyed"):format(
+                        tostring(r.tag),r.team,tostring(r.flag)))
                 else
                     read(function()
+                        if r.actor.DamageFilterType~=4 then r.actor.DamageFilterType=4 end
                         if r.actor.WaveIntervalSeconds~=5.0 then r.actor.WaveIntervalSeconds=5.0 end
                     end)
                 end
@@ -5455,24 +7994,30 @@ Posts=(function()
             local td=b.director and b.director.teams[team]
             local ownHQ=hqCenter(bases,team)
             local atk=atkByTeam[team]
-            -- 1. Dual Closest Attack GRs right outside the active Attack Strongpoint black circle
+            local teamSize=(b.teamSlots and b.teamSlots[team]) or 0
+            local largeArmy=(teamSize>=42)
+            -- 1. Wide-Frontline Attack GRs (scales with army size: atk1 + atk2, plus atk3 for large armies >=42 bots!)
             --    Delayed during post-capture consolidation window (atkGrUnlockAt) so attackers consolidate first!
             if atk and now>=(td and td.atkGrUnlockAt or 0) then
                 ensureSysGR(b,ctx,bases,team,atk,"atk1",1,now)
                 ensureSysGR(b,ctx,bases,team,atk,"atk2",-1,now)
+                if largeArmy then
+                    ensureSysGR(b,ctx,bases,team,atk,"atk3",3,now)
+                end
             end
-            -- 2. Defense / Captured Strongpoint GRs:
-            --    * Offensive Defender: pre-place "def" GR on ALL owned strongpoints from match start,
-            --      "def_rear" ONLY on the currently active defending strongpoint, and "def_mid" at
-            --      geographic map center when the human is on the defending team.
-            --    * Offensive Attacker: immediately place permanent "atk_cap" GR inside every captured strongpoint.
-            --    * Warfare mode: inside EVERY owned / newly captured Strongpoint (never delete owned GRs!).
+            -- 2. Defense / Captured Strongpoint GRs (BOTH Offensive AND Warfare now deploy rear defense GRs;
+            --    large armies >=42 bots/side deploy dual angled rear-flank def_rear_l & def_rear_r!)
             if isOff then
                 if not atk then
                     local curDef=(td and td.def) or selectDefendGoal(b,team,ownHQ)
                     if curDef then
                         ensureSysGR(b,ctx,bases,team,curDef,"def",0,now)
-                        ensureSysGR(b,ctx,bases,team,curDef,"def_rear",2,now)
+                        if largeArmy then
+                            ensureSysGR(b,ctx,bases,team,curDef,"def_rear_l",-21,now)
+                            ensureSysGR(b,ctx,bases,team,curDef,"def_rear_r",21,now)
+                        else
+                            ensureSysGR(b,ctx,bases,team,curDef,"def_rear",2,now)
+                        end
                     end
                     for _,s in ipairs(b.rows) do
                         if s.team==team and (not curDef or s.key~=curDef.key) then
@@ -5490,15 +8035,26 @@ Posts=(function()
                     end
                 end
             else
+                local curDef=(td and td.def) or selectDefendGoal(b,team,ownHQ)
                 for _,s in ipairs(b.rows) do
                     if s.team==team then
                         ensureSysGR(b,ctx,bases,team,s,"def",0,now)
                     end
                 end
+                if curDef and curDef.team==team then
+                    if largeArmy then
+                        ensureSysGR(b,ctx,bases,team,curDef,"def_rear_l",-21,now)
+                        ensureSysGR(b,ctx,bases,team,curDef,"def_rear_r",21,now)
+                    else
+                        ensureSysGR(b,ctx,bases,team,curDef,"def_rear",2,now)
+                    end
+                end
             end
         end
-        -- 3. Offensive Stalemate Auto Red-Zone Flank GR (driven by C++ Director flank_gr_req.txt)
+        -- 3. Auto Red-Zone / Infiltration Flank GRs (driven by C++ Director flank_gr_req.txt)
         pcall(tickFlankGR,b,ctx,isOff,atkByTeam,now)
+        -- 4. Strongpoint Defender GR Auto-Rebuild after loss & retake (driven by C++ Director def_gr_respawn_req.txt)
+        pcall(tickDefGrRespawn,b,ctx,bases,now)
     end
     -- Proximity GR Dismantle (every 0.5s):
     -- Scan ALL Garrisons (System GR + Player GR + AI GR + Native GR). If living enemy AI Bot(s) stay
@@ -5656,6 +8212,7 @@ Posts=(function()
         for k,r in pairs(b.sysGRs or {}) do if not r.adopted then destroy(r) end;b.sysGRs[k]=nil end
         b.sysProbe=nil;b.sysNoAnchor=nil;b.grProx=nil;b.grProxLog=nil;b.proxGrAt=nil;b.proxGrReady=nil
         b.flankGrJob=nil;b.flankGrSeenSig=nil;b.flankReqPollAt=nil
+        b.grSiteIpc=nil;b.targetDryGoal=nil;b.waterAuditAt=nil;b.waterAuditRev=nil
     end
     local function opClustered(b,team,selfKey,at,checkGr)
         if not at then return false end
@@ -5749,6 +8306,7 @@ Posts=(function()
             b.buildReport=now+15
             note(("construction probes=%d built=%d lastReject=%s"):format(b.siteChecks or 0,b.completed or 0,b.rejected or "-"))
         end
+        local officersTried=0
         for i=1,#b.slots do
             local n=(b.builder or 0)%#b.slots+1
             b.builder=n
@@ -5788,7 +8346,8 @@ Posts=(function()
                                 s.postTry=now+2
                                 once(b,"postFail","construction retry: "..tostring(err):sub(-165))
                             end
-                            return
+                            officersTried=officersTried+1
+                            if officersTried>=3 or b.queries>=26 then return end
                         end
                     end
                 end
@@ -5927,7 +8486,7 @@ local function removeFromArray(arr,targetObj)
     if not arr or not targetObj then return false end
     local targetKey=id(targetObj)
     if not targetKey then return false end
-    local okN,n=pcall(nitems,arr,512)
+    local okN,n=pcall(nitems,arr,16384)
     if not okN or not n or n<=0 then return false end
     local found=false
     local keep={}
@@ -5997,7 +8556,7 @@ local function compactDeadBots(b,st,targetObj)
     if not obj(st) then return false end
     local arr=read(function() return st.Bots end)
     if not arr then return false end
-    local okN,n=pcall(nitems,arr,512)
+    local okN,n=pcall(nitems,arr,16384)
     if not okN or not n or n<=0 then return false end
     local targetKey=targetObj and id(targetObj) or nil
     local keep,keepIdx={},{}
@@ -6135,9 +8694,14 @@ local Ops=(function()
         WS_Utility5=6,WS_Utility6=7,WS_Utility7=8,WS_Utility8=9,
         WS_Binoculars=10,WS_Grenade=11
     }
-    local defaults={Friendly=25,Enemy=25,Difficulty=140,BotFireRate=100,BotHealth=100,BotRespawn=5,PlayerSpeed=100,God=0,Ammo=1,BotAmmo=1,AtAmmo=1,Warfare=0,Offensive=0,Skirmish=0,Capture=0,
-        TanksEnabled=1,Armor=1,TankRange=300,TankSpawnDist=360,TankIgnoreArmor=0,TankRespawnSec=120,MaxTanksPerTeam=2,MaxTanksGlobal=4,TankTier=0,
-        OffFlankGR=1,OffFlankGRSec=300,ArmorBalance=1,BalanceScore=6,FastSeat=1,FreeRoles=1,Commander=1,KeepOP=1,HitSound=1,
+    local defaults={Friendly=25,Enemy=25,Difficulty=140,BotFireRate=100,BotHealth=100,BotRespawn=5,PlayerSpeed=100,God=0,PlayerTankGod=0,Ammo=1,TankAmmo=0,BotAmmo=1,AtAmmo=1,ForbidAiAtWeapons=0,FreeTeamSwitch=1,InstantFreeBuild=1,FreeSatchelPlace=1,Warfare=0,Offensive=0,Skirmish=0,Capture=0,
+        TanksEnabled=1,SpgEnabled=1,Armor=1,TankRange=300,TankSpawnDist=360,TankIgnoreArmor=0,TankRespawnSec=120,MaxTanksPerTeam=2,MaxTanksGlobal=4,TankTier=0,
+        OffFlankGR=1,OffFlankGRSec=300,DefSpGrRespawn=1,DefSpGrRespawnSec=120,AllowBombTankDestroyGR=1,DefRearGrDist=100,
+        QuickLaunchEnabled=1,SkipIntroMovies=1,FactionTeam1=0,FactionTeam2=0,
+        ZombieTeam=0,ZombieSpeedPct=125,ZombieCapMult=250,
+        TankBattleMode=0,TankBattleBaseTanks=5,TankBattleBaseTanksTeam1=0,TankBattleBaseTanksTeam2=0,TankBattleMaxTanks=0,TankBattleDifficulty=1,FastVehicleRepair=0,
+        TankBattleAllowSpg=1,TankBattleAllowRecon=1,TankBattleAllowLight=1,TankBattleAllowMedium=1,TankBattleAllowHeavy=1,
+        ArmorBalance=1,BalanceScore=6,FastSeat=1,FreeRoles=1,Commander=1,KeepOP=1,HitSound=1,
         MapEnemyInfantry=1,MapEnemyVehicles=1,MapEnemySpawns=1,AICommander=1,
         AiCmdAllowBomb=1,AiCmdAllowPrecision=1,AiCmdAllowStrafe=1,AiCmdAllowArty=1,
         AiCmdBombCd=0,AiCmdPrecisionCd=0,AiCmdStrafeCd=0,AiCmdArtyCd=0,AiCmdFreq=100,CmdMaxStrikes=5,
@@ -6146,15 +8710,12 @@ local Ops=(function()
         UsUniform=0,UsHelmet=0,
         RusUniform=0,RusHelmet=0,
         GbHelmet=0,GbDesertHelmet=0,
-        PerfFarMarkerCull=0}
+        PerfFarMarkerCull=0,
+        LanEnabled=0,LanPort=7777,LanMaxPlayers=16,LanForceSameTeam=1,LanHumanTeam=0,LanHumanReplacesBot=1,PvEServerMode=0}
     local function open(file,mode)
         if not io or not io.open then return end
         if not dir then
-            for _,d in ipairs({"ue4ss/Mods/HLLBotFix/","Mods/HLLBotFix/",
-                "F:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/"}) do
-                local f=io.open(d.."solo.ini","r")
-                if f then f:close();dir=d;break end
-            end
+            dir=findBotFixDir()
         end
         if dir then return io.open(dir..file,mode or "r") end
     end
@@ -6197,21 +8758,13 @@ local Ops=(function()
                 if lv then o.Lang=lv
                 else
                     local k,n=line:match("^([%a][%w_]*)=(%d+)")
-                    if k and defaults[k] and tonumber(n)<=10000 then o[k]=tonumber(n) end
+                    if k and defaults[k] and (tonumber(n)<=10000 or (k=="LanPort" and tonumber(n)<=65535)) then o[k]=tonumber(n) end
                 end
             end
             f:close()
         else once(b,"noIni","solo.ini unavailable; using defaults") end
-        o.Friendly=math.max(0,math.min(255,math.floor(o.Friendly or 0)))
-        o.Enemy=math.max(0,math.min(255,math.floor(o.Enemy or 0)))
-        if o.Friendly+o.Enemy>255 then
-            local total=o.Friendly+o.Enemy
-            local f=math.floor(o.Friendly*255/total)
-            if o.Friendly>0 and f==0 then f=1 end
-            local e=255-f
-            if o.Enemy>0 and e==0 then e=1;f=254 end
-            o.Friendly=f;o.Enemy=e
-        end
+        o.Friendly=math.max(0,math.min(9999,math.floor(o.Friendly or 0)))
+        o.Enemy=math.max(0,math.min(9999,math.floor(o.Enemy or 0)))
         o.Difficulty=math.max(40,math.min(300,math.floor(o.Difficulty or 140)))
         o.BotFireRate=math.max(25,math.min(300,math.floor(o.BotFireRate or 100)))
         if b.lastBotFireRate~=o.BotFireRate then
@@ -6219,15 +8772,97 @@ local Ops=(function()
             b.lastBotFireRate=o.BotFireRate
         end
         o.TanksEnabled=(o.TanksEnabled~=0) and 1 or 0
+        o.SpgEnabled=(o.SpgEnabled~=0) and 1 or 0
+        o.ForbidAiAtWeapons=(o.ForbidAiAtWeapons~=0) and 1 or 0
+        o.PlayerTankGod=(o.PlayerTankGod~=0) and 1 or 0
+        o.TankAmmo=math.max(0,math.min(2,math.floor(o.TankAmmo or 0)))
+        o.DefSpGrRespawn=(o.DefSpGrRespawn~=0) and 1 or 0
+        o.DefSpGrRespawnSec=math.max(30,math.min(900,math.floor(o.DefSpGrRespawnSec or 120)))
+        o.AllowBombTankDestroyGR=(o.AllowBombTankDestroyGR~=0) and 1 or 0
+        o.DefRearGrDist=math.max(30,math.min(300,math.floor(o.DefRearGrDist or 100)))
+        o.FreeTeamSwitch=(o.FreeTeamSwitch~=0) and 1 or 0
+        o.InstantFreeBuild=(o.InstantFreeBuild~=0) and 1 or 0
+        o.FreeSatchelPlace=(o.FreeSatchelPlace~=0) and 1 or 0
+        o.QuickLaunchEnabled=(o.QuickLaunchEnabled~=0) and 1 or 0
+        o.SkipIntroMovies=(o.SkipIntroMovies~=0) and 1 or 0
+        o.FactionTeam1=math.max(0,math.min(6,math.floor(o.FactionTeam1 or 0)))
+        o.FactionTeam2=math.max(0,math.min(6,math.floor(o.FactionTeam2 or 0)))
+        o.TankBattleMode=(o.TankBattleMode~=0) and 1 or 0
+        o.TankBattleBaseTanks=math.max(1,math.min(999,math.floor(o.TankBattleBaseTanks or 5)))
+        local rawT1=math.floor(o.TankBattleBaseTanksTeam1 or 0)
+        local rawT2=math.floor(o.TankBattleBaseTanksTeam2 or 0)
+        o.TankBattleBaseTanksTeam1=(rawT1>0) and math.max(1,math.min(999,rawT1)) or o.TankBattleBaseTanks
+        o.TankBattleBaseTanksTeam2=(rawT2>0) and math.max(1,math.min(999,rawT2)) or o.TankBattleBaseTanks
+        o.TankBattleMaxTanks=math.max(0,math.min(999,math.floor(o.TankBattleMaxTanks or 0)))
+        o.TankBattleDifficulty=math.max(0,math.min(2,math.floor(o.TankBattleDifficulty or 1)))
+        o.TankBattleAllowSpg=(o.TankBattleAllowSpg~=0) and 1 or 0
+        o.TankBattleAllowRecon=(o.TankBattleAllowRecon~=0) and 1 or 0
+        o.TankBattleAllowLight=(o.TankBattleAllowLight~=0) and 1 or 0
+        o.TankBattleAllowMedium=(o.TankBattleAllowMedium~=0) and 1 or 0
+        o.TankBattleAllowHeavy=(o.TankBattleAllowHeavy~=0) and 1 or 0
+        if (o.TankBattleAllowSpg+o.TankBattleAllowRecon+o.TankBattleAllowLight+o.TankBattleAllowMedium+o.TankBattleAllowHeavy)==0 then
+            o.TankBattleAllowSpg=1;o.TankBattleAllowRecon=1;o.TankBattleAllowLight=1;o.TankBattleAllowMedium=1;o.TankBattleAllowHeavy=1
+        end
+        local tbTypeMask=o.TankBattleAllowSpg*1+o.TankBattleAllowRecon*2+o.TankBattleAllowLight*4+o.TankBattleAllowMedium*8+o.TankBattleAllowHeavy*16
+        o.FastVehicleRepair=(o.FastVehicleRepair~=0) and 1 or 0
+        o.ZombieTeam=(o.TankBattleMode==0 and (o.ZombieTeam==1 or o.ZombieTeam==2)) and o.ZombieTeam or 0
+        o.ZombieSpeedPct=math.max(80,math.min(200,math.floor(o.ZombieSpeedPct or 125)))
+        o.ZombieCapMult=math.max(100,math.min(500,math.floor(o.ZombieCapMult or 250)))
+        if b.lastTankBattleMode~=o.TankBattleMode or b.lastTankBattleBaseTanks~=o.TankBattleBaseTanks
+            or b.lastTankBattleBaseTanksTeam1~=o.TankBattleBaseTanksTeam1
+            or b.lastTankBattleBaseTanksTeam2~=o.TankBattleBaseTanksTeam2
+            or b.lastTankBattleMaxTanks~=o.TankBattleMaxTanks or b.lastTankBattleDifficulty~=o.TankBattleDifficulty
+            or b.lastTankBattleTypeMask~=tbTypeMask or b.lastFastVehicleRepair~=o.FastVehicleRepair then
+            if b.lastTankBattleMode~=nil or o.TankBattleMode==1 or o.FastVehicleRepair==1 then
+                botFixLog(("[TANK-BATTLE-MODE] TankBattleMode=%d BaseTanks=%d(T1=%d,T2=%d) MaxTanks=%d(0=Inf) Diff=%d Types=%d(spg=%d,rec=%d,L=%d,M=%d,H=%d) FastVehicleRepair=%d (effFastRepair=%d)"):format(
+                    o.TankBattleMode,o.TankBattleBaseTanks,o.TankBattleBaseTanksTeam1,o.TankBattleBaseTanksTeam2,
+                    o.TankBattleMaxTanks,o.TankBattleDifficulty,
+                    tbTypeMask,o.TankBattleAllowSpg,o.TankBattleAllowRecon,o.TankBattleAllowLight,o.TankBattleAllowMedium,o.TankBattleAllowHeavy,
+                    o.FastVehicleRepair,(o.FastVehicleRepair==1 or o.TankBattleMode==1) and 1 or 0))
+            end
+            local tbChanged=(b.lastTankBattleMode~=o.TankBattleMode)
+            local typesChanged=(b.lastTankBattleTypeMask~=nil and b.lastTankBattleTypeMask~=tbTypeMask)
+            b.lastTankBattleMode=o.TankBattleMode
+            b.lastTankBattleBaseTanks=o.TankBattleBaseTanks
+            b.lastTankBattleBaseTanksTeam1=o.TankBattleBaseTanksTeam1
+            b.lastTankBattleBaseTanksTeam2=o.TankBattleBaseTanksTeam2
+            b.lastTankBattleMaxTanks=o.TankBattleMaxTanks
+            b.lastTankBattleDifficulty=o.TankBattleDifficulty
+            b.lastTankBattleTypeMask=tbTypeMask
+            b.lastFastVehicleRepair=o.FastVehicleRepair
+            if typesChanged then b.tbTypesDirty=true; b.fleetDue=0 end
+            if tbChanged then
+                b.fleetDue=0;b.reinforce1=0;b.reinforce2=0
+                b.tbEnforceAt=0;b.tbPlanAt=0;b.tbDeadQueue={[1]={},[2]={}}
+            end
+        end
+        if b.lastZombieTeam~=o.ZombieTeam or b.lastZombieCapMult~=o.ZombieCapMult or b.lastZombieSpeedPct~=o.ZombieSpeedPct then
+            if b.lastZombieTeam~=nil or o.ZombieTeam~=0 then
+                botFixLog(("[ZOMBIE-MODE] ZombieTeam=%d ZombieSpeedPct=%d%% ZombieCapMult=%d%%"):format(
+                    o.ZombieTeam,o.ZombieSpeedPct,o.ZombieCapMult))
+            end
+            b.lastZombieTeam=o.ZombieTeam
+            b.lastZombieCapMult=o.ZombieCapMult
+            b.lastZombieSpeedPct=o.ZombieSpeedPct
+            b.zombieEnforceAt=0
+        end
         o.Armor=math.min(6,o.Armor);o.TankRange=math.max(30,math.min(o.TankRange,800))
         o.TankSpawnDist=math.max(150,math.min(600,math.floor(o.TankSpawnDist or 360)))
         o.TankIgnoreArmor=(o.TankIgnoreArmor~=0) and 1 or 0
         o.TankRespawnSec=math.max(15,math.min(600,math.floor(o.TankRespawnSec or 120)))
-        o.MaxTanksPerTeam=math.max(0,math.min(8,math.floor(o.MaxTanksPerTeam or 2)))
-        o.MaxTanksGlobal=math.max(0,math.min(12,math.floor(o.MaxTanksGlobal or 4)))
+        o.MaxTanksPerTeam=math.max(0,math.min(10,math.floor(o.MaxTanksPerTeam or 2)))
+        o.MaxTanksGlobal=math.max(0,math.min(16,math.floor(o.MaxTanksGlobal or 4)))
         o.TankTier=math.max(0,math.min(6,math.floor(o.TankTier or 0)))
         o.OffFlankGR=(o.OffFlankGR~=0) and 1 or 0
         o.OffFlankGRSec=math.max(30,math.min(900,math.floor(o.OffFlankGRSec or 300)))
+        o.LanEnabled=(o.LanEnabled~=0) and 1 or 0
+        o.PvEServerMode=(o.PvEServerMode~=0) and 1 or 0
+        if os and os.getenv and os.getenv("HLL_PVE_SERVER")=="1" then o.PvEServerMode=1;o.LanEnabled=1 end
+        o.LanPort=math.max(1024,math.min(65535,math.floor(o.LanPort or 7777)))
+        o.LanMaxPlayers=math.max(2,math.min(32,math.floor(o.LanMaxPlayers or 16)))
+        o.LanForceSameTeam=(o.LanForceSameTeam~=0) and 1 or 0
+        o.LanHumanTeam=math.max(0,math.min(2,math.floor(o.LanHumanTeam or 0)))
+        o.LanHumanReplacesBot=(o.LanHumanReplacesBot~=0) and 1 or 0
         if b.lastTankSpawnDist~=o.TankSpawnDist then
             if b.lastTankSpawnDist~=nil then botFixLog(("TankSpawnDist updated -> %dm"):format(o.TankSpawnDist)) end
             b.lastTankSpawnDist=o.TankSpawnDist
@@ -6243,9 +8878,15 @@ local Ops=(function()
                 for t=1,2 do
                     local rf=b["reinforce"..t]
                     if rf and rf>now+o.TankRespawnSec then b["reinforce"..t]=now+o.TankRespawnSec end
+                    local srf=b["spgReinforce"..t]
+                    if srf and srf>now+o.TankRespawnSec then b["spgReinforce"..t]=now+o.TankRespawnSec end
                 end
                 botFixLog(("TankRespawnSec updated -> %ds"):format(o.TankRespawnSec))
             end
+        end
+        if b.lastSpgEnabled~=o.SpgEnabled then
+            if b.lastSpgEnabled~=nil then botFixLog(("SpgEnabled updated -> %d"):format(o.SpgEnabled)) end
+            b.lastSpgEnabled=o.SpgEnabled
         end
         if b.lastMaxTanksPerTeam~=o.MaxTanksPerTeam then
             if b.lastMaxTanksPerTeam~=nil then botFixLog(("MaxTanksPerTeam updated -> %d"):format(o.MaxTanksPerTeam)) end
@@ -6266,6 +8907,45 @@ local Ops=(function()
         if b.lastOffFlankGRSec~=o.OffFlankGRSec then
             if b.lastOffFlankGRSec~=nil then botFixLog(("OffFlankGRSec updated -> %ds"):format(o.OffFlankGRSec)) end
             b.lastOffFlankGRSec=o.OffFlankGRSec
+        end
+        if b.lastForbidAiAtWeapons~=o.ForbidAiAtWeapons then
+            if b.lastForbidAiAtWeapons~=nil then botFixLog(("ForbidAiAtWeapons updated -> %d"):format(o.ForbidAiAtWeapons)) end
+            b.lastForbidAiAtWeapons=o.ForbidAiAtWeapons
+        end
+        if b.lastDefSpGrRespawn~=o.DefSpGrRespawn then
+            if b.lastDefSpGrRespawn~=nil then botFixLog(("DefSpGrRespawn updated -> %d"):format(o.DefSpGrRespawn)) end
+            b.lastDefSpGrRespawn=o.DefSpGrRespawn
+        end
+        if b.lastDefSpGrRespawnSec~=o.DefSpGrRespawnSec then
+            if b.lastDefSpGrRespawnSec~=nil then botFixLog(("DefSpGrRespawnSec updated -> %ds"):format(o.DefSpGrRespawnSec)) end
+            b.lastDefSpGrRespawnSec=o.DefSpGrRespawnSec
+        end
+        if b.lastAllowBombTankDestroyGR~=o.AllowBombTankDestroyGR then
+            if b.lastAllowBombTankDestroyGR~=nil then botFixLog(("AllowBombTankDestroyGR updated -> %d"):format(o.AllowBombTankDestroyGR)) end
+            b.lastAllowBombTankDestroyGR=o.AllowBombTankDestroyGR
+        end
+        if b.lastDefRearGrDist~=o.DefRearGrDist then
+            if b.lastDefRearGrDist~=nil then botFixLog(("DefRearGrDist updated -> %dm"):format(o.DefRearGrDist)) end
+            b.lastDefRearGrDist=o.DefRearGrDist
+        end
+        local facSig=tostring(o.FactionTeam1)..":"..tostring(o.FactionTeam2)
+        if b.lastFactionSig~=facSig then
+            local changed=(b.lastFactionSig~=nil)
+            b.lastFactionSig=facSig
+            if changed then
+                b.opt=o
+                b.atLoadoutRes={}
+                b.preloadedLoadoutSig=nil
+                pcall(preloadTargetFactionLoadouts,b,b.map)
+                botFixLog(("CustomFactions updated -> Team1=%d(%s) Team2=%d(%s)"):format(
+                    o.FactionTeam1,effectiveFactionInfo({opt=o,map=b.map},1).name,
+                    o.FactionTeam2,effectiveFactionInfo({opt=o,map=b.map},2).name))
+                b.prewarmQueue=Looks.collectActivePaths(b,b.map)
+                b.prewarmIdx=1
+                for _,u in ipairs(b.slots or {}) do
+                    u.outfit=nil;u.dressRetries=0;u.dressProof=nil;u.checkDress=0
+                end
+            end
         end
         o.ArmorBalance=(o.ArmorBalance~=0) and 1 or 0
         o.BalanceScore=math.max(3,math.min(12,math.floor(o.BalanceScore or 6)))
@@ -6353,6 +9033,7 @@ local Ops=(function()
         if b.uniformSig~=nil and b.uniformSig~=uniformSig then
             b.uniformSig=uniformSig
             b.opt=o
+            pcall(preloadTargetFactionLoadouts,b,b.map)
             b.prewarmQueue=Looks.collectActivePaths(b,b.map)
             b.prewarmIdx=1
             local reapplied=0
@@ -6370,7 +9051,7 @@ local Ops=(function()
         elseif b.uniformSig==nil then
             b.uniformSig=uniformSig
         end
-        if not b.opt then
+        if not b.stamp then
             b.stamp=tostring(os.time()).."-"..tostring(b.world):gsub("%D",""):sub(-8)
             b.scores={};b.vehicles={};b.seats={};b.models={};b.bays={};b.classes={}
             b.message="Ready";b.ack="0";b.seenCmd={}
@@ -6391,6 +9072,7 @@ local Ops=(function()
                 m:close()
             end
             b.opt=o
+            pcall(preloadTargetFactionLoadouts,b,b.map)
             b.prewarmQueue=Looks.collectActivePaths(b,b.map)
             b.prewarmIdx=1
         else
@@ -6432,10 +9114,47 @@ local Ops=(function()
         else b.autoSpeedOn=false end
         return b.autoSpeedOn
     end
+    local function estimateSectorHalfExtentCm(b)
+        local minStep=1e9
+        local rows=b.rows or {}
+        for i=1,#rows do
+            local ci=rows[i].center
+            if ci and (ci.X~=0 or ci.Y~=0) then
+                for j=i+1,#rows do
+                    local cj=rows[j].center
+                    if cj and (cj.X~=0 or cj.Y~=0) then
+                        local dAxis=math.max(math.abs(ci.X-cj.X),math.abs(ci.Y-cj.Y))
+                        if dAxis>=18000 and dAxis<=60000 and dAxis<minStep then minStep=dAxis end
+                    end
+                end
+            end
+        end
+        if minStep<80000 then return minStep*0.5 end
+        return 20000
+    end
+    local function isPosInSectorBlueRedZone(pos,row,halfExt)
+        if not pos or not row then return false end
+        local h=math.max(12000,math.min(30000,halfExt or 20000))
+        if row.center and (row.center.X~=0 or row.center.Y~=0) then
+            if math.abs(pos.X-row.center.X)<=h and math.abs(pos.Y-row.center.Y)<=h then
+                return true
+            end
+        end
+        return row.at and dist(pos,row.at)<=h or false
+    end
     local function capture(b,now)
+        -- Tank Battle Mode: native C++ 60Hz blue/red sector strip capture & CaptureSector flip runs in dllmain.cpp.
+        if isTankBattleMode(b) then
+            b.tbLastCapAt=nil
+            return
+        end
+        b.tbLastCapAt=nil
         local isOff=b.map:find("_off",1,true)~=nil
         local isWarfareFast=(not isOff) and b.map:find("_warfare",1,true)~=nil and isAutoTestSpeedActive(b,now)
-        if b.opt.Capture<1 or (not isOff and not isWarfareFast) then b.capSample=nil;return end
+        local zTeam=(b.opt and (b.opt.ZombieTeam==1 or b.opt.ZombieTeam==2)) and b.opt.ZombieTeam or 0
+        local zCapMult=(zTeam~=0 and b.opt and (b.opt.ZombieCapMult or 250)>100) and ((b.opt.ZombieCapMult or 250)*0.01) or 1.0
+        local wantBaseCap=(b.opt.Capture>=1 and (isOff or isWarfareFast))
+        if not wantBaseCap and zCapMult<=1.001 then b.capSample=nil;return end
         if isWarfareFast and not b.warfareFastCapLogged then
             b.warfareFastCapLogged=true
             botFixLog(("AutoTest Warfare fast capture active: Capture=%ds"):format(b.opt.Capture))
@@ -6457,8 +9176,31 @@ local Ops=(function()
                         if prev and prev.owner==s.OwningTeam and value>0 then
                             if value>prev.value+.000001 and value-prev.value<.12 then
                                 local dt=math.min(1.5,now-prev.at)
-                                s[key]=math.min(.99999,prev.value+dt/math.max(1,b.opt.Capture))
-                                value=s[key]
+                                local newVal=value
+                                if wantBaseCap then
+                                    local baseTarget=math.min(.99999,prev.value+dt/math.max(1,b.opt.Capture))
+                                    if baseTarget>newVal then newVal=baseTarget end
+                                end
+                                if team==zTeam and zCapMult>1.001 then
+                                    local nativeDelta=value-prev.value
+                                    local zTarget=math.min(.99999,value+nativeDelta*(zCapMult-1.0))
+                                    if wantBaseCap then
+                                        local zFastTarget=math.min(.99999,prev.value+(dt/math.max(1,b.opt.Capture))*zCapMult)
+                                        if zFastTarget>zTarget then zTarget=zFastTarget end
+                                    end
+                                    if zTarget>newVal then newVal=zTarget end
+                                    local bucket=math.floor(newVal*4)
+                                    local logK="zCapLog_"..tostring(s.SectorIndex).."_"..tostring(bucket)
+                                    if bucket>=1 and not b[logK] then
+                                        b[logK]=true
+                                        botFixLog(("[ZOMBIE-CAP] sector=%d team=%d mult=%.2fx prog=%.3f->%.3f"):format(
+                                            s.SectorIndex,team,zCapMult,value,newVal))
+                                    end
+                                end
+                                if newVal>value then
+                                    s[key]=newVal
+                                    value=s[key]
+                                end
                             elseif math.abs(prev.value-value)<.000001 then at=math.max(prev.at,now-1) end
                         end
                         nextSet[k]={value=value,at=at,owner=s.OwningTeam}
@@ -6576,6 +9318,53 @@ local Ops=(function()
             guard(b,"impact",sound,b,p,now)
         end
         life.last=hp
+        -- Zombie Mod: if human player plays on the Zombie team, enforce melee-only & no vehicles!
+        local humanTeam=who(ps)
+        if isZombieTeam(b,humanTeam) then
+            if read(function() return p:IsSeated() end,false) then
+                pcall(function() p:ExitCurrentSeat() end)
+            end
+            if now>=(b.humanZombieEnforceAt or 0) then
+                b.humanZombieEnforceAt=now+1.0
+                local inv=p.Inventory
+                local cnt=nitems(inv,32)
+                local meleeW=nil
+                local hasNonMelee=false
+                for i=1,cnt do
+                    local iw=inv[i]
+                    if obj(iw) and kind(iw,"/Script/HLL.ShooterWeapon") then
+                        if Looks.isMeleeWeaponKey(extractWeaponKey(iw)) then
+                            meleeW=meleeW or iw
+                        else
+                            hasNonMelee=true
+                        end
+                    end
+                end
+                if not obj(meleeW) then
+                    local fi=effectiveFactionInfo(b,humanTeam,b.map)
+                    local pos=loc(p)
+                    if pos then
+                        local pose=trans(pos,0)
+                        meleeW=spawnRoleWeaponForBot(b,{num=0,team=humanTeam},b.game,b.gm,pose,p,Looks.meleeWeaponCandidates(fi))
+                    end
+                end
+                if obj(meleeW) and (hasNonMelee or not same(p.CurrentWeapon,meleeW)) then
+                    for i=1,cnt do
+                        local iw=inv[i]
+                        if obj(iw) and not same(iw,meleeW) then
+                            inv[i]=nil
+                            pcall(function() iw:SetActorHiddenInGame(true); iw:K2_DestroyActor() end)
+                        end
+                    end
+                    local idx1=(b.primary or 0)+1
+                    inv[idx1]=meleeW
+                    pcall(function() p:EquipSlot(b.primary or 0,false,false) end)
+                    if not same(p.CurrentWeapon,meleeW) then
+                        pcall(function() p.CurrentWeapon=meleeW; p:OnRep_CurrentWeapon(nil) end)
+                    end
+                end
+            end
+        end
     end
 
     local function all(name)
@@ -6735,6 +9524,20 @@ local Ops=(function()
             end
         end
     end
+    local function isSpgModel(name)
+        local s=tostring(name or ""):lower()
+        return s:find("brummbar",1,true)~=nil
+            or s:find("bishop",1,true)~=nil
+            or s:find("panzeriii",1,true)~=nil
+            or s:find("sherman_105",1,true)~=nil
+            or s:find("kv-2",1,true)~=nil
+            or s:find("kv2",1,true)~=nil
+            or s:find("churchill_avre",1,true)~=nil
+    end
+    local function isSpgActor(a,name)
+        if isSpgModel(name) then return true end
+        return obj(a) and kind(a,"/Script/HLL.SelfPropelledArtillery")
+    end
     local function registerCar(b,a,team)
         if not sameWorld(b,a) then return end
         local key=id(a)
@@ -6743,11 +9546,15 @@ local Ops=(function()
         local spec=b.models[name]
         if spec then
             b.classes[name]=a:GetClass()
+            local spg=isSpgActor(a,name)
             if not c then
                 local tm=team or teamOf(a) or spec.team
-                c={actor=a,key=key,name=name,keyName=name,team=tm,tank=spec.family=="tank",seats={},pos=loc(a),killerPS=pickTeamPS(b,tm)}
+                c={actor=a,key=key,name=name,keyName=name,team=tm,tank=(spec.family=="tank" or spec.family=="scout"),isRecon=(spec.family=="scout"),isSpg=spg,seats={},pos=loc(a),killerPS=pickTeamPS(b,tm)}
                 b.vehicles[key]=c
-            elseif team then c.team=team end
+            else
+                if team then c.team=team end
+                if c.isSpg==nil then c.isSpg=spg end
+            end
             if c.created or c.ai or c.emptyOnly then disableInactivity(a) end
         end
         for _,k in ipairs({"DriverSeat","LoaderSeat","GunnerSeat","CommanderSeat","FrontPassengerSeat"}) do
@@ -6915,11 +9722,7 @@ local Ops=(function()
         return true,w,ix
     end
     local function faction(b,t)
-        if t==1 then return "GER" end
-        local w=mapWeapon(2,b.map)
-        if w:find("Mosin") then return "RU" end
-        if w:find("LeeEnfield") or w:find("SMLE") then return "COM" end
-        return "US"
+        return effectiveFactionInfo(b,t,b.map).code
     end
     local function ensureCommanderPlatoon(b,ps)
         local pl=ps:GetPlatoon()
@@ -6983,6 +9786,7 @@ local Ops=(function()
     end
     local function commander(b,now)
         if b.opt.Commander~=1 or not b.hero then return end
+        if isZombieTeam(b,who(b.pc and b.pc.PlayerState)) then return end
         b.commandRole=b.commandRole or roleValue("ArmyCommander")
         local ps=b.pc.PlayerState
         if not b.commandRole or ps:GetPlayerRole()~=b.commandRole then return end
@@ -7125,14 +9929,128 @@ local Ops=(function()
         end
         return false
     end
-    local function footprint(b,p,a,relaxed)
-        local floor,hitActor,hitComp=ground(b,b.gm,p,650,1450)
+    local function getPlayableMapBounds(b)
+        if b.rawPlayBounds and b.rawPlayBoundsWorld==b.world then return b.rawPlayBounds end
+        local st=b.state
+        if not obj(st) then return nil end
+        local inPlayXs,inPlayYs={},{}
+        local xs,ys={},{}
+        local allXs,allYs={},{}
+        local metaW,metaH
+        read(function()
+            local meta=st.CachedMapMeta
+            if obj(meta) then
+                local mw=meta:GetSectorWidth()
+                local mh=meta:GetSectorHeight()
+                if type(mw)=="number" and mw>10000 and mw<100000 then metaW=mw end
+                if type(mh)=="number" and mh>10000 and mh<100000 then metaH=mh end
+            end
+            local a=st.m_sectors
+            local axHQ=st.AxisHQSectorIndex
+            local alHQ=st.AlliedHQSectorIndex
+            for i=1,nitems(a,128) do
+                local s=a[i]
+                local xy=s.WorldLocation2D
+                if xy and type(xy.X)=="number" and type(xy.Y)=="number" and (math.abs(xy.X)>1 or math.abs(xy.Y)>1) then
+                    allXs[#allXs+1]=xy.X; allYs[#allYs+1]=xy.Y
+                    local k=s.SectorIndex
+                    if k~=axHQ and k~=alHQ then
+                        xs[#xs+1]=xy.X; ys[#ys+1]=xy.Y
+                        if s.bInPlay then
+                            inPlayXs[#inPlayXs+1]=xy.X; inPlayYs[#inPlayYs+1]=xy.Y
+                        end
+                    end
+                end
+            end
+        end)
+        if #inPlayXs>=3 then xs=inPlayXs; ys=inPlayYs
+        elseif #xs<3 then xs=allXs; ys=allYs end
+        if #xs<2 then
+            for _,h in ipairs(b.bays or {}) do
+                if h and h.at then xs[#xs+1]=h.at.X; ys[#ys+1]=h.at.Y end
+            end
+        end
+        if #xs<2 then return nil end
+        local function span(list,metaStep)
+            table.sort(list)
+            local step=metaStep
+            if not step then
+                for i=2,#list do
+                    local d=list[i]-list[i-1]
+                    if d>=15000 and d<=60000 and (not step or d<step) then step=d end
+                end
+            end
+            return list[1],list[#list],(step or 39680)*0.5
+        end
+        local x0,x1,hx=span(xs,metaW)
+        local y0,y1,hy=span(ys,metaH)
+        b.rawPlayBounds={minX=x0-hx,maxX=x1+hx,minY=y0-hy,maxY=y1+hy}
+        b.rawPlayBoundsWorld=b.world
+        note(("[MapBounds] playable tank box X[%.0f,%.0f] Y[%.0f,%.0f] (secW=%.0f secH=%.0f inPlay=%d)"):format(
+            b.rawPlayBounds.minX,b.rawPlayBounds.maxX,b.rawPlayBounds.minY,b.rawPlayBounds.maxY,hx*2,hy*2,#inPlayXs))
+        return b.rawPlayBounds
+    end
+    local function isInsidePlayableMap(b,pos,marginCm)
+        if not pos then return false end
+        local m=marginCm or 0
+        if m<0 then return true end
+        local bb=getPlayableMapBounds(b)
+        if not bb then return true end
+        local maxSafeM=math.min(m,math.max(0,(bb.maxX-bb.minX)*0.25),math.max(0,(bb.maxY-bb.minY)*0.25))
+        return pos.X>=bb.minX+maxSafeM and pos.X<=bb.maxX-maxSafeM
+           and pos.Y>=bb.minY+maxSafeM and pos.Y<=bb.maxY-maxSafeM
+    end
+    local function clampPointToPlayableMap(b,pos,marginCm)
+        if not pos then return pos end
+        local bb=getPlayableMapBounds(b)
+        if not bb then return pos end
+        local m=math.min(marginCm or 4500,math.max(0,(bb.maxX-bb.minX)*0.25),math.max(0,(bb.maxY-bb.minY)*0.25))
+        return v3(clamp(pos.X,bb.minX+m,bb.maxX-m),clamp(pos.Y,bb.minY+m,bb.maxY-m),pos.Z)
+    end
+    local function footprint(b,p,a,relaxed,boundsMarginCm)
+        local bMargin=(boundsMarginCm==nil) and 4500 or boundsMarginCm
+        if bMargin>0 and not isInsidePlayableMap(b,p,bMargin) then return end
+        -- Wide vertical search (up=4500, down=6500) catches steep elevation shifts across Kursk / Hill 400 / El Alamein!
+        local floor,hitActor,hitComp=ground(b,b.gm,p,4500,6500)
         if not floor then return end
         if isVehicleOrWreckActor(b,hitActor,hitComp) then return end
-        local center=step(floor,0,0,125)
-        local ext=relaxed and v3(280,150,85) or v3(350,178,100)
+        local gndPos=step(floor,0,0,-99)
+        if bMargin>0 and not isInsidePlayableMap(b,gndPos,bMargin) then return end
+        if isPointUnderwater(b,b.gm,gndPos) then return end
+        if not isLandscapeSurface(hitActor,hitComp) then
+            local badSurf=isBadOrRoofSurface(b,b.gm,gndPos,hitActor,hitComp,true)
+            if badSurf then return end
+        end
+        -- 4-corner flatness & water/roof validation (+-220cm fwd/back x +-145cm left/right)
+        local fx,fy=math.cos(a),math.sin(a)
+        local rx,ry=-fy,fx
+        local minZ,maxZ=gndPos.Z,gndPos.Z
+        local maxDZ=relaxed and 95 or 72
+        local minNZ=relaxed and 0.80 or 0.85
+        for _,cOff in ipairs({{220,145},{220,-145},{-220,145},{-220,-145}}) do
+            local cx=gndPos.X+fx*cOff[1]+rx*cOff[2]
+            local cy=gndPos.Y+fy*cOff[1]+ry*cOff[2]
+            local ch,cat,cnz=trace(b,b.gm,v3(cx,cy,gndPos.Z+260),v3(cx,cy,gndPos.Z-320))
+            if not ch or not cat or (cnz and cnz>0 and cnz<minNZ) then return end
+            if cat.Z<minZ then minZ=cat.Z end
+            if cat.Z>maxZ then maxZ=cat.Z end
+        end
+        if (maxZ-minZ)>maxDZ then return end
+        -- Fixed BoxTrace height: floor is ALREADY at.Z+99cm! Offset +22cm -> at.Z+121cm with halfZ 82..92cm
+        -- spans at.Z+29..213cm (eliminates the old 1.24m vertical blind gap that missed low walls, hedges & rocks!)
+        local center=v3(gndPos.X,gndPos.Y,maxZ+121)
+        local ext=relaxed and v3(300,160,82) or v3(360,185,92)
         if b.sys:BoxTraceSingle(b.gm,center,step(center,0,0,4),ext,
             {Pitch=0,Yaw=math.deg(a),Roll=0},0,false,{},0,{},true,clearColor,clearColor,0) then return end
+        -- 14m forward exit runway check so tanks NEVER spawn nose-first into a wall/hedge/barn/trench!
+        for _,runDist in ipairs({650,1250}) do
+            local rHit,rAt,rNz=trace(b,b.gm,v3(gndPos.X+fx*220,gndPos.Y+fy*220,maxZ+95),
+                v3(gndPos.X+fx*runDist,gndPos.Y+fy*runDist,maxZ+95),false,0)
+            if rHit and rAt and (not rNz or rNz<0.70) then return end
+            local gHit,gAt,gNz=trace(b,b.gm,v3(gndPos.X+fx*runDist,gndPos.Y+fy*runDist,maxZ+240),
+                v3(gndPos.X+fx*runDist,gndPos.Y+fy*runDist,maxZ-280),false,0)
+            if not gHit or not gAt or (gNz and gNz>0 and gNz<0.70) or (maxZ-gAt.Z)>135 then return end
+        end
         local minVehDist=relaxed and 1400 or 1800
         for _,c in pairs(b.vehicles) do
             if c then
@@ -7149,7 +10067,7 @@ local Ops=(function()
             if wp and dist(wp,p)<minVehDist then return end
         end
         if b.here and dist(b.here,p)<520 then return end
-        return step(floor,0,0,44)
+        return v3(gndPos.X,gndPos.Y,maxZ+143)
     end
     local function catalog(b,name)
         return loadBlueprintClass(b,name)
@@ -7253,14 +10171,17 @@ local Ops=(function()
         if not obj(p) then return false end
         local okSeat,err=pcall(function()
             p.AutoPossessAI=0;p.AutoPossessPlayer=0;p.AutoReceiveInput=0;p.m_BackupTeam=c.team
+            pcall(function() p:SetActorHiddenInGame(true) end)
             -- Lightweight tanker visual fit (never added to b.slots or st.Bots; overhead indicators disabled!)
             local crewProxy={pawn=p,team=c.team,roleName=roleName,roleId=roleId,num=m.num,tag=m.tag,isTankCrew=true}
             pcall(setupModel,b,crewProxy,b.gm,b.map)
             finish(b.game,p,pose)
+            pcall(function() p:SetActorHiddenInGame(true) end)
             m.ai:Possess(p)
             m.ps.PlayingState=2
             m.ps.LastPawnRestartTime=now
             if crewProxy.outfit then pcall(Looks.apply,p,crewProxy.outfit,b,false,true,false) end
+            pcall(function() p:SetActorHiddenInGame(false) end)
             m.pawn=p
             m.bornAt=now
             pcall(function() p:Server_TryEnterSeatActor(seatObj) end)
@@ -7369,16 +10290,16 @@ local Ops=(function()
         for _,v in pairs(b.vehicles) do
             if v.tank and v.team~=t and v.pos and obj(v.actor) then
                 local d=dist(v.pos,cand)
-                if d<12000 then return false end
-                if d<maxTankLos then
+                if d<(relaxed and 9000 or 12000) then return false end
+                if not relaxed and d<maxTankLos then
                     local hit=b.sys:LineTraceSingle(b.gm,step(v.pos,0,0,220),step(cand,0,0,220),0,false,{v.actor},0,{},true,clearColor,clearColor,0)
-                    if not hit then return false end -- in enemy tank LOS
+                    if not hit then return false end -- in enemy tank LOS (relaxed on pass 2/3 so open maps like Kursk don't dump to HQ!)
                 end
             end
         end
         return true
     end
-    local function armorFrontPoint(b,t,overrideGoal,customDists)
+    local function armorFrontPoint(b,t,overrideGoal,customDists,excludePos)
         local td=b.director and b.director.teams[t]
         local hqPos,hqYaw=nearest(b,t)
         if not hqPos then return end
@@ -7393,6 +10314,10 @@ local Ops=(function()
         local minD=12000
         local maxD=math.max(18000,goalToHq-3500)
         local baseCm=((b.opt and b.opt.TankSpawnDist) or 360)*100
+        local function interpZ(d)
+            local frac=clamp(d/math.max(1000,goalToHq),0,1)
+            return goal.Z+(hqPos.Z-goal.Z)*frac
+        end
         local function buildDists(rawList)
             local out,seen={},{}
             local function add(d)
@@ -7410,6 +10335,7 @@ local Ops=(function()
         local dists=buildDists(customDists or {baseCm,baseCm-3000,baseCm+3000,baseCm+6000,baseCm-6000,baseCm+10000})
         local lats={0,2200,-2200,4500,-4500,6800,-6800,9200,-9200}
         local function tooCloseToRecentSpawn(cand)
+            if excludePos and dist(excludePos,cand)<6000 then return true end
             local hist=b.lastTankSpawns and b.lastTankSpawns[t]
             if not hist then return false end
             for _,prev in ipairs(hist) do
@@ -7420,35 +10346,161 @@ local Ops=(function()
         for pass=1,2 do
             local relaxed=(pass==2)
             for _,d in ipairs(dists) do
+                local zEst=interpZ(d)
                 for _,lat in ipairs(lats) do
                     local raw=step(aim(goal,backYaw,d),math.cos(sideYaw)*lat,math.sin(sideYaw)*lat)
-                    local at=footprint(b,raw,fwdYaw,false)
-                    if at and (pass~=1 or not tooCloseToRecentSpawn(at)) and safeTankSpotFromEnemy(b,t,at,relaxed) then
-                        note(("armorfront team=%d pass=%d dist=%.0fm base=%.0fm at=(%.0f,%.0f)"):format(
-                            t,pass,dist(at,goal)*.01,baseCm*.01,at.X,at.Y))
-                        return at,bearing(at,goal),"armorfront"
+                    raw.Z=zEst
+                    if isInsidePlayableMap(b,raw,4500) and not (excludePos and dist(excludePos,raw)<6000) then
+                        local at=footprint(b,raw,fwdYaw,relaxed,4500)
+                        if at and (pass~=1 or not tooCloseToRecentSpawn(at)) and safeTankSpotFromEnemy(b,t,at,relaxed) then
+                            note(("armorfront team=%d pass=%d dist=%.0fm base=%.0fm at=(%.0f,%.0f)"):format(
+                                t,pass,dist(at,goal)*.01,baseCm*.01,at.X,at.Y))
+                            return at,bearing(at,goal),"armorfront"
+                        end
                     end
                 end
             end
         end
         -- Pass 3: wide 12-azimuth friendly-hemisphere search (fixes dense forest/cliff maps like Hill 400 / Omaha!)
-        local pass3Dists=buildDists({baseCm-4000,baseCm,baseCm+6000,baseCm+12000,baseCm+18000})
+        local pass3Dists=buildDists(customDists or {baseCm-4000,baseCm,baseCm+6000,baseCm+12000,baseCm+18000})
         for _,d in ipairs(pass3Dists) do
+            local zEst=interpZ(d)
             for _,ao in ipairs({0,.35,-.35,.70,-.70,1.05,-1.05,1.40,-1.40,1.75,-1.75}) do
                 local raw=aim(goal,backYaw+ao,d)
-                local at=footprint(b,raw,bearing(raw,goal),true)
-                if at and safeTankSpotFromEnemy(b,t,at,true) then
-                    note(("armorfront team=%d pass=3 dist=%.0fm base=%.0fm at=(%.0f,%.0f)"):format(
-                        t,dist(at,goal)*.01,baseCm*.01,at.X,at.Y))
-                    return at,bearing(at,goal),"armorfront"
+                raw.Z=zEst
+                if isInsidePlayableMap(b,raw,4500) and not (excludePos and dist(excludePos,raw)<6000) then
+                    local at=footprint(b,raw,bearing(raw,goal),true,4500)
+                    if at and safeTankSpotFromEnemy(b,t,at,true) then
+                        note(("armorfront team=%d pass=3 dist=%.0fm base=%.0fm at=(%.0f,%.0f)"):format(
+                            t,dist(at,goal)*.01,baseCm*.01,at.X,at.Y))
+                        return at,bearing(at,goal),"armorfront"
+                    end
                 end
             end
         end
         return hqPos,hqYaw,"hq"
     end
-    local function rearGarrisonTankPoint(b,t)
+    -- Tank Battle Mode: dispersed perimeter spawning JUST OUTSIDE the active objective's 4-grid block
+    -- (2x2 grid = 400m x 400m, half-extent = 200m), strictly inside playable map bounds & out of water!
+    -- Concentrates spawns cleanly around 220m..360m on the team's approach & left/right flanks so tanks
+    -- roll right into battle without getting scattered across the entire 1200m map frontage or back at HQ!
+    local function dispersedTankSpawnPoint(b,t,overrideGoal,excludePos)
         local td=b.director and b.director.teams[t]
-        local goal=(td and td.atk and td.atk.at) or (td and td.def and td.def.at) or field(b,t)
+        local bases=b.state and getBases(b.state,b.map) or nil
+        local teamBays={}
+        for _,h in ipairs(b.bays or {}) do
+            if h.team==t then teamBays[#teamBays+1]=h end
+        end
+        if #teamBays==0 and bases and bases[t] then
+            for _,h in ipairs(bases[t]) do teamBays[#teamBays+1]=h end
+        end
+        local hqPos,hqYaw=nearest(b,t)
+        if not hqPos then return end
+        local goal=overrideGoal or (td and td.atk and td.atk.at) or (td and td.def and td.def.at) or field(b,t)
+        if not goal then return hqPos,hqYaw,"hq" end
+
+        b.tbSpawnLaneIdx=b.tbSpawnLaneIdx or {[1]=0,[2]=0}
+        b.tbSpawnLaneIdx[t]=b.tbSpawnLaneIdx[t]+1
+
+        local backYaw=bearing(goal,hqPos)
+        local fwdYaw=bearing(hqPos,goal)
+        local goalToHq=dist(goal,hqPos)
+        -- 4-grid block half-extent is 200m (20000cm); place perimeter ring just OUTSIDE it (215m..360m)!
+        local minD=20500
+        local maxD=math.max(24000,math.min(40000,goalToHq-2500))
+        local function interpZ(d)
+            local frac=clamp(d/math.max(1000,goalToHq),0,1)
+            return goal.Z+(hqPos.Z-goal.Z)*frac
+        end
+        local depthShift=((b.tbSpawnLaneIdx[t]%3)-1)*2400 -- -24m, 0m, +24m stagger
+        local rawDists={24000+depthShift,26500,29500,22000,33000,36500,19500}
+        local dists,seenD={},{}
+        for _,d in ipairs(rawDists) do
+            local cd=math.floor(clamp(d,minD,maxD)+0.5)
+            if not seenD[cd] then seenD[cd]=true; dists[#dists+1]=cd end
+        end
+
+        -- 9 interleaved azimuth slots spanning -68 deg .. +68 deg around the 4-grid exterior on the
+        -- friendly approach + left/right flanks (tight ~+-210m..+-320m around the 4-grid perimeter!)
+        local baseAngles={0.0,-0.44,0.44,-0.86,0.86,-0.22,0.22,-1.18,1.18}
+        local startSlot=((b.tbSpawnLaneIdx[t]-1)%#baseAngles)+1
+        local slotAngles={}
+        for i=0,#baseAngles-1 do
+            local idx=((startSlot+i-1)%#baseAngles)+1
+            slotAngles[#slotAngles+1]={ang=baseAngles[idx],slot=idx}
+        end
+
+        local safeMargin=4500
+
+        local function clearOfFriendliesAndRecent(cand,minTankGap,minHistGap)
+            if excludePos and dist(excludePos,cand)<6500 then return false end
+            for _,v in pairs(b.vehicles or {}) do
+                if v and v.tank and v.team==t and v.pos and live(v) and dist(v.pos,cand)<minTankGap then
+                    return false
+                end
+            end
+            local hist=b.lastTankSpawns and b.lastTankSpawns[t]
+            if hist then
+                for _,prev in ipairs(hist) do
+                    if prev and dist(prev,cand)<minHistGap then return false end
+                end
+            end
+            return true
+        end
+
+        local passSpecs={
+            {relaxed=false,tankGap=5200,histGap=4200},
+            {relaxed=true, tankGap=3400,histGap=2800},
+            {relaxed=true, tankGap=2200,histGap=1800},
+            {relaxed=true, tankGap=1400,histGap=1200},
+        }
+        for pIdx,ps in ipairs(passSpecs) do
+            for _,sl in ipairs(slotAngles) do
+                local az=backYaw+sl.ang
+                for _,d in ipairs(dists) do
+                    local raw=aim(goal,az,d)
+                    raw.Z=interpZ(d)
+                    if isInsidePlayableMap(b,raw,safeMargin)
+                        and clearOfFriendliesAndRecent(raw,ps.tankGap*0.8,ps.histGap*0.8) then
+                        local at=footprint(b,raw,bearing(raw,goal),ps.relaxed,4500)
+                        if at and isInsidePlayableMap(b,at,safeMargin-500)
+                            and not isPointOrHaloUnderwater(b,b.gm,at,450)
+                            and clearOfFriendliesAndRecent(at,ps.tankGap,ps.histGap)
+                            and safeTankSpotFromEnemy(b,t,at,ps.relaxed) then
+                            note(("[TANK-BATTLE-SPAWN] team=%d slot=%d(ang=%.0fdeg) pass=%d dist=%.0fm at=(%.0f,%.0f)"):format(
+                                t,sl.slot,math.deg(sl.ang),pIdx,dist(at,goal)*.01,at.X,at.Y))
+                            return at,bearing(at,goal),"tbdispersed"
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Fallback: rotate across ALL 3 HQ bays so HQ reinforcements also stay dispersed & in-bounds!
+        if #teamBays>0 then
+            for i=0,#teamBays-1 do
+                local bay=teamBays[((b.tbSpawnLaneIdx[t]+i-1)%#teamBays)+1]
+                if bay and bay.at then
+                    local at=footprint(b,bay.at,bearing(bay.at,goal),true,1000)
+                    if at and clearOfFriendliesAndRecent(at,2200,1600) then
+                        return at,bearing(at,goal),"tbhq_rot"
+                    end
+                end
+            end
+        end
+        return armorFrontPoint(b,t,overrideGoal,nil,excludePos)
+    end
+    local function spgFirePoint(b,t,overrideGoal,modelName,excludePos)
+        local low=tostring(modelName or ""):lower()
+        local isShortRange=(low:find("churchill_avre",1,true)~=nil)
+        local spgDists=isShortRange
+            and {19500,18000,21000,16500,22000}
+            or  {46000,42000,50000,38000,54000}
+        return armorFrontPoint(b,t,overrideGoal,spgDists,excludePos)
+    end
+    local function rearGarrisonTankPoint(b,t,overrideGoal,excludePos,preferClosestToFront)
+        local td=b.director and b.director.teams[t]
+        local goal=overrideGoal or (td and td.atk and td.atk.at) or (td and td.def and td.def.at) or field(b,t)
         local hqPos,hqYaw=nearest(b,t)
         local baseCm=((b.opt and b.opt.TankSpawnDist) or 360)*100
         local rearGars={}
@@ -7460,7 +10512,7 @@ local Ops=(function()
                     local gp=loc(a)
                     if gp then
                         local dGoal=dist(gp,goal)
-                        if dGoal>=14000 and dGoal<=50000 then
+                        if dGoal>=10000 and dGoal<=55000 then
                             local friendlyHemi=true
                             if hqPos then
                                 local dotH=(gp.X-goal.X)*(hqPos.X-goal.X)+(gp.Y-goal.Y)*(hqPos.Y-goal.Y)
@@ -7473,12 +10525,18 @@ local Ops=(function()
                     end
                 end
             end
-            table.sort(rearGars,function(a,c)
-                if a.score~=c.score then return a.score<c.score end
-                return a.dGoal<c.dGoal
-            end)
+            if preferClosestToFront then
+                table.sort(rearGars,function(a,c)
+                    return a.dGoal<c.dGoal
+                end)
+            else
+                table.sort(rearGars,function(a,c)
+                    if a.score~=c.score then return a.score<c.score end
+                    return a.dGoal<c.dGoal
+                end)
+            end
         end
-        local radii={2800,4500,6500,8500}
+        local radii={2500,4000,6000,8000}
         local azimuths={0,.45,-.45,.90,-.90,1.35,-1.35,1.80,-1.80,2.35,-2.35,math.pi}
         for _,gr in ipairs(rearGars) do
             local gp=gr.pos
@@ -7489,29 +10547,31 @@ local Ops=(function()
                 for _,r in ipairs(radii) do
                     for _,ao in ipairs(azimuths) do
                         local cand=aim(gp,backYaw+ao,r)
-                        local candYaw=bearing(cand,goal)
-                        local at=footprint(b,cand,candYaw,relaxed)
-                        if at and safeTankSpotFromEnemy(b,t,at,relaxed) then
-                            local yaw=bearing(at,goal)
-                            note(("reargr team=%d source=reargr grDist=%.0fm offset=%.0fm pass=%d at=(%.0f,%.0f)"):format(
-                                t,gr.dGoal*.01,dist(at,gp)*.01,pass,at.X,at.Y))
-                            return at,yaw
+                        if not excludePos or dist(cand,excludePos)>=6000 then
+                            local candYaw=bearing(cand,goal)
+                            local at=footprint(b,cand,candYaw,relaxed)
+                            if at and (not excludePos or dist(at,excludePos)>=6000) and safeTankSpotFromEnemy(b,t,at,relaxed) then
+                                local yaw=bearing(at,goal)
+                                note(("reargr team=%d source=reargr closest=%d grDist=%.0fm offset=%.0fm pass=%d at=(%.0f,%.0f)"):format(
+                                    t,preferClosestToFront and 1 or 0,gr.dGoal*.01,dist(at,gp)*.01,pass,at.X,at.Y))
+                                return at,yaw,"reargr"
+                            end
                         end
                     end
                 end
             end
         end
-        local fPos,fYaw,fSrc=armorFrontPoint(b,t)
+        local fPos,fYaw,fSrc=armorFrontPoint(b,t,overrideGoal,nil,excludePos)
         if fPos and fYaw then
-            local srcTag=(fSrc=="armorfront") and "armorfront_fallback" or "hq_fallback"
-            note(("reargr team=%d source=%s rearGRs=%d at=(%.0f,%.0f)"):format(
+            local srcTag=(fSrc=="armorfront") and "armorfront" or (fSrc or "hq")
+            note(("reargr team=%d source=%s_fallback rearGRs=%d at=(%.0f,%.0f)"):format(
                 t,srcTag,#rearGars,fPos.X,fPos.Y))
-            return fPos,fYaw
+            return fPos,fYaw,srcTag
         end
         if hqPos and hqYaw then
             note(("reargr team=%d source=hq_fallback rearGRs=%d at=(%.0f,%.0f)"):format(
                 t,#rearGars,hqPos.X,hqPos.Y))
-            return hqPos,hqYaw
+            return hqPos,hqYaw,"hq"
         end
     end
     local function scanAllWreckActors(b)
@@ -7709,7 +10769,7 @@ local Ops=(function()
             },
             medium={
                 winter={{"bp_panzerivwinter_c"},{"bp_panzeriv_c"}},
-                desert={{"bp_panzeriv_na_c","bp_panzeriii_c"},{"bp_panzeriv_c"}},
+                desert={{"bp_panzeriv_na_c"},{"bp_panzeriv_c"}},
                 std={{"bp_panzeriv_c"},{}}
             },
             heavy={
@@ -7747,9 +10807,9 @@ local Ops=(function()
                 std={{"bp_t34_76_c"},{}}
             },
             heavy={
-                winter={{"bp_is_1_winter_c"},{"bp_is_1_c","bp_kv-2_wintervariant_c","bp_kv-2_c"}},
-                desert={{"bp_is_1_c"},{"bp_kv-2_c"}},
-                std={{"bp_is_1_c"},{"bp_is_1_winter_c","bp_kv-2_c"}}
+                winter={{"bp_is_1_winter_c"},{"bp_is_1_c"}},
+                desert={{"bp_is_1_c"},{}},
+                std={{"bp_is_1_c"},{"bp_is_1_winter_c"}}
             }
         },
         COM={
@@ -7768,6 +10828,77 @@ local Ops=(function()
                 desert={{"bp_churchillmk7_c","bp_firefly_na_c"},{"bp_churchill_c","bp_firefly_c"}},
                 std={{"bp_churchillmk7_c","bp_firefly_c"},{"bp_churchill_c"}}
             }
+        }
+    }
+    -- Dedicated Recon / Armored Car pools per faction & climate (Tank Battle Recon category)
+    local RECON_POOLS={
+        GER={
+            winter={{"bp_pumawinter_c"},{"bp_puma_c"}},
+            desert={{"bp_puma_na_c"},{"bp_puma_c"}},
+            std={{"bp_puma_c"},{}}
+        },
+        US={
+            winter={{"bp_greyhoundwinter_c"},{"bp_greyhound_c"}},
+            desert={{"bp_greyhound_c"},{"bp_greyhoundwinter_c"}},
+            std={{"bp_greyhound_c"},{}}
+        },
+        RU={
+            winter={{"bp_ba_10_winter_c"},{"bp_ba_10_c"}},
+            desert={{"bp_ba_10_c"},{}},
+            std={{"bp_ba_10_c"},{}}
+        },
+        COM={
+            winter={{"bp_daimler_c","bp_daimler_can_c"},{"bp_daimler_na_c"}},
+            desert={{"bp_daimler_na_c"},{"bp_daimler_c"}},
+            std={{"bp_daimler_c","bp_daimler_can_c"},{"bp_daimler_na_c"}}
+        }
+    }
+    local function tbVehicleCategory(name,isSpg,isRecon)
+        local s=tostring(name or ""):lower()
+        if isSpg or isSpgModel(s) then return "spg" end
+        if isRecon or s:find("puma",1,true) or s:find("greyhound",1,true) or s:find("ba_10",1,true) or s:find("daimler",1,true) then
+            return "recon"
+        end
+        if s:find("luchs",1,true) or s:find("stuart",1,true) or s:find("t70",1,true) or s:find("tetrarch",1,true) then
+            return "light"
+        end
+        if s:find("tiger",1,true) or s:find("panther",1,true) or s:find("jumbo",1,true) or s:find("is_1",1,true)
+            or s:find("churchill",1,true) or s:find("firefly",1,true) then
+            return "heavy"
+        end
+        return "medium"
+    end
+    local function isTbCategoryAllowed(b,cat)
+        local o=b and b.opt
+        if not o then return true end
+        if cat=="spg" then return o.TankBattleAllowSpg==1 end
+        if cat=="recon" then return o.TankBattleAllowRecon==1 end
+        if cat=="light" then return o.TankBattleAllowLight==1 end
+        if cat=="medium" then return o.TankBattleAllowMedium==1 end
+        if cat=="heavy" then return o.TankBattleAllowHeavy==1 end
+        return true
+    end
+    -- Dedicated AI SPG (Self-Propelled Artillery) pools per faction & climate (max 1/faction, excluded from tank caps)
+    local SPG_POOLS={
+        GER={
+            winter={{"bp_strumpanzer_iv_brummbar_wintervariant_c"},{"bp_strumpanzer_iv_brummbar_c","bp_panzeriii_c"}},
+            desert={{"bp_panzeriii_c"},{"bp_strumpanzer_iv_brummbar_c"}},
+            std={{"bp_strumpanzer_iv_brummbar_c"},{"bp_panzeriii_c"}}
+        },
+        US={
+            winter={{"bp_sherman_105m_wintervariant_c"},{"bp_sherman_105m_c"}},
+            desert={{"bp_sherman_105m_c"},{"bp_sherman_105m_wintervariant_c"}},
+            std={{"bp_sherman_105m_c"},{"bp_sherman_105m_wintervariant_c"}}
+        },
+        RU={
+            winter={{"bp_kv-2_wintervariant_c"},{"bp_kv-2_c"}},
+            desert={{"bp_kv-2_c"},{"bp_kv-2_wintervariant_c"}},
+            std={{"bp_kv-2_c"},{"bp_kv-2_wintervariant_c"}}
+        },
+        COM={
+            winter={{"bp_churchill_avre_c","bp_churchill_avre_can_c"},{"bp_bishop_c"}},
+            desert={{"bp_bishop_c"},{"bp_churchill_avre_c"}},
+            std={{"bp_churchill_avre_c","bp_churchill_avre_can_c"},{"bp_bishop_c"}}
         }
     }
     local function shuffledCopy(list)
@@ -7804,8 +10935,9 @@ local Ops=(function()
         end
     end
     local function tankCandidatesFor(b,t,forBalance)
-        local f=faction(b,t)
-        local clim=mapClimate(b.map)
+        local fi=effectiveFactionInfo(b,t,b.map)
+        local f=fi.code
+        local clim=fi.desert and "desert" or mapClimate(b.map)
         local fPool=TANK_POOLS[f] or TANK_POOLS.US
         local tierVal=(b.opt and b.opt.TankTier) or 0
         local tierOrder=tiersForSetting(tierVal,forBalance)
@@ -7824,9 +10956,310 @@ local Ops=(function()
         end
         return out,tierOrder[1] or "medium"
     end
+    local function tankBattleCandidatesFor(b,t,plan)
+        local fi=effectiveFactionInfo(b,t,b.map)
+        local f=fi.code
+        local clim=fi.desert and "desert" or mapClimate(b.map)
+        local fPool=TANK_POOLS[f] or TANK_POOLS.US
+        local o=b and b.opt or {}
+        local allow={
+            spg=(o.TankBattleAllowSpg~=0),
+            recon=(o.TankBattleAllowRecon~=0),
+            light=(o.TankBattleAllowLight~=0),
+            medium=(o.TankBattleAllowMedium~=0),
+            heavy=(o.TankBattleAllowHeavy~=0),
+        }
+        if not (allow.spg or allow.recon or allow.light or allow.medium or allow.heavy) then
+            allow.spg=true;allow.recon=true;allow.light=true;allow.medium=true;allow.heavy=true
+        end
+        local lPct=(plan and plan.L) or 20
+        local mPct=(plan and plan.M) or 45
+        local hPct=(plan and plan.H) or 35
+        -- Weight ONLY enabled categories cleanly; disabled categories NEVER enter candidates!
+        local weighted={}
+        local totalW=0
+        local function addCat(cat,w)
+            if allow[cat] then
+                local ww=math.max(1,w)
+                weighted[#weighted+1]={cat=cat,w=ww}
+                totalW=totalW+ww
+            end
+        end
+        addCat("heavy",hPct)
+        addCat("medium",mPct)
+        addCat("light",lPct)
+        addCat("recon",math.max(12,math.floor(lPct*0.85)))
+        addCat("spg",math.max(12,math.floor(mPct*0.45)))
+        local roll=math.random()*math.max(1,totalW)
+        local pickedIdx=1
+        local acc=0
+        for i,item in ipairs(weighted) do
+            acc=acc+item.w
+            if roll<=acc then pickedIdx=i;break end
+        end
+        local tierOrder={weighted[pickedIdx].cat}
+        for i,item in ipairs(weighted) do
+            if i~=pickedIdx then tierOrder[#tierOrder+1]=item.cat end
+        end
+        local out,seen={},{}
+        for _,cat in ipairs(tierOrder) do
+            local pair=nil
+            if cat=="spg" then
+                local sp=SPG_POOLS[f] or SPG_POOLS.US
+                pair=sp and (sp[clim] or sp.std)
+            elseif cat=="recon" then
+                local rp=RECON_POOLS[f] or RECON_POOLS.US
+                pair=rp and (rp[clim] or rp.std)
+            else
+                local tp=fPool[cat]
+                pair=tp and (tp[clim] or tp.std)
+            end
+            if pair then
+                for _,nm in ipairs(shuffledCopy(pair[1] or {})) do
+                    if not seen[nm] and (cat=="spg" or cat=="recon" or hasRotatingTurret(nm)) then seen[nm]=true; out[#out+1]=nm end
+                end
+                for _,nm in ipairs(pair[2] or {}) do
+                    if not seen[nm] and (cat=="spg" or cat=="recon" or hasRotatingTurret(nm)) then seen[nm]=true; out[#out+1]=nm end
+                end
+            end
+        end
+        return out,tierOrder[1] or "medium"
+    end
+    local function readTankBattlePlan(b,now)
+        local baseDef=(b.opt and b.opt.TankBattleBaseTanks) or 5
+        local base1=(b.opt and b.opt.TankBattleBaseTanksTeam1) or baseDef
+        local base2=(b.opt and b.opt.TankBattleBaseTanksTeam2) or baseDef
+        local maxCap=(b.opt and b.opt.TankBattleMaxTanks) or 0
+        local hardMax=(maxCap>0) and maxCap or 999
+        b.tbPlan=b.tbPlan or {[1]={target=math.min(base1,hardMax),L=20,M=45,H=35,cd=18,surge=false,dom=0},[2]={target=math.min(base2,hardMax),L=20,M=45,H=35,cd=18,surge=false,dom=0}}
+        if now<(b.tbPlanAt or 0) then return b.tbPlan end
+        b.tbPlanAt=now+1.5
+        local f=open("tank_battle_plan.txt")
+        if not f then
+            b.tbPlan[1].target=math.max(1,math.min(hardMax,base1))
+            b.tbPlan[2].target=math.max(1,math.min(hardMax,base2))
+            return b.tbPlan
+        end
+        local raw=f:read("*l")
+        f:close()
+        if not raw or raw=="" then return b.tbPlan end
+        local p={}
+        for tok in raw:gmatch("[^|]+") do p[#p+1]=tonumber(tok) end
+        if #p>=15 then
+            b.tbPlan[1]={target=math.max(1,math.min(hardMax,math.floor(p[2] or base1))),L=p[3] or 20,M=p[4] or 45,H=p[5] or 35,cd=math.max(4,p[6] or 18),surge=(p[7]==1),dom=p[8] or 0}
+            b.tbPlan[2]={target=math.max(1,math.min(hardMax,math.floor(p[9] or base2))),L=p[10] or 20,M=p[11] or 45,H=p[12] or 35,cd=math.max(4,p[13] or 18),surge=(p[14]==1),dom=p[15] or 0}
+        end
+        return b.tbPlan
+    end
+    local function spgCandidatesFor(b,t)
+        local fi=effectiveFactionInfo(b,t,b.map)
+        local f=fi.code
+        local clim=fi.desert and "desert" or mapClimate(b.map)
+        local fPool=SPG_POOLS[f] or SPG_POOLS.US
+        local pair=fPool[clim] or fPool.std
+        local out,seen={},{}
+        if pair then
+            for _,nm in ipairs(shuffledCopy(pair[1] or {})) do
+                if not seen[nm] then seen[nm]=true; out[#out+1]=nm end
+            end
+            for _,nm in ipairs(pair[2] or {}) do
+                if not seen[nm] then seen[nm]=true; out[#out+1]=nm end
+            end
+        end
+        return out
+    end
     local VEHICLE_ALIASES={
         bp_panther6_c="bp_panther_max_c",
     }
+    local HQ_VEHICLE_POOLS={
+        GER={
+            transport={std="bp_opelblitz_transport_c",winter="bp_opelblitzwinter_transport_c",desert="bp_opelblitz_transport_na_c"},
+            supply={std="bp_opelblitz_supply_c",winter="bp_opelblitzwinter_supply_c",desert="bp_opelblitz_supply_na_c"},
+            jeep={std="bp_kubelwagen_c",winter="bp_kubelwagenwinter_c",desert="bp_kubelwagen_na_c"},
+            jeep_supply={std="bp_kubelwagen_supply_c",winter="bp_kubelwagenwinter_supply_c",desert="bp_kubelwagen_na_supply_c"},
+            halftrack={std="bp_halftrack_ger_c",winter="bp_halftrackwinter_ger_c",desert="bp_halftrack_ger_na_c"},
+            scout={std="bp_puma_c",winter="bp_pumawinter_c",desert="bp_puma_na_c"},
+            light={std="bp_luchs_c",winter="bp_luchswinter_c",desert="bp_luchs_na_c"},
+            medium={std="bp_panzeriv_c",winter="bp_panzerivwinter_c",desert="bp_panzeriv_na_c"},
+            heavy={std="bp_tiger_c",winter="bp_tigerwinter_c",desert="bp_tiger_na_c"},
+            spg={std="bp_strumpanzer_iv_brummbar_c",winter="bp_strumpanzer_iv_brummbar_wintervariant_c",desert="bp_panzeriii_c"},
+        },
+        US={
+            transport={std="bp_gmcdeuce_transport_c",winter="bp_gmcdeucewinter_transport_c",desert="bp_gmcdeuce_transport_c"},
+            supply={std="bp_gmcdeuce_supply_c",winter="bp_gmcdeucewinter_supply_c",desert="bp_gmcdeuce_supply_c"},
+            jeep={std="bp_jeepus_c",winter="bp_jeepwinterus_c",desert="bp_jeepus_c"},
+            jeep_supply={std="bp_jeepus_supply_c",winter="bp_jeepwinterus_supply_c",desert="bp_jeepus_supply_c"},
+            halftrack={std="bp_halftrack_us_c",winter="bp_halftrackwinter_us_c",desert="bp_halftrack_us_c"},
+            scout={std="bp_greyhound_c",winter="bp_greyhoundwinter_c",desert="bp_greyhound_c"},
+            light={std="bp_stuart_c",winter="bp_stuartwinter_c",desert="bp_m3_stuart_honey_c"},
+            medium={std="bp_sherman_m4a3_75_w_c",winter="bp_shermanwinter_m4a3_75_w_c",desert="bp_sherman_m4a3_75_w_c"},
+            heavy={std="bp_sherman_jumbo_76mm_c",winter="bp_shermanwinter_jumbo_76mm_c",desert="bp_sherman_jumbo_76mm_c"},
+            spg={std="bp_sherman_105m_c",winter="bp_sherman_105m_wintervariant_c",desert="bp_sherman_105m_c"},
+        },
+        RU={
+            transport={std="bp_zis_5_transport_c",winter="bp_zis_5_transport_winter_c",desert="bp_zis_5_transport_c"},
+            supply={std="bp_zis_5_supply_c",winter="bp_zis_5_supply_winter_c",desert="bp_zis_5_supply_c"},
+            jeep={std="bp_gaz67_c",winter="bp_gaz68_winter_c",desert="bp_gaz67_c"},
+            jeep_supply={std="bp_gaz67_supply_c",winter="bp_gaz67_winter_supply_c",desert="bp_gaz67_supply_c"},
+            halftrack={std="bp_halftrack_ru_c",winter="bp_halftrack_ru_winter_c",desert="bp_halftrack_ru_c"},
+            scout={std="bp_ba_10_c",winter="bp_ba_10_winter_c",desert="bp_ba_10_c"},
+            light={std="bp_t70_c",winter="bp_t70_winter_c",desert="bp_t70_c"},
+            medium={std="bp_t34_76_c",winter="bp_t34_77_winter_c",desert="bp_t34_76_c"},
+            heavy={std="bp_is_1_c",winter="bp_is_1_winter_c",desert="bp_is_1_c"},
+            spg={std="bp_kv-2_c",winter="bp_kv-2_wintervariant_c",desert="bp_kv-2_c"},
+        },
+        COM={
+            transport={std="bp_bedford_transport_c",winter="bp_bedford_transport_c",desert="bp_bedford_transport_na_c"},
+            supply={std="bp_bedford_supply_c",winter="bp_bedford_supply_c",desert="bp_bedford_supply_na_c"},
+            jeep={std="bp_jeepcom_c",winter="bp_jeepcom_c",desert="bp_jeepcom_na_c"},
+            jeep_supply={std="bp_jeepcom_supply_c",winter="bp_jeepcom_supply_c",desert="bp_jeepcom_na_supply_c"},
+            halftrack={std="bp_halftrack_uk_c",winter="bp_halftrack_uk_c",desert="bp_halftrack_uk_na_c"},
+            scout={std="bp_daimler_c",winter="bp_daimler_c",desert="bp_daimler_na_c"},
+            light={std="bp_tetrarch_c",winter="bp_tetrarch_c",desert="bp_tetrarch_na_c"},
+            medium={std="bp_cromwell_c",winter="bp_cromwell_c",desert="bp_cromwell_na_c"},
+            heavy={std="bp_churchillmk7_c",winter="bp_churchillmk7_c",desert="bp_firefly_na_c"},
+            spg={std="bp_churchill_avre_c",winter="bp_churchill_avre_c",desert="bp_bishop_c"},
+        },
+    }
+    local function classifyVehicleArchetypeLua(nm)
+        local s=tostring(nm or ""):lower()
+        if s=="" then return nil end
+        if s:find("halftrack",1,true) then return "halftrack" end
+        if s:find("jeep",1,true) or s:find("kubel",1,true) or s:find("gaz67",1,true) or s:find("gaz68",1,true) then
+            return s:find("supply",1,true) and "jeep_supply" or "jeep"
+        end
+        if s:find("opel",1,true) or s:find("gmc",1,true) or s:find("deuce",1,true) or s:find("zis",1,true) or s:find("bedford",1,true) or s:find("ford",1,true) then
+            return s:find("supply",1,true) and "supply" or "transport"
+        end
+        if isSpgModel(s) then return "spg" end
+        if s:find("puma",1,true) or s:find("greyhound",1,true) or s:find("ba_10",1,true) or s:find("daimler",1,true) then return "scout" end
+        if s:find("luchs",1,true) or s:find("stuart",1,true) or s:find("t70",1,true) or s:find("tetrarch",1,true) then return "light" end
+        if s:find("tiger",1,true) or s:find("panther",1,true) or s:find("jumbo",1,true) or s:find("is_1",1,true) or s:find("churchill",1,true) or s:find("firefly",1,true) then return "heavy" end
+        if s:find("panzeriv",1,true) or s:find("sherman",1,true) or s:find("t34",1,true) or s:find("cromwell",1,true) or s:find("crusader",1,true) then return "medium" end
+        return nil
+    end
+    local function classifyVehicleFactionLua(nm)
+        local s=tostring(nm or ""):lower()
+        local isNa=(s:find("_na",1,true)~=nil)
+        if s:find("t34",1,true) or s:find("t70",1,true) or s:find("is_1",1,true) or s:find("kv-2",1,true) or s:find("ba_10",1,true) or s:find("zis",1,true) or s:find("gaz67",1,true) or s:find("gaz68",1,true) or s:find("_ru",1,true) then
+            return "RU",false
+        end
+        if s:find("cromwell",1,true) or s:find("crusader",1,true) or s:find("churchill",1,true) or s:find("firefly",1,true) or s:find("tetrarch",1,true) or s:find("daimler",1,true) or s:find("bedford",1,true) or s:find("bishop",1,true) or s:find("jeepcom",1,true) or s:find("stuart_honey",1,true) or s:find("_uk",1,true) then
+            return "COM",isNa
+        end
+        if s:find("panzer",1,true) or s:find("tiger",1,true) or s:find("panther",1,true) or s:find("luchs",1,true) or s:find("puma",1,true) or s:find("opel",1,true) or s:find("kubel",1,true) or s:find("brummbar",1,true) or s:find("_ger",1,true) then
+            return "GER",isNa
+        end
+        if s:find("sherman",1,true) or s:find("stuart",1,true) or s:find("greyhound",1,true) or s:find("gmc",1,true) or s:find("jeepus",1,true) or s:find("jeepwinterus",1,true) or s:find("_us",1,true) or s:find("ford",1,true) then
+            return "US",false
+        end
+        return nil,false
+    end
+    local function isVehicleCompletelyEmpty(b,a)
+        if not obj(a) then return false end
+        local humanPawn=obj(b.pc) and read(function() return b.pc:K2_GetPawn() end) or nil
+        if obj(humanPawn) and (same(a,humanPawn) or read(function() return same(humanPawn:GetCurrentSeat():GetSeatOwner(),a) end,false)) then
+            return false
+        end
+        for _,seatProp in ipairs({"DriverSeat","LoaderSeat","GunnerSeat","CommanderSeat","FrontPassengerSeat"}) do
+            local s=get(a,seatProp)
+            if obj(s) and obj(get(s,"CurrentOccupant")) then return false end
+        end
+        local passSeats=read(function() return a.PassengerSeats end)
+        for i=1,nitems(passSeats,16) do
+            local s=passSeats[i]
+            if obj(s) and obj(get(s,"CurrentOccupant")) then return false end
+        end
+        return true
+    end
+    local function syncPrePlacedFactionVehicles(b,now)
+        if not b or not b.opt then return end
+        local zTeam=(b.opt.ZombieTeam==1 or b.opt.ZombieTeam==2) and b.opt.ZombieTeam or 0
+        if (b.opt.FactionTeam1 or 0)<=0 and (b.opt.FactionTeam2 or 0)<=0 and zTeam==0 then return end
+        if now<(b.hqVehSyncAt or 0) then return end
+        b.hqVehSyncAt=now+2.0
+        b.replacedPrePlaced=b.replacedPrePlaced or {}
+        local spawners=all("HLLVehicleSpawner_PrePlaced")
+        if #spawners==0 then return end
+        scanClasses(b,now)
+        for _,sp in ipairs(spawners) do
+            if obj(sp) and sameWorld(b,sp) then
+                local veh=read(function() return sp.MostRecentlySpawnedVehicle end)
+                if obj(veh) and sameWorld(b,veh) then
+                    local vk=id(veh)
+                    local spTeam=read(function() return tonumber(sp.CurrentRespawnTeam) end) or teamOf(veh)
+                    if zTeam~=0 and spTeam==zTeam then
+                        local tracked=vk and b.vehicles and b.vehicles[vk] or nil
+                        if tracked then
+                            retireTankCrew(b,tracked,true)
+                            if tracked.seats then for sk in pairs(tracked.seats) do b.seats[sk]=nil end end
+                            b.vehicles[vk]=nil
+                        end
+                        pcall(function() veh:SetActorEnableCollision(false); veh:K2_DestroyActor() end)
+                        pcall(function() sp.MostRecentlySpawnedVehicle=nil end)
+                    elseif vk and not b.replacedPrePlaced[vk] then
+                        local tracked=b.vehicles and b.vehicles[vk]
+                        local isDead=(get(veh,"bIsDestroyed")==true) or (get(veh,"bWrecked")==true)
+                            or read(function() return veh:GetArmourHealthComponent():IsAlive()==false end,false)
+                        if not isDead and not (tracked and tracked.ai) and isVehicleCompletelyEmpty(b,veh) then
+                            local team=read(function() return tonumber(sp.CurrentRespawnTeam) end) or teamOf(veh)
+                            if team==1 or team==2 then
+                                local fi,ov=effectiveFactionInfo(b,team,b.map)
+                                if ov then
+                                    local curModel=model(veh)
+                                    local curCode,curDesert=classifyVehicleFactionLua(curModel)
+                                    local arch=classifyVehicleArchetypeLua(curModel)
+                                    local wantClim=fi.desert and "desert" or mapClimate(b.map)
+                                    if arch and (curCode~=fi.code or (fi.desert and not curDesert and (fi.code=="GER" or fi.code=="COM"))) then
+                                        local fPool=HQ_VEHICLE_POOLS[fi.code]
+                                        local wantModel=fPool and fPool[arch] and (fPool[arch][wantClim] or fPool[arch].std) or nil
+                                        if wantModel and wantModel~=curModel then
+                                            local cls=catalog(b,wantModel)
+                                            local pos=loc(veh)
+                                            local yawDeg=read(function() return veh:K2_GetActorRotation().Yaw end,0) or 0
+                                            if obj(cls) and pos then
+                                                if tracked then
+                                                    if tracked.seats then for sk in pairs(tracked.seats) do b.seats[sk]=nil end end
+                                                    b.vehicles[vk]=nil
+                                                end
+                                                pcall(function() veh:SetActorEnableCollision(false) end)
+                                                pcall(function() veh:K2_DestroyActor() end)
+                                                local pose=trans(v3(pos.X,pos.Y,pos.Z+8),yawDeg*math.pi/180)
+                                                local newVeh=create(b.game,b.gm,cls,pose,nil,3)
+                                                if obj(newVeh) then
+                                                    local okFin=pcall(function()
+                                                        assign(newVeh,team)
+                                                        finish(b.game,newVeh,pose)
+                                                        assign(newVeh,team)
+                                                        registerCar(b,newVeh,team)
+                                                    end)
+                                                    if okFin then
+                                                        local nk=id(newVeh)
+                                                        if nk then b.replacedPrePlaced[nk]=true end
+                                                        pcall(function() sp.MostRecentlySpawnedVehicle=newVeh end)
+                                                        botFixLog(("[HLLFaction] HQ PrePlaced replaced team=%d old=%s -> new=%s arch=%s at=(%.0f,%.0f)"):format(
+                                                            team,tostring(curModel),tostring(wantModel),tostring(arch),pos.X,pos.Y))
+                                                    else
+                                                        pcall(function() newVeh:K2_DestroyActor() end)
+                                                    end
+                                                end
+                                            end
+                                        else
+                                            b.replacedPrePlaced[vk]=true
+                                        end
+                                    else
+                                        b.replacedPrePlaced[vk]=true
+                                    end
+                                else
+                                    b.replacedPrePlaced[vk]=true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
     local function normalizeVehicleKey(name)
         local key=tostring(name or ""):lower()
         return VEHICLE_ALIASES[key] or key
@@ -7838,25 +11271,28 @@ local Ops=(function()
         local spec=b.models[name]
         if not spec or (team~=1 and team~=2) then return "BAD_MODEL" end
         crewMode=tonumber(crewMode) or 0
-        if spec.family~="tank" then crewMode=0 end
+        if spec.family~="tank" and spec.family~="scout" then crewMode=0 end
         if crewMode~=0 and crewMode~=1 and crewMode~=2 then crewMode=1 end
-        if spec.family=="tank" then initStaticWrecks(b) end
+        if spec.family=="tank" or spec.family=="scout" then initStaticWrecks(b) end
         scanClasses(b,now)
         local cls=catalog(b,name)
         if not obj(cls) then return "NO_CLASS "..name end
         if mode=="armorfront" then pos,yaw=armorFrontPoint(b,team)
+        elseif mode=="tbdispersed" then pos,yaw=dispersedTankSpawnPoint(b,team)
+        elseif mode=="spgfire" then pos,yaw=spgFirePoint(b,team,pos,name)
         elseif mode=="reargr" then pos,yaw=rearGarrisonTankPoint(b,team)
         elseif mode=="hq" then pos,yaw=nearest(b,team)
         elseif mode=="aim" or mode=="front" then pos,yaw=atPlayer(b,mode) end
         if not pos or not yaw then return "NO_POINT" end
-        local isFrontMode=(mode=="armorfront" or mode=="reargr")
-        if spec.family=="tank" then pcall(sweepWrecksNear,b,pos,3500) end
-        local at=footprint(b,pos,yaw,mode~="hq" and not isFrontMode)
+        local isFrontMode=(mode=="armorfront" or mode=="tbdispersed" or mode=="spgfire" or mode=="reargr")
+        local bMargin=isFrontMode and 4500 or ((mode=="hq") and 1000 or 0)
+        if spec.family=="tank" or spec.family=="scout" then pcall(sweepWrecksNear,b,pos,3500) end
+        local at=footprint(b,pos,yaw,mode~="hq" and not isFrontMode,bMargin)
         if not at then
             local dists=(mode=="hq" or isFrontMode) and {900,1650,2450,3300} or {320,650,1050,1550}
             for _,d in ipairs(dists) do
                 for _,h in ipairs({0,.55,-.55,1.15,-1.15,1.8,-1.8,math.pi}) do
-                    at=footprint(b,aim(pos,yaw+h,d),yaw,true)
+                    at=footprint(b,aim(pos,yaw+h,d),yaw,true,bMargin)
                     if at then break end
                 end
                 if at then break end
@@ -7865,12 +11301,12 @@ local Ops=(function()
         if not at and isFrontMode then
             pos,yaw=nearest(b,team)
             if pos and yaw then
-                if spec.family=="tank" then pcall(sweepWrecksNear,b,pos,3500) end
-                at=footprint(b,pos,yaw,true)
+                if spec.family=="tank" or spec.family=="scout" then pcall(sweepWrecksNear,b,pos,3500) end
+                at=footprint(b,pos,yaw,true,1000)
             end
         end
         if not at then return "BLOCKED" end
-        if spec.family=="tank" then pcall(sweepWrecksNear,b,at,3500) end
+        if spec.family=="tank" or spec.family=="scout" then pcall(sweepWrecksNear,b,at,3500) end
         local pose=trans(at,yaw)
         local a=create(b.game,b.gm,cls,pose,nil,3)
         if not a then return "BLOCKED" end
@@ -7880,17 +11316,18 @@ local Ops=(function()
             assign(a,team)
             local c=registerCar(b,a,team)
             if not c or not c.pos or (math.abs(c.pos.X)<1 and math.abs(c.pos.Y)<1 and math.abs(c.pos.Z)<1) or dist(c.pos,at)>1200 then return "INVALID" end
-            c.team=team;c.created=true;c.keyName=c.keyName or name
+            c.team=team;c.created=true;c.keyName=c.keyName or name;c.isSpg=c.isSpg or isSpgActor(a,name);c.isRecon=c.isRecon or (spec.family=="scout")
             if isCounterHeavy then c.counterHeavy=true end
             if not mobilize(b,c,now,crewMode,auto) then return "NO_MOTOR" end
-            if spec.family=="tank" then
+            if spec.family=="tank" or spec.family=="scout" then
                 b.lastTankSpawns=b.lastTankSpawns or {}
                 local hist=b.lastTankSpawns[team]
                 if not hist then hist={}; b.lastTankSpawns[team]=hist end
                 local spPos=c.pos or at
                 if spPos then
                     table.insert(hist,1,v3(spPos.X,spPos.Y,spPos.Z))
-                    while #hist>2 do table.remove(hist) end
+                    local maxHist=isTankBattleMode(b) and math.min(12,math.max(6,(b.opt and b.opt.TankBattleBaseTanks) or 5)) or 2
+                    while #hist>maxHist do table.remove(hist) end
                 end
             end
             b.surveyRequested=true
@@ -7916,6 +11353,12 @@ local Ops=(function()
         return not (get(c.actor,"bIsDestroyed")==true or get(c.actor,"bWrecked")==true or
             read(function()return c.actor:GetArmourHealthComponent():IsAlive()==false end,false))
     end
+    local function isAnyHumanPawn(b,p)
+        if not obj(p) then return false end
+        if obj(b.hero) and same(p,b.hero) then return true end
+        local pk=b.humanPawns and id(p) or nil
+        return pk~=nil and b.humanPawns[pk]==true
+    end
     local function countTeamTankCrew(b,team)
         if not b or not b.vehicles then return 0 end
         local total=0
@@ -7923,19 +11366,15 @@ local Ops=(function()
             if v and v.team==team and v.ai and live(v) then
                 if v.crewMode==1 then
                     local humanSeats=0
-                    if obj(b.hero) then
-                        local drv=get(v.actor,"DriverSeat")
-                        local gun=get(v.actor,"GunnerSeat")
-                        if obj(drv) and same(get(drv,"CurrentOccupant"),b.hero) then humanSeats=humanSeats+1 end
-                        if obj(gun) and same(get(gun,"CurrentOccupant"),b.hero) then humanSeats=humanSeats+1 end
-                    end
+                    local drv=get(v.actor,"DriverSeat")
+                    local gun=get(v.actor,"GunnerSeat")
+                    if obj(drv) and isAnyHumanPawn(b,get(drv,"CurrentOccupant")) then humanSeats=humanSeats+1 end
+                    if obj(gun) and isAnyHumanPawn(b,get(gun,"CurrentOccupant")) then humanSeats=humanSeats+1 end
                     total=total+math.max(0,2-humanSeats)
                 elseif v.crewMode==2 then
                     local humanInGun=false
-                    if obj(b.hero) then
-                        local gun=get(v.actor,"GunnerSeat")
-                        if obj(gun) and same(get(gun,"CurrentOccupant"),b.hero) then humanInGun=true end
-                    end
+                    local gun=get(v.actor,"GunnerSeat")
+                    if obj(gun) and isAnyHumanPawn(b,get(gun,"CurrentOccupant")) then humanInGun=true end
                     if not humanInGun then total=total+1 end
                 end
             end
@@ -7945,10 +11384,20 @@ local Ops=(function()
     syncTeamBudgets=function(b,now)
         if not b or not b.opt then return end
         local fTeam,eTeam=b.side,3-b.side
+        local repF,repE=0,0
+        if (b.opt.LanEnabled==1 or b.opt.PvEServerMode==1) and b.opt.LanHumanReplacesBot==1 and b.lanRemoteHumansByTeam then
+            repF=math.max(0,b.lanRemoteHumansByTeam[fTeam] or 0)
+            repE=math.max(0,b.lanRemoteHumansByTeam[eTeam] or 0)
+        end
         local wantInf={
-            [fTeam]=math.max(0,b.opt.Friendly-countTeamTankCrew(b,fTeam)),
-            [eTeam]=math.max(0,b.opt.Enemy-countTeamTankCrew(b,eTeam))
+            [fTeam]=math.max(0,b.opt.Friendly-repF-countTeamTankCrew(b,fTeam)),
+            [eTeam]=math.max(0,b.opt.Enemy-repE-countTeamTankCrew(b,eTeam))
         }
+        -- Tank Battle Mode: ZERO AI infantry bots (pure AI tank warfare only!)
+        if isTankBattleMode(b) then
+            wantInf[1]=0
+            wantInf[2]=0
+        end
         ensureSlots(b,wantInf[fTeam],wantInf[eTeam],now)
         local toRetire={}
         for _,u in ipairs(b.slots) do
@@ -7996,7 +11445,7 @@ local Ops=(function()
         b.targetCount=newTarget
     end
     local function pollArmorRedeploy(b,now)
-        if b.opt.TanksEnabled~=1 then return end
+        if b.opt.TanksEnabled~=1 and not isTankBattleMode(b) and b.opt.SpgEnabled~=1 then return end
         local f=open("armor_redeploy.txt")
         if not f then return end
         local all=f:read("*a")
@@ -8018,8 +11467,9 @@ local Ops=(function()
             if rq.seq>(b.seenRedeploySeq or 0) then
                 b.seenRedeploySeq=rq.seq
                 local team=rq.team
-                if team==1 or team==2 then
+                if (team==1 or team==2) and not isZombieTeam(b,team) then
                     local targetName=rq.actorName:lower():gsub("^%s+",""):gsub("%s+$","")
+                    local reqIsSpg=(rq.reason:sub(1,4)=="spg_")
                     local defPos=v3(rq.dx,rq.dy,rq.dz)
                     local chosen=nil
                     if targetName~="" then
@@ -8031,27 +11481,46 @@ local Ops=(function()
                         end
                     end
                     if not chosen then
-                        local farDist=24000
+                        local farDist=reqIsSpg and 0 or 24000
                         for _,c in pairs(b.vehicles) do
-                            if c and c.tank and c.ai and c.team==team and c.pos and live(c) and not humanInTank(b,c) then
+                            if c and c.tank and ((c.isSpg==true)==reqIsSpg) and c.ai and c.team==team and c.pos and live(c) and not humanInTank(b,c) then
                                 local d=dist(c.pos,defPos)
                                 if d>farDist then farDist=d;chosen=c end
                             end
                         end
                     end
-                    if chosen and live(chosen) then
+                    local chosenIsSpg=(chosen and chosen.isSpg==true) or reqIsSpg
+                    local allowedNow=isTankBattleMode(b)
+                        and (chosen==nil or isTbCategoryAllowed(b,tbVehicleCategory(chosen.keyName or chosen.name,chosen.isSpg,chosen.isRecon)))
+                        or (chosenIsSpg and (b.opt.SpgEnabled==1) or (not chosenIsSpg and b.opt.TanksEnabled==1))
+                    if allowedNow and chosen and live(chosen) then
                         if humanInTank(b,chosen) then
-                            botFixLog(("ArmorRedeploy aborted: human in tank team=%d model=%s"):format(team,tostring(chosen.keyName or chosen.name)))
+                            botFixLog(("ArmorRedeploy aborted: human in vehicle team=%d model=%s"):format(team,tostring(chosen.keyName or chosen.name)))
                         else
-                            local pos,yaw=armorFrontPoint(b,chosen.team,defPos)
+                            local oldModel=chosen.keyName or chosen.name
+                            local isWedged=(rq.reason=="wedged_redeploy" or rq.reason=="spg_wedged")
+                            local isRearStrag=(rq.reason=="rear_straggler" or rq.reason=="stranded" or rq.reason=="sector_fall")
+                            local excl=(isWedged or isRearStrag) and chosen.pos or nil
+                            local pos,yaw,srcTag
+                            if chosen.isSpg then
+                                pos,yaw,srcTag=spgFirePoint(b,chosen.team,defPos,oldModel,excl)
+                            elseif isTankBattleMode(b) then
+                                pos,yaw,srcTag=dispersedTankSpawnPoint(b,chosen.team,defPos,excl)
+                            else
+                                -- Round 4: Regular redeployed tanks ALWAYS prefer the frontline-closest active friendly rear GR first!
+                                pos,yaw,srcTag=rearGarrisonTankPoint(b,chosen.team,defPos,excl,true)
+                            end
                             local curGoalD=(chosen.pos and dist(chosen.pos,defPos)) or 999999
                             local newGoalD=(pos and dist(pos,defPos)) or 999999
-                            local isWedged=(rq.reason=="wedged_redeploy")
+                            local isSpgMove=(chosen.isSpg==true)
                             local baseCm=((b.opt and b.opt.TankSpawnDist) or 360)*100
                             local farCut=math.max(55000,baseCm+16000)
                             local nearCut=math.max(45000,baseCm+10000)
-                            if pos and yaw and (isWedged or newGoalD < curGoalD - 4500 or (curGoalD > farCut and newGoalD < nearCut)) then
-                                local oldModel=chosen.keyName or chosen.name
+                            -- NEVER dump a wedged/SPG vehicle backward to distant HQ if HQ is farther than current position!
+                            local badHqBackstep=(srcTag=="hq") and (newGoalD > curGoalD + 12000 or isSpgMove)
+                            local rearGrAdvance=(not isSpgMove and srcTag=="reargr" and newGoalD < curGoalD - 2000)
+                            local outOfBoundsNow=(chosen.pos~=nil) and (not isInsidePlayableMap(b,chosen.pos,1500))
+                            if pos and yaw and (outOfBoundsNow or (not badHqBackstep and (isWedged or isSpgMove or rearGrAdvance or newGoalD < curGoalD - 4500 or (curGoalD > farCut and newGoalD < nearCut)))) then
                                 local oldTeam=chosen.team
                                 local oldCrewMode=chosen.crewMode or 1
                                 local oldAuto=chosen.auto
@@ -8059,28 +11528,29 @@ local Ops=(function()
                                 local oldKey=chosen.key
                                 local oldActor=chosen.actor
                                 local oldSeats=chosen.seats
+                                local fallbackMode=chosen.isSpg and "spgfire" or "armorfront"
                                 retireTankCrew(b,chosen,true)
                                 if oldSeats then for sk in pairs(oldSeats) do b.seats[sk]=nil end end
                                 if oldKey then b.vehicles[oldKey]=nil end
                                 if obj(oldActor) then pcall(function() oldActor:K2_DestroyActor() end) end
                                 local res=spawn(b,now,oldModel,oldTeam,"xyz",pos,yaw,oldCrewMode,oldAuto,oldCounter)
                                 if res:sub(1,2)~="OK" then
-                                    res=spawn(b,now,oldModel,oldTeam,"armorfront",nil,nil,oldCrewMode,oldAuto,oldCounter)
+                                    res=spawn(b,now,oldModel,oldTeam,fallbackMode,nil,nil,oldCrewMode,oldAuto,oldCounter)
                                 end
                                 if res:sub(1,2)~="OK" then
                                     res=spawn(b,now,oldModel,oldTeam,"hq",nil,nil,oldCrewMode,oldAuto,oldCounter)
                                 end
                                 didAny=true
                                 if res:sub(1,2)=="OK" then
-                                    botFixLog(("ArmorRedeploy OK team=%d model=%s reason=%s -> (%.0f,%.0f,%.0f)"):format(
-                                        oldTeam,tostring(oldModel),tostring(rq.reason),pos.X,pos.Y,pos.Z))
+                                    botFixLog(("ArmorRedeploy OK team=%d model=%s reason=%s src=%s -> (%.0f,%.0f,%.0f)"):format(
+                                        oldTeam,tostring(oldModel),tostring(rq.reason),tostring(srcTag or "?"),pos.X,pos.Y,pos.Z))
                                 else
-                                    botFixLog(("ArmorRedeploy FAILED team=%d model=%s reason=%s res=%s"):format(
-                                        oldTeam,tostring(oldModel),tostring(rq.reason),tostring(res)))
+                                    botFixLog(("ArmorRedeploy FAILED team=%d model=%s reason=%s src=%s res=%s"):format(
+                                        oldTeam,tostring(oldModel),tostring(rq.reason),tostring(srcTag or "?"),tostring(res)))
                                 end
                             elseif pos and yaw then
-                                botFixLog(("ArmorRedeploy skipped (no closer spot) team=%d reason=%s cur=%.0fm cand=%.0fm"):format(
-                                    team,tostring(rq.reason),curGoalD*.01,newGoalD*.01))
+                                botFixLog(("ArmorRedeploy skipped (no closer spot) team=%d reason=%s src=%s cur=%.0fm cand=%.0fm"):format(
+                                    team,tostring(rq.reason),tostring(srcTag or "?"),curGoalD*.01,newGoalD*.01))
                             end
                         end
                     end
@@ -8090,9 +11560,11 @@ local Ops=(function()
         if didAny then syncTeamBudgets(b,now) end
     end
     local function countLiveTanks(b)
+        local tbOn=isTankBattleMode(b)
         local total,t1,t2=0,0,0
         for _,c in pairs(b.vehicles or {}) do
-            if c and c.tank and live(c) and (c.ai or c.auto or c.counterHeavy or humanInTank(b,c)) then
+            local eligible=tbOn and (c and c.tank) or (c and c.tank and not c.isSpg and not c.isRecon)
+            if eligible and live(c) and (c.ai or c.auto or c.counterHeavy or humanInTank(b,c)) then
                 total=total+1
                 if c.team==1 then t1=t1+1
                 elseif c.team==2 then t2=t2+1 end
@@ -8113,7 +11585,7 @@ local Ops=(function()
             return
         end
         local t=tonumber(teamS)
-        if not seq or seq==b.lastBalanceSeq or (t~=1 and t~=2) then
+        if not seq or seq==b.lastBalanceSeq or (t~=1 and t~=2) or isZombieTeam(b,t) then
             write("armor_balance.txt","")
             return
         end
@@ -8140,7 +11612,7 @@ local Ops=(function()
         local chain,pickedTier=tankCandidatesFor(b,t,true)
         local spawnedName,result=nil,"NO_TIER_MODEL"
         for _,name in ipairs(chain) do
-            if b.models[name] and b.models[name].family=="tank" and b.models[name].team==t then
+            if b.models[name] and b.models[name].family=="tank" then
                 result=spawn(b,now,name,t,"armorfront",nil,nil,1,false,true)
                 if result:sub(1,2)=="OK" then spawnedName=name;break end
             end
@@ -8150,55 +11622,125 @@ local Ops=(function()
     end
     local function launchFleet(b,now)
         if now<(b.fleetDue or 0) or not b.director then return end
-        b.fleetDue=now+2.5
-        guard(b,"armorBalance",checkArmorBalance,b,now)
+        local tbOn=isTankBattleMode(b)
+        b.fleetDue=now+(tbOn and 1.1 or 2.5)
+        if not tbOn then
+            guard(b,"armorBalance",checkArmorBalance,b,now)
+        elseif b.tbTypesDirty then
+            b.tbTypesDirty=nil
+            local prune={}
+            for k,c in pairs(b.vehicles or {}) do
+                if c and c.tank and (c.ai or c.auto) and not humanInTank(b,c) and live(c) then
+                    local cat=tbVehicleCategory(c.keyName or c.name,c.isSpg,c.isRecon)
+                    if not isTbCategoryAllowed(b,cat) then
+                        prune[#prune+1]={key=k,rec=c,cat=cat}
+                    end
+                end
+            end
+            for _,item in ipairs(prune) do
+                cleanupTankOccupantsAndDestroy(b,item.rec.actor,item.rec,item.key,now)
+                botFixLog(("[TANK-BATTLE-FLEET] Despawned unchecked category=%s model=%s team=%d"):format(
+                    item.cat,tostring(item.rec.keyName or item.rec.name),item.rec.team or 0))
+            end
+        end
+        local tbPlan=tbOn and readTankBattlePlan(b,now) or nil
         local totalLive,t1Live,t2Live=countLiveTanks(b)
         local teamLive={[1]=t1Live,[2]=t2Live}
-        local maxPerTeam=b.opt.MaxTanksPerTeam or 2
-        local maxGlobal=b.opt.MaxTanksGlobal or 4
+        local tbMaxCap=(b.opt and b.opt.TankBattleMaxTanks) or 0
+        local maxPerTeam=tbOn and ((tbMaxCap>0) and tbMaxCap or 999) or (b.opt.MaxTanksPerTeam or 2)
+        local maxGlobal=tbOn and ((tbMaxCap>0) and (tbMaxCap*2) or 1998) or (b.opt.MaxTanksGlobal or 4)
         local startTeam=((b.fleetStartTeam or 0)%2)+1
         b.fleetStartTeam=startTeam
         local budgetDirty=false
         for stepIdx=0,1 do
             local t=((startTeam+stepIdx-1)%2)+1
+            if isZombieTeam(b,t) then
+                for k,c in pairs(b.vehicles) do
+                    if c and c.team==t and live(c) then
+                        cleanupTankOccupantsAndDestroy(b,c.actor,c,k,now)
+                        budgetDirty=true
+                    end
+                end
+            else
             local autoCount=0
             local hq=nearest(b,t)
+            local teamBaseCfg=(t==1) and ((b.opt and b.opt.TankBattleBaseTanksTeam1) or (b.opt and b.opt.TankBattleBaseTanks) or 5)
+                                      or ((b.opt and b.opt.TankBattleBaseTanksTeam2) or (b.opt and b.opt.TankBattleBaseTanks) or 5)
+            local wantTeam=tbOn and math.min(maxPerTeam,tbPlan[t].target or teamBaseCfg) or b.opt.Armor
             for _,c in pairs(b.vehicles) do
-                if c.tank and c.team==t and c.pos and c.auto and c.ai and not c.counterHeavy and live(c) then
+                if c.tank and not c.isSpg and c.team==t and c.pos and c.auto and c.ai and not c.counterHeavy and live(c) then
                     autoCount=autoCount+1
-                    if autoCount>b.opt.Armor then
+                    if not tbOn and autoCount>wantTeam then
                         c.ai=false;c.auto=nil;c.crewMode=0
                         retireTankCrew(b,c,true)
                         budgetDirty=true
                     end
                 end
             end
-            if autoCount<b.opt.Armor and teamLive[t]<maxPerTeam and totalLive<maxGlobal and hq and now>=(b["reinforce"..t] or 0) then
+            -- In Tank Battle Mode: track per-death cooldown queue so 1 destroyed tank never blocks the rest of the army!
+            local readyToSpawn=false
+            if tbOn then
+                b.tbDeadQueue=b.tbDeadQueue or {[1]={},[2]={}}
+                local dq=b.tbDeadQueue[t]
+                while #dq>0 and dq[1]<=now do table.remove(dq,1) end
+                local pendingRespawns=#dq
+                local effectiveSlots=teamLive[t]+pendingRespawns
+                local allowImmediate=(effectiveSlots<wantTeam) or (tbPlan[t].surge and teamLive[t]<wantTeam)
+                readyToSpawn=allowImmediate and (now>=(b["tbStagger"..t] or 0))
+            else
+                readyToSpawn=(autoCount<wantTeam) and (now>=(b["reinforce"..t] or 0))
+            end
+            if readyToSpawn and teamLive[t]<maxPerTeam and totalLive<maxGlobal and hq then
                 scanClasses(b,now)
-                local candidates,pickedTier=tankCandidatesFor(b,t,false)
+                local candidates,pickedTier
+                if tbOn then
+                    candidates,pickedTier=tankBattleCandidatesFor(b,t,tbPlan[t])
+                else
+                    candidates,pickedTier=tankCandidatesFor(b,t,false)
+                end
+                local spawnMode=tbOn and "tbdispersed" or "armorfront"
                 local result,chosenName="NO_TIER_MODEL",nil
                 for _,name in ipairs(candidates) do
                     local spec=b.models[name]
-                    if spec and spec.family=="tank" and spec.team==t and hasRotatingTurret(name) then
-                        result=spawn(b,now,name,t,"armorfront",nil,nil,1,true,false)
+                    local okSpec=tbOn
+                        and (spec and (spec.family=="tank" or spec.family=="scout"))
+                        or (spec and spec.family=="tank" and hasRotatingTurret(name))
+                    if okSpec then
+                        local useMode=(tbOn and isSpgModel(name)) and "spgfire" or spawnMode
+                        result=spawn(b,now,name,t,useMode,nil,nil,1,true,false)
                         if result:sub(1,2)=="OK" then chosenName=name;break end
                         if result:sub(1,8)~="NO_CLASS" and result:sub(1,9)~="BAD_MODEL" then
                             result=spawn(b,now,name,t,"hq",nil,nil,1,true,false)
                             if result:sub(1,2)=="OK" then chosenName=name;break end
+                            break -- site/collision blocked: do not spam identical retries across all remaining models this tick
                         end
                     end
                 end
                 if result:sub(1,2)=="OK" then
                     teamLive[t]=teamLive[t]+1
                     totalLive=totalLive+1
-                    b["reinforce"..t]=math.max(b["reinforce"..t] or 0,now+12)
-                    note(("launchFleet team=%d tier=%d(%s) spawned=%s live=%d/%d global=%d/%d"):format(
-                        t,b.opt.TankTier or 0,tostring(pickedTier),tostring(chosenName),
-                        teamLive[t],maxPerTeam,totalLive,maxGlobal))
+                    if tbOn then
+                        local baseT=teamBaseCfg
+                        local stag=(teamLive[t]<baseT) and 1.0 or (tbPlan[t].surge and 1.5 or 2.2)
+                        b["tbStagger"..t]=now+stag
+                        botFixLog(("[TANK-BATTLE-FLEET] team=%d spawned=%s tier=%s live=%d/%d global=%d/%d dom=%+.2f L/M/H=%d/%d/%d%% surge=%d"):format(
+                            t,tostring(chosenName),tostring(pickedTier),teamLive[t],wantTeam,totalLive,maxGlobal,
+                            tbPlan[t].dom or 0,tbPlan[t].L or 0,tbPlan[t].M or 0,tbPlan[t].H or 0,tbPlan[t].surge and 1 or 0))
+                    else
+                        b["reinforce"..t]=math.max(b["reinforce"..t] or 0,now+12)
+                        note(("launchFleet team=%d tier=%d(%s) spawned=%s live=%d/%d global=%d/%d"):format(
+                            t,b.opt.TankTier or 0,tostring(pickedTier),tostring(chosenName),
+                            teamLive[t],maxPerTeam,totalLive,maxGlobal))
+                    end
                 else
-                    b["reinforce"..t]=math.max(b["reinforce"..t] or 0,now+16)
+                    if tbOn then
+                        b["tbStagger"..t]=now+4.0
+                    else
+                        b["reinforce"..t]=math.max(b["reinforce"..t] or 0,now+16)
+                    end
                     once(b,"armorFail"..t..result,"armor front "..t.." "..result)
                 end
+            end
             end
         end
         if budgetDirty then syncTeamBudgets(b,now) end
@@ -8207,6 +11749,8 @@ local Ops=(function()
     -- directly via resolveAntiTankLoadoutId; supplyAtLauncher is only a lightweight fallback if a map/faction
     -- has no rocket-launcher loadout (never deletes or strips existing weapons).
     local function supplyAtLauncher(b,u,now)
+        if b.opt and b.opt.ForbidAiAtWeapons==1 then return end
+        if isZombieTeam(b,u.team) then return end
         if not u.alive or not u.pos or u.roleName~="AntiTank" or not myBody(u) then return end
         if u.atTried==u.life then return end
         local p=u.pawn
@@ -8395,19 +11939,146 @@ local Ops=(function()
         local resumeDelay=math.min(10,b.opt.TankRespawnSec or 120)
         b.reinforce1=now+resumeDelay
         b.reinforce2=now+resumeDelay
+        b.spgReinforce1=now+resumeDelay
+        b.spgReinforce2=now+resumeDelay
         b.fleetDue=now+math.min(5,resumeDelay)
+        b.spgDue=now+math.min(5,resumeDelay)
+        b.tbDeadQueue={[1]={},[2]={}}
+        b.tbStagger1=now+3;b.tbStagger2=now+3
         b.lastTankSpawns={}
         b.lastBalanceSeq=nil
         b.auditDue=0
         write("armor_balance.txt","")
         write("armor_redeploy.txt","")
+        write("tank_battle_plan.txt","")
         write("clear_tanks.flag",tostring(os.time()).."\n")
         syncTeamBudgets(b,now)
-        botFixLog(("clear_tanks: cleared=%d (immediate=%d deferredHuman=%d) wrecks=%d nextAutoSpawn=%ds (TanksEnabled=%d Armor=%d ArmorBalance=%d)"):format(
-            cleared,cleared-deferred,deferred,wrecks,resumeDelay,b.opt.TanksEnabled or 0,b.opt.Armor or 0,b.opt.ArmorBalance or 0))
+        botFixLog(("clear_tanks: cleared=%d (immediate=%d deferredHuman=%d) wrecks=%d nextAutoSpawn=%ds (TanksEnabled=%d SpgEnabled=%d Armor=%d ArmorBalance=%d)"):format(
+            cleared,cleared-deferred,deferred,wrecks,resumeDelay,b.opt.TanksEnabled or 0,b.opt.SpgEnabled or 0,b.opt.Armor or 0,b.opt.ArmorBalance or 0))
         return ("CLEARED %d"):format(cleared)
     end
+    local function maintainSpgFleet(b,now)
+        if not b.opt then return end
+        if isTankBattleMode(b) then
+            -- Tank Battle Mode owns all SPG spawns strictly via TankBattleAllowSpg (unchecked = 0 SPGs!)
+            if b.opt.TankBattleAllowSpg==0 then
+                local toDespawn={}
+                for k,c in pairs(b.vehicles or {}) do
+                    if c and c.isSpg and (c.ai or c.auto) and not humanInTank(b,c) and live(c) then
+                        toDespawn[#toDespawn+1]={key=k,rec=c}
+                    end
+                end
+                for _,item in ipairs(toDespawn) do
+                    cleanupTankOccupantsAndDestroy(b,item.rec.actor,item.rec,item.key,now)
+                end
+            end
+            return
+        end
+        local budgetDirty=false
+        if b.opt.SpgEnabled~=1 then
+            if not b.spgDisabledLogged then
+                b.spgDisabledLogged=true
+                botFixLog("SpgEnabled=0 -> disabling AI SPG spawns & cleaning up existing AI SPGs")
+            end
+            local toDespawn={}
+            for k,c in pairs(b.vehicles or {}) do
+                if c and c.isSpg and (c.ai or c.auto) and live(c) then
+                    if humanInTank(b,c) then
+                        -- Never despawn a human-occupied SPG; only retire its AI crew
+                        c.ai=false;c.auto=nil;c.crewMode=0
+                        retireTankCrew(b,c,true)
+                        budgetDirty=true
+                        botFixLog(("SpgEnabled=0: retired AI crew from human-occupied SPG %s team=%d"):format(tostring(c.name or c.keyName),c.team or 0))
+                    else
+                        toDespawn[#toDespawn+1]={key=k,rec=c}
+                    end
+                end
+            end
+            for _,item in ipairs(toDespawn) do
+                local c=item.rec
+                cleanupTankOccupantsAndDestroy(b,c.actor,c,item.key,now)
+                budgetDirty=true
+                botFixLog(("SpgEnabled=0: despawned AI SPG %s team=%d"):format(tostring(c.name or c.keyName),c.team or 0))
+            end
+            if budgetDirty then syncTeamBudgets(b,now) end
+            return
+        end
+        if b.spgDisabledLogged then
+            b.spgDisabledLogged=nil
+            b.spgDue=0
+            botFixLog("SpgEnabled=1 -> resumed AI SPG director (max 1/faction, excluded from tank caps)")
+        end
+        if now<(b.spgDue or 0) or not b.director then return end
+        b.spgDue=now+2.5
+        local startTeam=((b.spgStartTeam or 0)%2)+1
+        b.spgStartTeam=startTeam
+        for stepIdx=0,1 do
+            local t=((startTeam+stepIdx-1)%2)+1
+            if isZombieTeam(b,t) then
+                for k,c in pairs(b.vehicles or {}) do
+                    if c and c.isSpg and c.team==t and live(c) then
+                        cleanupTankOccupantsAndDestroy(b,c.actor,c,k,now)
+                        budgetDirty=true
+                    end
+                end
+            else
+            local nonAutoCount=0
+            local autoList={}
+            for k,c in pairs(b.vehicles or {}) do
+                if c and c.isSpg and c.team==t and live(c) and (c.ai or c.auto or humanInTank(b,c)) then
+                    if c.auto and c.ai and not humanInTank(b,c) then
+                        autoList[#autoList+1]={key=k,rec=c}
+                    else
+                        nonAutoCount=nonAutoCount+1
+                    end
+                end
+            end
+            local keepAuto=math.max(0,1-nonAutoCount)
+            if #autoList>keepAuto then
+                table.sort(autoList,function(a,c)
+                    return (a.rec.start or 0)<(c.rec.start or 0)
+                end)
+                for i=keepAuto+1,#autoList do
+                    local item=autoList[i]
+                    local c=item.rec
+                    cleanupTankOccupantsAndDestroy(b,c.actor,c,item.key,now)
+                    budgetDirty=true
+                    botFixLog(("SpgDirector: despawned excess AI SPG %s team=%d (max 1/faction)"):format(tostring(c.name or c.keyName),t))
+                end
+            end
+            local activeCount=nonAutoCount+math.min(#autoList,keepAuto)
+            local hq=nearest(b,t)
+            if activeCount==0 and hq and now>=(b["spgReinforce"..t] or 0) then
+                scanClasses(b,now)
+                local candidates=spgCandidatesFor(b,t)
+                local result,chosenName="NO_SPG_MODEL",nil
+                for _,name in ipairs(candidates) do
+                    local spec=b.models[name]
+                    if spec and spec.family=="tank" then
+                        result=spawn(b,now,name,t,"spgfire",nil,nil,1,true,false)
+                        if result:sub(1,2)=="OK" then chosenName=name;break end
+                        if result:sub(1,8)~="NO_CLASS" and result:sub(1,9)~="BAD_MODEL" then
+                            result=spawn(b,now,name,t,"hq",nil,nil,1,true,false)
+                            if result:sub(1,2)=="OK" then chosenName=name;break end
+                            break -- site/collision blocked: do not spam identical retries across all remaining models this tick
+                        end
+                    end
+                end
+                if result:sub(1,2)=="OK" then
+                    b["spgReinforce"..t]=math.max(b["spgReinforce"..t] or 0,now+15)
+                    botFixLog(("SpgDirector team=%d spawned=%s (max 1/faction, excluded from tank caps)"):format(
+                        t,tostring(chosenName)))
+                else
+                    b["spgReinforce"..t]=math.max(b["spgReinforce"..t] or 0,now+18)
+                    once(b,"spgFail"..t..result,"spg spawn "..t.." "..result)
+                end
+            end
+            end
+        end
+        if budgetDirty then syncTeamBudgets(b,now) end
+    end
     local function armor(b,now)
+        if not b or not b.opt or not b.vehicles then return end
         initStaticWrecks(b)
         guard(b,"pendingClearTanks",processPendingClearTanks,b,now)
         guard(b,"dynamicWrecks",manageDynamicWrecks,b,now)
@@ -8423,11 +12094,29 @@ local Ops=(function()
                     end
                 else
                     local hadAiCrew=c.ai and (c.crewMode==1 or c.crewMode==2)
-                    if c.auto or c.counterHeavy then
-                        local cd=b.opt.TankRespawnSec or 120
-                        b["reinforce"..c.team]=math.max(b["reinforce"..c.team] or 0,now+cd)
-                        note(("tank destroyed team=%d model=%s -> reinforce cooldown %ds"):format(
-                            c.team,tostring(c.name or c.keyName),cd))
+                    if c.isSpg then
+                        if c.auto then
+                            local cd=b.opt.TankRespawnSec or 120
+                            b["spgReinforce"..c.team]=math.max(b["spgReinforce"..c.team] or 0,now+cd)
+                            note(("spg destroyed team=%d model=%s -> spgReinforce cooldown %ds"):format(
+                                c.team,tostring(c.name or c.keyName),cd))
+                        end
+                    elseif c.auto or c.counterHeavy then
+                        if isTankBattleMode(b) then
+                            local tbPlan=readTankBattlePlan(b,now)
+                            local cd=(tbPlan and tbPlan[c.team] and tbPlan[c.team].cd) or 18
+                            b.tbDeadQueue=b.tbDeadQueue or {[1]={},[2]={}}
+                            local dq=b.tbDeadQueue[c.team]
+                            dq[#dq+1]=now+cd
+                            table.sort(dq)
+                            botFixLog(("[TANK-BATTLE-LOSS] team=%d model=%s destroyed -> replacement queued in %.0fs"):format(
+                                c.team,tostring(c.name or c.keyName),cd))
+                        else
+                            local cd=b.opt.TankRespawnSec or 120
+                            b["reinforce"..c.team]=math.max(b["reinforce"..c.team] or 0,now+cd)
+                            note(("tank destroyed team=%d model=%s -> reinforce cooldown %ds"):format(
+                                c.team,tostring(c.name or c.keyName),cd))
+                        end
                     end
                     if c.seats then for sk in pairs(c.seats) do b.seats[sk]=nil end end
                     retireTankCrew(b,c,true)
@@ -8455,24 +12144,36 @@ local Ops=(function()
             end
         end
         if tankChanged then syncTeamBudgets(b,now) end
-        if b.opt.TanksEnabled==1 then
-            if b.tanksDisabledLogged then
-                b.tanksDisabledLogged=nil
-                botFixLog("TanksEnabled=1 -> resumed AI tank spawns & crew")
-            end
+        guard(b,"hqVehSync",syncPrePlacedFactionVehicles,b,now)
+        if not b or not b.opt then return end
+        if b.opt.TanksEnabled==1 or isTankBattleMode(b) or b.opt.SpgEnabled==1 then
             if now>=(b.redeployPollAt or 0) then
                 b.redeployPollAt=now+.5
                 guard(b,"armorRedeploy",pollArmorRedeploy,b,now)
             end
+        end
+        if b.opt.TanksEnabled==1 or isTankBattleMode(b) then
+            if b.tanksDisabledLogged then
+                b.tanksDisabledLogged=nil
+                botFixLog("TanksEnabled=1 -> resumed AI tank spawns & crew")
+            end
             guard(b,"fleet",launchFleet,b,now)
             for _,c in pairs(b.vehicles) do
-                if c.ai and (c.crewMode==1 or c.crewMode==2) and c.pos and obj(c.actor) then
+                if not c.isSpg and c.ai and (c.crewMode==1 or c.crewMode==2) and c.pos and obj(c.actor) then
                     guard(b,"tank crew",maintainTankCrew,b,c,now)
                 end
             end
         elseif not b.tanksDisabledLogged then
             b.tanksDisabledLogged=true
             botFixLog("TanksEnabled=0 -> paused AI tank spawns, ArmorBalance & AI crew injection")
+        end
+        guard(b,"spgFleet",maintainSpgFleet,b,now)
+        if b.opt.SpgEnabled==1 then
+            for _,c in pairs(b.vehicles) do
+                if c.isSpg and c.ai and (c.crewMode==1 or c.crewMode==2) and c.pos and obj(c.actor) then
+                    guard(b,"spg crew",maintainTankCrew,b,c,now)
+                end
+            end
         end
         if now>=(b.atCheck or 0) then
             b.atCheck=now+1.2
@@ -8527,6 +12228,14 @@ local Ops=(function()
         if cmd=="clear_tanks" then
             return clearAllTanks(b,now)
         end
+        if cmd=="travel" then
+            local target=tostring(args[4] or ""):match("^%s*(/Game/[%w_/]+)%s*$")
+            if not target then return "BAD_MAP" end
+            if startQuickTravel(target,"panel travel") then
+                return "TRAVEL "..target:match("([^/]+)$")
+            end
+            return "TRAVEL_FAIL"
+        end
         if cmd~="spawn" or #args~=11 then return "UNKNOWN" end
         local team=args[5]=="1" and 3-b.side or b.side
         local mode=args[6]
@@ -8534,7 +12243,11 @@ local Ops=(function()
         local x,y,z,yaw=tonumber(args[7]),tonumber(args[8]),tonumber(args[9]),tonumber(args[11])
         if not x or not y or not z or not yaw or math.abs(x)>300000 or math.abs(y)>300000 or math.abs(z)>120000 or math.abs(yaw)>360 then return "NO_POINT" end
         local crewMode=tonumber(args[10]) or 0
-        if b.opt.TanksEnabled~=1 and crewMode~=0 then crewMode=0 end
+        if isSpgModel(args[4]) then
+            if b.opt.SpgEnabled~=1 and crewMode~=0 then crewMode=0 end
+        else
+            if b.opt.TanksEnabled~=1 and crewMode~=0 then crewMode=0 end
+        end
         return spawn(b,now,args[4],team,mode,v3(x,y,z),math.rad(yaw),crewMode,false)
     end
     local function poll(b,now)
@@ -8634,6 +12347,23 @@ local Ops=(function()
         end
         write("score.tsv",table.concat(rows,"\n").."\n")
         write("status.txt",table.concat({b.stamp,b.ack,b.message,b.map,n,m,tanks,vehicles,at,b.AP or 0,b.HE or 0,b.AT or 0},"|").."\n")
+        local activeH=math.max(1,b.lanHumanCount or 1)
+        write("lan_status.txt",table.concat({
+            "inMatch=1",
+            "stamp="..tostring(b.stamp or ""),
+            "map="..tostring(b.map or ""),
+            "humans="..tostring(activeH),
+            "maxHumans="..tostring(b.opt and b.opt.LanMaxPlayers or 16),
+            "bots="..tostring((n or 0)+(m or 0)),
+            "friendlyBots="..tostring(n or 0),
+            "enemyBots="..tostring(m or 0),
+            "tanks="..tostring(tanks or 0),
+            "f1="..tostring(b.opt and b.opt.FactionTeam1 or 0),
+            "f2="..tostring(b.opt and b.opt.FactionTeam2 or 0),
+            "pve="..tostring(b.opt and b.opt.LanForceSameTeam or 1),
+            "replacesBot="..tostring(b.opt and b.opt.LanHumanReplacesBot or 1),
+            "port="..tostring(b.opt and b.opt.LanPort or 7777)
+        },"\n").."\n")
     end
     local function hit(b,u,now,hs,hp)
         local life,p=u.lifeHUD,u.pawn
@@ -8642,6 +12372,137 @@ local Ops=(function()
             if hp==nil then hp=p:GetCurrentHealth() end
             if hs~=2 or hp<=0 then death(b,p,u.ps,life,now)
             elseif hp<life.last then life.hitBy=attacker(b,p);life.hitAt=now end
+        end
+    end
+    local function enforceZombieModeLive(b,now)
+        local zTeam=(b.opt and (b.opt.ZombieTeam==1 or b.opt.ZombieTeam==2)) and b.opt.ZombieTeam or 0
+        if zTeam==0 or now<(b.zombieEnforceAt or 0) then return end
+        b.zombieEnforceAt=now+1.5
+        -- 1. Purge any vehicle/tank/SPG/truck belonging to ZombieTeam (zero vehicles for zombies!)
+        local purged=0
+        for k,c in pairs(b.vehicles or {}) do
+            if c and c.team==zTeam and obj(c.actor) then
+                cleanupTankOccupantsAndDestroy(b,c.actor,c,k,now)
+                purged=purged+1
+            end
+        end
+        for _,clsName in ipairs({"BaseTank","BaseVehicle","HLLVehicle"}) do
+            for _,veh in ipairs(all(clsName)) do
+                if obj(veh) and sameWorld(b,veh) and teamOf(veh)==zTeam then
+                    local vk=id(veh)
+                    local rec=vk and b.vehicles and b.vehicles[vk] or nil
+                    if rec then
+                        cleanupTankOccupantsAndDestroy(b,veh,rec,vk,now)
+                    else
+                        pcall(function() veh:SetActorEnableCollision(false); veh:K2_DestroyActor() end)
+                    end
+                    purged=purged+1
+                end
+            end
+        end
+        if purged>0 then
+            botFixLog(("[ZOMBIE-NO-VEH] purged=%d zombie-team(%d) vehicle(s)"):format(purged,zTeam))
+            syncTeamBudgets(b,now)
+        end
+        -- 2. Enforce melee-only on any already-living zombie bots (handles live F8 ZombieTeam toggle mid-match!)
+        local strippedBots=0
+        local fi=effectiveFactionInfo(b,zTeam,b.map)
+        for _,u in ipairs(b.slots or {}) do
+            if u.alive and u.team==zTeam and obj(u.pawn) and myBody(u) then
+                local p=u.pawn
+                local curW=p.CurrentWeapon
+                local inv=p.Inventory
+                local cnt=nitems(inv,32)
+                local nonMeleeCnt=0
+                local meleeW=nil
+                for i=1,cnt do
+                    local iw=inv[i]
+                    if obj(iw) and kind(iw,"/Script/HLL.ShooterWeapon") then
+                        if Looks.isMeleeWeaponKey(extractWeaponKey(iw)) then
+                            meleeW=meleeW or iw
+                        else
+                            nonMeleeCnt=nonMeleeCnt+1
+                        end
+                    end
+                end
+                local curIsMelee=obj(curW) and Looks.isMeleeWeaponKey(extractWeaponKey(curW))
+                if (not curIsMelee) or (nonMeleeCnt>0) then
+                    if not obj(meleeW) then
+                        local pos=loc(p)
+                        if pos then
+                            meleeW=spawnRoleWeaponForBot(b,u,b.game,b.gm,trans(pos,0),p,Looks.meleeWeaponCandidates(fi))
+                        end
+                    end
+                    if obj(meleeW) then
+                        for i=1,cnt do
+                            local iw=inv[i]
+                            if obj(iw) and not same(iw,meleeW) then
+                                inv[i]=nil
+                                pcall(function() iw:SetActorHiddenInGame(true); iw:K2_DestroyActor() end)
+                            end
+                        end
+                        local idx1=(b.primary or 0)+1
+                        inv[idx1]=meleeW
+                        if not curIsMelee then
+                            pcall(function() p:EquipSlot(b.primary or 0,false,false) end)
+                            if not obj(p.CurrentWeapon) or not same(p.CurrentWeapon,meleeW) then
+                                pcall(function() p.CurrentWeapon=meleeW; p:OnRep_CurrentWeapon(nil) end)
+                            end
+                        end
+                        strippedBots=strippedBots+1
+                    end
+                end
+            end
+        end
+        if strippedBots>0 then
+            botFixLog(("[ZOMBIE-EQUIP] live-converted %d bot(s) on team=%d to melee-only"):format(strippedBots,zTeam))
+        end
+    end
+    local function enforceTankBattleModeLive(b,now)
+        if not isTankBattleMode(b) or now<(b.tbEnforceAt or 0) then return end
+        b.tbEnforceAt=now+1.5
+        -- Ensure zero AI infantry slots remain alive (handles live F8 toggle mid-match!)
+        local retiredSlots=0
+        for _,u in ipairs(b.slots or {}) do
+            if u.enabled or u.alive then
+                retireSlotFull(b,u,now,true)
+                retiredSlots=retiredSlots+1
+            end
+        end
+        if retiredSlots>0 then
+            if obj(b.state) then pcall(compactDeadBots,b,b.state) end
+            botFixLog(("[TANK-BATTLE-0INF] retired %d AI infantry slot(s)"):format(retiredSlots))
+        end
+        -- Clean up any LIVING unseated stray non-human ShooterBot outside any live tank's tracked crew
+        -- (skip dead/dying crew ragdolls so destroyed tank crews never spam K2_DestroyActor!)
+        local crewPawns={}
+        for _,c in pairs(b.vehicles or {}) do
+            if c and c.crew and live(c) then
+                for _,m in pairs(c.crew) do
+                    if m and obj(m.pawn) then
+                        local pk=id(m.pawn)
+                        if pk then crewPawns[pk]=true end
+                    end
+                end
+            end
+        end
+        local strays=0
+        for _,bot in ipairs(all("ShooterBot")) do
+            if obj(bot) and sameWorld(b,bot) and not isAnyHumanPawn(b,bot) and healthy(bot) then
+                local bk=id(bot)
+                local seated=read(function() return bot:IsSeated()==true end,false)
+                if not seated and (not bk or not crewPawns[bk]) then
+                    local ctrl=read(function() return bot:GetController() end)
+                    if obj(ctrl) and kind(ctrl,"/Script/HLL.ShooterAIController") then
+                        pcall(function() ctrl:UnPossess() end)
+                    end
+                    pcall(function() bot:SetActorHiddenInGame(true); bot:SetActorEnableCollision(false); bot:K2_DestroyActor() end)
+                    strays=strays+1
+                end
+            end
+        end
+        if strays>0 then
+            botFixLog(("[TANK-BATTLE-0INF] cleaned %d unseated stray AI bot(s)"):format(strays))
         end
     end
     -- Non-MG mount/bipod suppression runs natively at 60Hz in C++ (SuppressLocalHumanNonMgMount).
@@ -8654,9 +12515,12 @@ local Ops=(function()
         guard(b,"personal",keep,b,now)
         guard(b,"panel",poll,b,now)
         guard(b,"armor",armor,b,now)
+        guard(b,"zombie",enforceZombieModeLive,b,now)
+        guard(b,"tankbattle",enforceTankBattleModeLive,b,now)
     end
     return {settings=function(b,now)guard(b,"settings",settings,b,now)end,tick=tick,
-        board=function(b,now)guard(b,"board",board,b,now)end,hit=function(b,u,now,hs,hp)guard(b,"score",hit,b,u,now,hs,hp)end}
+        board=function(b,now)guard(b,"board",board,b,now)end,hit=function(b,u,now,hs,hp)guard(b,"score",hit,b,u,now,hs,hp)end,
+        syncBudgets=function(b,now)guard(b,"budgets",syncTeamBudgets,b,now)end}
 end)()
 
 -- Auto-redeploy infantry bots left far behind the active Strongpoint whenever a much closer
@@ -9435,7 +13299,9 @@ local function spawnStep(b,x,g,gm,st,pc,ps,hero,deployUI,deployed,now,tickStart,
         b.humanSide=deployed and who(ps) or 0
     end
     local TICK_BUDGET_MS=20.0
-    local MAX_BOTS_PER_TICK=4
+    -- Initial match fill stays fast (4/tick); mid-match respawns drip-feed max 2/tick with 0.15s spacing
+    -- so bots never dump onto one GR in giant 12-bot bursts!
+    local MAX_BOTS_PER_TICK=(waitingFresh>0) and 4 or 2
     local function selectNextBot()
         local readyFresh={nil,nil}
         local readyDue={nil,nil}
@@ -9498,12 +13364,15 @@ local function spawnStep(b,x,g,gm,st,pc,ps,hero,deployUI,deployed,now,tickStart,
             else
                 liveTeam[bot.team]=liveTeam[bot.team]+1
             end
-            -- Adaptive brake ONLY if a single birthMs > 30ms (cap cooldown at 0.15s, NEVER 0.85s!)
+            -- Adaptive brake if birthMs > 30ms; steady-state respawns add gentle 0.15s spacing to prevent GR pileups!
             if birthMs>30 then
-                local gap=math.min(0.15,0.04+(birthMs-30)*0.002)
+                local gap=math.min(0.18,0.04+(birthMs-30)*0.002)
                 b.nextBirth=now+gap
                 b.nextBirthWall=tAfter+gap
                 break
+            elseif waitingFresh==0 then
+                b.nextBirth=now+0.15
+                b.nextBirthWall=tAfter+0.15
             else
                 b.nextBirth=0
                 b.nextBirthWall=0
@@ -9566,7 +13435,9 @@ local function run(x)
         return
     end
     if not b then
-        if not x.finite or not same(st.PlayerArray[1],ps) then return end
+        local lf=readLanIniFlags()
+        if not x.finite then return end
+        if not lf.multi and not same(st.PlayerArray[1],ps) then return end
         -- Start the whole battle (System GRs, bots, squads) as soon as the match is live and the human has a
         -- side - never wait for the human's first deployment.
         local ready=who(ps)
@@ -9594,11 +13465,119 @@ local function run(x)
     b.lastSim=now;b.queries=0;b.gm=gm
     b.hero=deployed and hero or nil
     b.here=deployed and loc(hero) or nil
-    b.humanSide=deployed and who(ps) or 0
+    local liveSide=who(ps)
+    b.humanSide=deployed and liveSide or 0
     x.rifleFrame=deployed and {hero=hero,pc=pc,now=now} or nil
     b.state=st;b.game=g;b.pc=pc
     b.mapStartAt=b.mapStartAt or now
     Ops.settings(b,now)
+    -- LAN / PvE Multi-Human sync, Same-Team Lock & 1-for-1 Human-Replaces-AI balancing
+    if (b.opt.LanEnabled==1 or b.opt.PvEServerMode==1) and now>=(b.nextLanSyncAt or 0) then
+        b.nextLanSyncAt=now+0.5
+        b.humanKeys={}
+        b.humanPawns={}
+        b.seenLanHumans=b.seenLanHumans or {}
+        local humanTeam=(b.opt.LanHumanTeam==1 or b.opt.LanHumanTeam==2) and b.opt.LanHumanTeam or b.side
+        local totalH=0
+        local remoteByTeam={[1]=0,[2]=0}
+        local pa=st.PlayerArray
+        local pn=read(function() return pa:GetArrayNum() end,0) or 0
+        for i=1,pn do
+            local q=read(function() return pa[i] end)
+            if obj(q) and not read(function() return q.bIsABot==true end,true)
+                and not read(function() return q.bIsInactive==true end,false) then
+                local isSpec=read(function() return q.bOnlySpectator==true end,false)
+                totalH=totalH+1
+                local qk=id(q)
+                local isLocal=(qk~=nil and qk==b.human)
+                if qk then
+                    b.humanKeys[qk]=true
+                    if not b.seenLanHumans[qk] and not isLocal then
+                        b.seenLanHumans[qk]=true
+                        local hname=read(function() return str(q:GetPlayerName()) end,"Client")
+                        botFixLog(("[LAN-HOST] Remote human joined! name=%s team=%s totalHumans=%d forceSameTeam=%d humanTeam=%d replacesBot=%d"):format(
+                            tostring(hname),tostring(who(q)),totalH,b.opt.LanForceSameTeam,humanTeam,b.opt.LanHumanReplacesBot))
+                    end
+                end
+                local hp=read(function() return q.PawnPrivate end)
+                if obj(hp) then local hpk=id(hp); if hpk then b.humanPawns[hpk]=true end end
+                local effTeam=who(q)
+                if b.opt.LanForceSameTeam==1 and (humanTeam==1 or humanTeam==2) and not isSpec then
+                    if effTeam~=humanTeam then
+                        pcall(function() q.RepPlayerInfo.PlayerTeam=humanTeam end)
+                        local hname=read(function() return str(q:GetPlayerName()) end,"Player")
+                        botFixLog(("[LAN-HOST] TeamLock assigned human=%s team %s -> %d (Humans+Bots vs All-Bots)"):format(
+                            tostring(hname),tostring(effTeam),humanTeam))
+                    end
+                    effTeam=humanTeam
+                end
+                if not isLocal and not isSpec then
+                    local slotTeam=(effTeam==1 or effTeam==2) and effTeam or humanTeam
+                    if slotTeam==1 or slotTeam==2 then
+                        remoteByTeam[slotTeam]=remoteByTeam[slotTeam]+1
+                    end
+                end
+            end
+        end
+        b.lanHumanCount=totalH
+        b.lanRemoteHumansByTeam=remoteByTeam
+        local rhSig=(remoteByTeam[1] or 0)..":"..(remoteByTeam[2] or 0)..":"..(b.opt.LanHumanReplacesBot or 0)
+        if b.lastLanRemoteSig~=rhSig then
+            local hadPrev=(b.lastLanRemoteSig~=nil)
+            b.lastLanRemoteSig=rhSig
+            if hadPrev or (remoteByTeam[1] or 0)>0 or (remoteByTeam[2] or 0)>0 then
+                botFixLog(("[LAN-PVE] HumanSlotBalance remoteHumans=(t1=%d,t2=%d) totalHumans=%d replacesBot=%d -> syncing AI budgets"):format(
+                    remoteByTeam[1] or 0,remoteByTeam[2] or 0,totalH,b.opt.LanHumanReplacesBot or 0))
+                Ops.syncBudgets(b,now)
+            end
+        end
+    end
+    -- Req 2 (FreeTeamSwitch): live-sync Lua team state, budgets, role/platoon, and friendly overhead markers
+    if (liveSide==1 or liveSide==2) and liveSide~=b.side then
+        local oldSide=b.side
+        b.side=liveSide
+        b.cmdPlatoon=nil
+        b.forcedRole=nil
+        b.humanPlatoon=nil
+        if session and session.units==b then session.lastRole=nil end
+        b.friendlyBirths=(b.friendlyBirths or 0)+1
+        b.markerScan=0
+        b.lastMarkerBirths=-1
+        local tmplCls=liveSide==1 and gm.AxisPlayerPawnClass or gm.AlliesPlayerPawnClass
+        local tmplSrc=obj(tmplCls) and tmplCls:GetCDO() or nil
+        for _,u in ipairs(b.slots) do
+            if u.alive and obj(u.pawn) then
+                local wantInd=(u.team==liveSide) and not u.isTankCrew and u.roleId~=11 and u.roleId~=12
+                u.farMarkerHidden=false
+                for _,nm in ipairs({"PlayerIndicator","MedicIndicator","CriticalIndicator"}) do
+                    read(function()
+                        local dc=u.pawn[nm]
+                        if obj(dc) then
+                            if wantInd then
+                                local sc=obj(tmplSrc) and tmplSrc[nm] or nil
+                                if obj(sc) then
+                                    local cls=sc.IndicatorClass
+                                    if obj(cls) then dc.IndicatorClass=cls end
+                                    dc.bAutoCreate=sc.bAutoCreate
+                                    dc.bWantsIndicator=sc.bWantsIndicator
+                                else
+                                    dc.bAutoCreate=true
+                                    dc.bWantsIndicator=true
+                                end
+                            else
+                                dc.bAutoCreate=false
+                                dc.bWantsIndicator=false
+                            end
+                        end
+                    end)
+                end
+            end
+        end
+        b.anyFarMarkerHidden=false
+        note(("Human switched team: %d -> %d; refreshed budgets & friendly markers"):format(oldSide or 0,liveSide))
+        botFixLog(("TeamSwitchSync: human side %d -> %d; cleared stale role/platoon, refreshed overhead markers"):format(oldSide or 0,liveSide))
+        Ops.syncBudgets(b,now)
+    end
     updateWorld(b,st,now)
     Ops.tick(b,now)
     pcall(ensureMapStartLog,b,now,false)
@@ -9629,7 +13608,7 @@ local function run(x)
     -- Periodic dead-corpse compaction for st.Bots (keeps s.botRow intact, avoids st.Bots bloat)
     if now>=(b.botCompactAt or 0) then
         b.botCompactAt=now+15.0
-        local bn=read(function() return nitems(st.Bots,512) end,0)
+        local bn=read(function() return nitems(st.Bots,16384) end,0)
         if bn>#b.slots+6 then pcall(compactDeadBots,b,st) end
     end
     if not skipSpawnForPrewarm then
@@ -9649,6 +13628,31 @@ local function run(x)
         end
     end
     if b.opt then Ops.board(b,now) end
+    -- Keep ListenServer client bandwidth & GameState/MapReplicator priority high so 100 bots
+    -- never starve HostSync, RemainingTime, or new bot channels on remote LAN/CloudHub clients!
+    if now>=(b.nextHostNetTune or 0) then
+        b.nextHostNetTune=now+4.0
+        pcall(function()
+            if (read(function() return st.NetPriority end,0) or 0)<10.0 then st.NetPriority=10.0 end
+            if (read(function() return st.NetUpdateFrequency end,0) or 0)<10.0 then st.NetUpdateFrequency=10.0 end
+            for _,nd in ipairs(FindAllOf("NetDriver") or {}) do
+                if obj(nd) then
+                    if (read(function() return nd.MaxClientRate end,0) or 0)<100000 then nd.MaxClientRate=100000 end
+                    if (read(function() return nd.MaxInternetClientRate end,0) or 0)<100000 then nd.MaxInternetClientRate=100000 end
+                end
+            end
+            for _,nc in ipairs(FindAllOf("NetConnection") or {}) do
+                if obj(nc) and (read(function() return nc.CurrentNetSpeed end,0) or 0)<100000 then
+                    nc.CurrentNetSpeed=100000
+                end
+            end
+            for _,mr in ipairs(FindAllOf("HLLPlayerMapReplicator") or {}) do
+                if obj(mr) and (read(function() return mr.NetPriority end,0) or 0)<8.0 then
+                    mr.NetPriority=8.0
+                end
+            end
+        end)
+    end
     -- Ultra-light lifecycle watchdog (uniform check, squad registration, far redeploy)
     if #b.slots>0 then
         if b.turn>#b.slots then b.turn=1 end
@@ -9832,7 +13836,7 @@ local function teardown(x,skipDestroy)
         -- 3. Sweep any remaining bot PlayerStates in GameState.PlayerArray (reverse order; never touch human!)
         if liveObj(b,b.state) then
             local pa=read(function() return b.state.PlayerArray end)
-            local nPa=pa and read(function() return nitems(pa,512) end,0) or 0
+            local nPa=pa and read(function() return nitems(pa,16384) end,0) or 0
             for i=nPa,1,-1 do
                 local q=read(function() return pa[i] end)
                 if liveObj(b,q) and read(function() return q.bIsABot==true end,false) then
@@ -9929,6 +13933,18 @@ local function teardown(x,skipDestroy)
     b.flankGrJob=nil
     b.flankGrSeenSig=nil
     b.flankReqPollAt=nil
+    b.waterVolumes=nil
+    b.waterVolumesWorld=nil
+    b.waterFileRev=nil
+    b.waterSource=nil
+    b.waterFileNextAt=nil
+    b.waterFallbackNextAt=nil
+    b.waterFallbackZeroLogged=nil
+    b.waterAuditAt=nil
+    b.waterAuditRev=nil
+    b.grSiteIpc=nil
+    b.targetDryGoal=nil
+    b.preloadedLoadoutSig=nil
     b.mountUserWidgetCands=nil
     b.mountPropCache=nil
     b.director=nil
@@ -9949,8 +13965,511 @@ local function teardown(x,skipDestroy)
     b.opt=nil
     x.units=nil
 end
+-- Decode HostSync 64 x 2-bit symbols from replicated AShooterGameState::AllowedCheatRoles
+local function decodeClientHostSync(st)
+    if not obj(st) then return nil end
+    local okA,arr=pcall(function() return st.AllowedCheatRoles end)
+    if not okA or not arr then return nil end
+    local n=nitems(arr,256)
+    if n<64 then return nil end
+    local bytes={}
+    for i=0,15 do
+        local s0=tonumber(arr[i*4+1]) or 0
+        local s1=tonumber(arr[i*4+2]) or 0
+        local s2=tonumber(arr[i*4+3]) or 0
+        local s3=tonumber(arr[i*4+4]) or 0
+        bytes[i]=(s0&3)|((s1&3)<<2)|((s2&3)<<4)|((s3&3)<<6)
+    end
+    if bytes[0]~=0xA7 or bytes[1]~=0x5C or bytes[2]~=0x01 then return nil end
+    local sum,xr=0x3D,0x5A
+    for i=0,13 do
+        sum=(sum+bytes[i])&0xFF
+        xr=xr~bytes[i]
+    end
+    if bytes[14]~=sum or bytes[15]~=xr then return nil end
+    local f1=bytes[3]&0x0F
+    local f2=(bytes[3]>>4)&0x0F
+    if f1>6 then f1=0 end
+    if f2>6 then f2=0 end
+    return {
+        FactionTeam1=f1,
+        FactionTeam2=f2,
+        UniformMode=bytes[4]&0x03,
+        BotHeadMode=(bytes[4]>>2)&0x0F,
+        MapEnemyInfantry=(bytes[4]>>6)&1,
+        MapEnemyVehicles=(bytes[4]>>7)&1,
+        GerUniform=bytes[5]&0x0F,
+        UsUniform=(bytes[5]>>4)&0x0F,
+        RusUniform=bytes[6]&0x0F,
+        GerHelmet=(bytes[6]>>4)&0x0F,
+        UsHelmet=bytes[7]&0x0F,
+        RusHelmet=(bytes[7]>>4)&0x0F,
+        GbHelmet=bytes[8]&0x0F,
+        DakHelmet=(bytes[8]>>4)&0x0F,
+        GbDesertHelmet=bytes[9]&0x0F,
+        MapEnemySpawns=(bytes[9]>>4)&1,
+        FreeTeamSwitch=(bytes[9]>>5)&1,
+        InstantFreeBuild=(bytes[9]>>6)&1,
+        FreeSatchelPlace=(bytes[9]>>7)&1,
+        PerfCorpse=bytes[10]&0x0F,
+        PerfMapIconCull=(bytes[10]>>4)&1,
+        PerfFarMarkerCull=(bytes[10]>>5)&1,
+        LanForceSameTeam=(bytes[10]>>6)&1,
+        FreeRoles=(bytes[10]>>7)&1,
+        LanHumanTeam=bytes[11]&0x03,
+        PlayerGod=(bytes[11]>>2)&1,
+        PlayerTankGod=(bytes[11]>>3)&1,
+        TankAmmo=(bytes[11]>>4)&0x03,
+        AllowBombTankDestroyGR=(bytes[11]>>6)&1,
+        ForbidAiAtWeapons=(bytes[11]>>7)&1,
+        AiInfantryOnly=bytes[12]&1,
+        LanHumanReplacesBot=(bytes[12]>>1)&1,
+        FriendlyFire=(bytes[12]>>2)&0x03,
+        ZombieTeam=(bytes[12]>>4)&0x03,
+        TankBattleMode=(bytes[12]>>6)&1,
+        FastVehicleRepair=(bytes[12]>>7)&1,
+        seq=bytes[13],
+    }
+end
+
+local function findClientHumanTemplateCdo(pc)
+    local localPawn=read(function() return pc:K2_GetPawn() end)
+    if obj(localPawn) and kind(localPawn,"/Script/HLL.ShooterCharacter") and not kind(localPawn,"/Script/HLL.ShooterBot") then
+        local c=read(function() return localPawn:GetClass():GetCDO() end)
+        if obj(c) then return c end
+    end
+    for _,chr in ipairs(FindAllOf("ShooterCharacter") or {}) do
+        if obj(chr) and not kind(chr,"/Script/HLL.ShooterBot") then
+            local c=read(function() return chr:GetClass():GetCDO() end)
+            if obj(c) then return c end
+        end
+    end
+    return nil
+end
+
+local function dressClientBot(cb,p,team,roleId,seedNum,localTeam,src)
+    local proxy={team=team,roleId=roleId or 0,num=seedNum or 1}
+    local outfit=Looks.plan(cb,proxy,cb.map)
+    if not outfit then return false end
+    local bodyPath=outfit.Uniform and outfit.Uniform[4] or nil
+    local headPath=outfit.Head and outfit.Head[4] or nil
+    local hatPath=outfit.Helmet and outfit.Helmet[4] or nil
+    local uniformMesh=bodyPath and ref(cb,bodyPath) or nil
+    local faceMesh=headPath and ref(cb,headPath) or nil
+    local helmetMesh=hatPath and ref(cb,hatPath) or nil
+    local defaultAnim=ref(cb,"/Game/HLL/Characters/Blueprints_V2/ABP_Rifleman_TPP_V2",true)
+    local defaultPhys=ref(cb,"/Game/HLL/Characters/SK_Mesh/TPP/Cosmetic/Uniforms/V3/TPP_PhysicsAssetV3")
+
+    local m=p.Mesh
+    if not obj(m) then return false end
+    local chosenBody=kind(uniformMesh,"/Script/Engine.SkeletalMesh") and uniformMesh
+        or (obj(src) and obj(src.Mesh) and src.Mesh.SkeletalMesh or nil)
+    if not obj(chosenBody) then return false end
+
+    if not same(m.SkeletalMesh,chosenBody) then
+        pcall(function() m:SetSkeletalMesh(chosenBody,false) end)
+    end
+    local wantAnim=(obj(src) and obj(src.Mesh) and obj(src.Mesh.AnimClass)) and src.Mesh.AnimClass or defaultAnim
+    if obj(wantAnim) and not same(m.AnimClass,wantAnim) then
+        pcall(function() m.AnimClass=wantAnim end)
+    end
+    -- Align body mesh transform & capsule feet height so bots never hover or sink on clients
+    if obj(src) and obj(src.Mesh) then
+        read(function()
+            local rl=vec(src.Mesh.RelativeLocation)
+            local rr=src.Mesh.RelativeRotation
+            local sh=src.CapsuleComponent:GetUnscaledCapsuleHalfHeight()
+            local bh=p.CapsuleComponent:GetUnscaledCapsuleHalfHeight()
+            local dz=(type(sh)=="number" and type(bh)=="number" and math.abs(sh-bh)<80) and (sh-bh) or 0
+            if rl and rr then
+                m:K2_SetRelativeLocationAndRotation(v3(rl.X,rl.Y,rl.Z+dz),{Pitch=rr.Pitch,Yaw=rr.Yaw,Roll=rr.Roll},false,{},true)
+            end
+        end)
+    else
+        pcall(function()
+            local bh=read(function() return p.CapsuleComponent:GetUnscaledCapsuleHalfHeight() end,88) or 88
+            m:K2_SetRelativeLocationAndRotation(v3(0,0,-bh),{Pitch=0,Yaw=-90,Roll=0},false,{},true)
+        end)
+    end
+    pcall(function()
+        local phys=read(function() return m.PhysicsAssetOverride end)
+            or read(function() return m.SkeletalMesh.PhysicsAsset end)
+        if not obj(phys) and kind(defaultPhys,"/Script/Engine.PhysicsAsset") then
+            m:SetPhysicsAsset(defaultPhys,true)
+        end
+    end)
+
+    -- HeadMesh setup + MasterPose sync
+    local hm=p.HeadMesh
+    if obj(hm) then
+        local chosenHead=kind(faceMesh,"/Script/Engine.SkeletalMesh") and faceMesh
+            or (obj(src) and obj(src.HeadMesh) and src.HeadMesh.SkeletalMesh or nil)
+        if obj(chosenHead) and not same(hm.SkeletalMesh,chosenHead) then
+            pcall(function() hm:SetSkeletalMesh(chosenHead,false) end)
+        end
+        if obj(src) and obj(src.HeadMesh) then
+            if obj(src.HeadMesh.AnimClass) and not same(hm.AnimClass,src.HeadMesh.AnimClass) then
+                pcall(function() hm.AnimClass=src.HeadMesh.AnimClass end)
+            end
+            read(function()
+                local rl=vec(src.HeadMesh.RelativeLocation)
+                local rr=src.HeadMesh.RelativeRotation
+                if rl and rr then
+                    hm:K2_SetRelativeLocationAndRotation(rl,{Pitch=rr.Pitch,Yaw=rr.Yaw,Roll=rr.Roll},false,{},true)
+                end
+            end)
+        else
+            pcall(function() hm:SetMasterPoseComponent(m,true) end)
+        end
+    end
+
+    -- Helmet setup + explicit socket attach (BeginPlay already ran before client dressing!)
+    local hat=p.Helmet
+    if obj(hat) then
+        local chosenHat=kind(helmetMesh,"/Script/Engine.StaticMesh") and helmetMesh
+            or (obj(src) and obj(src.Helmet) and src.Helmet.StaticMesh or nil)
+        if obj(chosenHat) and not same(hat.StaticMesh,chosenHat) then
+            pcall(function() hat:SetStaticMesh(chosenHat) end)
+        end
+        local sockName=(obj(src) and read(function() return src.HelmetAttachSocketName end)) or FName("head",1)
+        pcall(function() p.HelmetAttachSocketName=sockName end)
+        pcall(function()
+            local curSock=str(hat:GetAttachSocketName())
+            if curSock=="" or curSock=="None" then
+                hat:K2_AttachToComponent(m,sockName,2,2,0,false)
+            end
+        end)
+    end
+
+    if obj(src) then
+        read(function() if obj(src.StandingPoseMesh) then p.StandingPoseMesh=src.StandingPoseMesh end end)
+        read(function() if obj(src.CrouchPoseMesh) then p.CrouchPoseMesh=src.CrouchPoseMesh end end)
+        read(function() if obj(src.PronePoseMesh) then p.PronePoseMesh=src.PronePoseMesh end end)
+        read(function() if obj(src.FallDamageCurve) then p.FallDamageCurve=src.FallDamageCurve end end)
+        read(function() if obj(src.Suppression_SoundCurve) then p.Suppression_SoundCurve=src.Suppression_SoundCurve end end)
+    end
+
+    -- Friendly overhead indicators on client (enable for same-team non-tanker bots)
+    local isTanker=(roleId==11 or roleId==12)
+    local wantInd=(localTeam==1 or localTeam==2) and (team==localTeam) and not isTanker
+    for _,nm in ipairs({"PlayerIndicator","MedicIndicator","CriticalIndicator"}) do
+        read(function()
+            local dc=p[nm]
+            if obj(dc) then
+                if wantInd then
+                    local sc=obj(src) and src[nm] or nil
+                    if obj(sc) then
+                        if obj(sc.IndicatorClass) then dc.IndicatorClass=sc.IndicatorClass end
+                        dc.bAutoCreate=sc.bAutoCreate
+                        dc.bWantsIndicator=sc.bWantsIndicator
+                    else
+                        dc.bAutoCreate=true
+                        dc.bWantsIndicator=true
+                    end
+                else
+                    dc.bAutoCreate=false
+                    dc.bWantsIndicator=false
+                end
+            end
+        end)
+    end
+
+    -- Unhide actor + all 3P components and activate animation instance
+    pcall(function()
+        p:SetActorHiddenInGame(false)
+        m:SetHiddenInGame(false,false); m:SetVisibility(true,false)
+        m:SetOnlyOwnerSee(false); m:SetOwnerNoSee(false)
+        if not obj(m:GetAnimInstance()) and obj(m.AnimClass) then m:SetAnimationMode(0) end
+        pcall(refreshBotMesh,m,true)
+        if obj(hm) then
+            hm:SetHiddenInGame(false,false); hm:SetVisibility(true,false)
+            hm:SetOnlyOwnerSee(false); hm:SetOwnerNoSee(false)
+            pcall(refreshBotMesh,hm,true)
+        end
+        if obj(hat) then
+            hat:SetHiddenInGame(false,false); hat:SetVisibility(true,false)
+            hat:SetOnlyOwnerSee(false); hat:SetOwnerNoSee(false)
+        end
+        if obj(p.Mesh_1P) then p.Mesh_1P:SetHiddenInGame(true,false) end
+    end)
+
+    -- Re-attach CurrentWeapon onto the newly assigned skeleton & bind 3P WeaponTPPAnimationSet
+    local w=read(function() return p.CurrentWeapon end)
+    if obj(w) and kind(w,"/Script/HLL.ShooterWeapon") then
+        pcall(function() p:OnRep_CurrentWeapon(nil) end)
+        pcall(function()
+            local anim=m:GetAnimInstance()
+            if obj(anim) then
+                local nativeSet=read(function() return w:GetTPPAnimationSet() end)
+                if kind(nativeSet,"/Script/HLL.WeaponTPPAnimationSet") then
+                    anim.AnimSet=nativeSet
+                end
+            end
+            local gm3=w.Mesh3P
+            if obj(gm3) then
+                gm3:SetHiddenInGame(false,false); gm3:SetVisibility(true,false)
+                pcall(refreshBotMesh,gm3,true)
+            end
+        end)
+    end
+    return obj(m.SkeletalMesh),short(m.SkeletalMesh),short(obj(hm) and hm.SkeletalMesh or nil),short(obj(hat) and hat.StaticMesh or nil),short(w)
+end
+
+local function tickClient(x)
+    if not x or not x.client or not valid(x.gi) then return end
+    local cur=level(x.gi)
+    if type(cur)~="string" or #cur==0 or cur=="none" or cur:find("transition",1,true)
+        or cur==x.home or cur=="mainmenu" or cur=="welcomescreen" then
+        return
+    end
+    local clk=os.clock()
+    if clk>=(x.nextClientNetTune or 0) then
+        x.nextClientNetTune=clk+4.0
+        pcall(function()
+            for _,nd in ipairs(FindAllOf("NetDriver") or {}) do
+                if obj(nd) then
+                    if (read(function() return nd.MaxClientRate end,0) or 0)<100000 then nd.MaxClientRate=100000 end
+                    if (read(function() return nd.MaxInternetClientRate end,0) or 0)<100000 then nd.MaxInternetClientRate=100000 end
+                end
+            end
+            for _,nc in ipairs(FindAllOf("NetConnection") or {}) do
+                if obj(nc) and (read(function() return nc.CurrentNetSpeed end,0) or 0)<100000 then
+                    nc.CurrentNetSpeed=100000
+                end
+            end
+        end)
+    end
+    if clk<(x.nextClientBotTick or 0) then return end
+    x.nextClientBotTick=clk+0.12
+
+    local g=gs()
+    local st=valid(g) and g:GetGameState(x.gi) or nil
+    local pc=valid(g) and g:GetPlayerController(x.gi,0) or nil
+    if not valid(st) or not valid(pc) then return end
+
+    if x.clientMap~=cur then
+        x.clientMap=cur
+        x.clientBots={}
+        x.clientAssets={}
+        x.clientSrcCdo=nil
+        x.clientSyncSeq=nil
+        x.clientPreloadSig=nil
+        x.clientLocalTeam=nil
+        x.clientLastDiag=0
+        x.clientBotSampleLogs=0
+    end
+
+    local syncedOpt=decodeClientHostSync(st)
+    if syncedOpt then
+        local prevSeq=x.clientSyncSeq
+        x.clientOpt=syncedOpt
+        if prevSeq~=syncedOpt.seq then
+            x.clientSyncSeq=syncedOpt.seq
+            -- Re-dress all bots whenever host updates custom factions or uniform settings
+            x.clientBots={}
+            x.clientBotSampleLogs=0
+            appendBotFixLog(("[LAN-CLIENT] HostSync received seq=%d f1=%d f2=%d um=%d gu=%d uu=%d ru=%d gh=%d uh=%d rh=%d bh=%d map=%d/%d/%d"):format(
+                syncedOpt.seq,syncedOpt.FactionTeam1,syncedOpt.FactionTeam2,
+                syncedOpt.UniformMode,syncedOpt.GerUniform,syncedOpt.UsUniform,syncedOpt.RusUniform,
+                syncedOpt.GerHelmet,syncedOpt.UsHelmet,syncedOpt.RusHelmet,syncedOpt.BotHeadMode,
+                syncedOpt.MapEnemyInfantry,syncedOpt.MapEnemyVehicles,syncedOpt.MapEnemySpawns))
+            if (syncedOpt.FactionTeam1>0 or syncedOpt.FactionTeam2>0) then
+                local preSig=cur..":"..syncedOpt.FactionTeam1..":"..syncedOpt.FactionTeam2
+                if x.clientPreloadSig~=preSig then
+                    x.clientPreloadSig=preSig
+                    pcall(preloadTargetFactionLoadouts,{map=cur,opt=syncedOpt,assets=x.clientAssets},cur)
+                end
+            end
+        end
+    end
+
+    local cb={
+        map=cur,
+        opt=x.clientOpt or {FactionTeam1=0,FactionTeam2=0,UniformMode=0,BotHeadMode=0},
+        assets=x.clientAssets,
+    }
+    local ps=read(function() return pc.PlayerState end)
+    local localTeam=(obj(ps) and read(function() return ps.RepPlayerInfo.PlayerTeam end,0)) or 0
+    if localTeam~=x.clientLocalTeam and (localTeam==1 or localTeam==2) then
+        x.clientLocalTeam=localTeam
+        -- Refresh friendly/enemy overhead indicators when local client picks or switches team
+        for _,rec in pairs(x.clientBots) do rec.indDone=false end
+    end
+
+    if not obj(x.clientSrcCdo) then
+        local foundSrc=findClientHumanTemplateCdo(pc)
+        if obj(foundSrc) then
+            x.clientSrcCdo=foundSrc
+            -- Upgrade bots that were dressed before a human pawn CDO was available (for PlayerIndicator/PoseMesh)
+            for _,rec in pairs(x.clientBots) do
+                if not rec.hadSrc then rec.dressed=false end
+            end
+        end
+    end
+    local src=obj(x.clientSrcCdo) and x.clientSrcCdo or nil
+
+    -- Index PlayerState by PawnPrivate once per tick as fallback when APawn.PlayerState lags on client
+    local psByPawn={}
+    pcall(function()
+        local pa=st.PlayerArray
+        local n=pa:GetArrayNum()
+        for i=1,n do
+            local q=pa[i]
+            if obj(q) then
+                local pp=q.PawnPrivate
+                if obj(pp) then
+                    local pk=id(pp)
+                    if pk then psByPawn[pk]=q end
+                end
+            end
+        end
+    end)
+
+    local allBots=FindAllOf("ShooterBot") or {}
+    local liveKeys={}
+    local totalBots,t1Bots,t2Bots,noTeamBots,dressedCount,meshOk,weapOk,newlyDressed,dressBudget=0,0,0,0,0,0,0,0,8
+    for _,p in ipairs(allBots) do
+        if obj(p) and read(function() return p.bActorIsBeingDestroyed end,false)~=true then
+            local k=id(p)
+            if k then
+                totalBots=totalBots+1
+                liveKeys[k]=true
+                local rec=x.clientBots[k]
+                if not rec then rec={}; x.clientBots[k]=rec end
+
+                local bps=read(function() return p.PlayerState end)
+                if not obj(bps) then bps=psByPawn[k] end
+                local team=(obj(bps) and read(function() return bps.RepPlayerInfo.PlayerTeam end,0)) or 0
+                if team~=1 and team~=2 then
+                    team=read(function() return p.m_BackupTeam end,0) or 0
+                end
+                if team==1 then t1Bots=t1Bots+1
+                elseif team==2 then t2Bots=t2Bots+1
+                else noTeamBots=noTeamBots+1 end
+                local roleId=(obj(bps) and read(function() return bps.RepPlayerInfo.PlayerRole end,0)) or 0
+                local pid=(obj(bps) and read(function() return bps.PlayerId end,0)) or 0
+                local seedNum=(pid>=60000) and (pid-60000) or ((totalBots%160)+1)
+
+                local curMesh=read(function() return p.Mesh and p.Mesh.SkeletalMesh end)
+                local needDress=(team==1 or team==2) and (
+                    not rec.dressed or not obj(curMesh) or rec.team~=team or rec.roleId~=roleId or
+                    (obj(src) and not rec.hadSrc))
+                if needDress and dressBudget>0 and clk>=(rec.nextTryAt or 0) then
+                    dressBudget=dressBudget-1
+                    local okD,resD,bNm,hNm,htNm,wNm=pcall(dressClientBot,cb,p,team,roleId,seedNum,localTeam,src)
+                    if okD and resD then
+                        rec.dressed=true
+                        rec.team=team
+                        rec.roleId=roleId
+                        rec.hadSrc=obj(src)
+                        rec.indDone=true
+                        rec.nextTryAt=0
+                        rec.weapId=id(read(function() return p.CurrentWeapon end))
+                        newlyDressed=newlyDressed+1
+                        if (x.clientBotSampleLogs or 0)<6 then
+                            x.clientBotSampleLogs=(x.clientBotSampleLogs or 0)+1
+                            appendBotFixLog(("[LAN-CLIENT-BOT] #%d team=%d role=%d body=%s head=%s hat=%s weap=%s"):format(
+                                x.clientBotSampleLogs,team,roleId,tostring(bNm),tostring(hNm),tostring(htNm),tostring(wNm)))
+                        end
+                    else
+                        rec.nextTryAt=clk+1.5
+                    end
+                elseif rec.dressed then
+                    -- Keep weapon attachment & 3P anim set synced when bot equips or switches weapons
+                    local w=read(function() return p.CurrentWeapon end)
+                    local wid=id(w)
+                    if wid and wid~=rec.weapId and kind(w,"/Script/HLL.ShooterWeapon") then
+                        rec.weapId=wid
+                        pcall(function() p:OnRep_CurrentWeapon(nil) end)
+                        pcall(function()
+                            local anim=p.Mesh and p.Mesh:GetAnimInstance()
+                            if obj(anim) then
+                                local ns=read(function() return w:GetTPPAnimationSet() end)
+                                if kind(ns,"/Script/HLL.WeaponTPPAnimationSet") then anim.AnimSet=ns end
+                            end
+                            local gm3=w.Mesh3P
+                            if obj(gm3) then
+                                gm3:SetHiddenInGame(false,false); gm3:SetVisibility(true,false)
+                                pcall(refreshBotMesh,gm3,true)
+                            end
+                        end)
+                    end
+                    -- Refresh overhead indicators if local player switched teams
+                    if not rec.indDone and (localTeam==1 or localTeam==2) then
+                        rec.indDone=true
+                        local isTanker=(roleId==11 or roleId==12)
+                        local wantInd=(team==localTeam) and not isTanker
+                        for _,nm in ipairs({"PlayerIndicator","MedicIndicator","CriticalIndicator"}) do
+                            read(function()
+                                local dc=p[nm]
+                                if obj(dc) then
+                                    if wantInd then
+                                        local sc=obj(src) and src[nm] or nil
+                                        if obj(sc) then
+                                            if obj(sc.IndicatorClass) then dc.IndicatorClass=sc.IndicatorClass end
+                                            dc.bAutoCreate=sc.bAutoCreate
+                                            dc.bWantsIndicator=sc.bWantsIndicator
+                                        else
+                                            dc.bAutoCreate=true; dc.bWantsIndicator=true
+                                        end
+                                    else
+                                        dc.bAutoCreate=false; dc.bWantsIndicator=false
+                                    end
+                                end
+                            end)
+                        end
+                    end
+                end
+                if rec.dressed then dressedCount=dressedCount+1 end
+                if obj(read(function() return p.Mesh and p.Mesh.SkeletalMesh end)) then meshOk=meshOk+1 end
+                if obj(read(function() return p.CurrentWeapon end)) then weapOk=weapOk+1 end
+            end
+        end
+    end
+    for k in pairs(x.clientBots) do
+        if not liveKeys[k] then x.clientBots[k]=nil end
+    end
+
+    if (newlyDressed>0 and (x.clientLastDiag or 0)==0) or (clk-(x.clientLastDiag or 0)>=8.0) then
+        x.clientLastDiag=clk
+        local mdPlayers=#(FindAllOf("HLLMapData_Player") or {})
+        local mdVehs=#(FindAllOf("HLLMapData_Vehicle") or {})
+        local paCount=read(function() return st.PlayerArray:GetArrayNum() end,0) or 0
+        appendBotFixLog(("[LAN-CLIENT-SYNC] map=%s localTeam=%d hostSync=%s(seq=%s f1=%d f2=%d um=%d) bots=%d(t1=%d t2=%d noT=%d) dressed=%d meshOk=%d weapOk=%d mapPlayers=%d mapVehs=%d playerArray=%d srcCdo=%s"):format(
+            cur,localTeam,tostring(x.clientOpt~=nil),tostring(x.clientSyncSeq or "-"),
+            cb.opt.FactionTeam1 or 0,cb.opt.FactionTeam2 or 0,cb.opt.UniformMode or 0,
+            totalBots,t1Bots,t2Bots,noTeamBots,dressedCount,meshOk,weapOk,mdPlayers,mdVehs,paCount,short(src)))
+        local lp=read(function() return pc:K2_GetPawn() end)
+        if obj(lp) and kind(lp,"/Script/HLL.ShooterCharacter") and not kind(lp,"/Script/HLL.ShooterBot") then
+            local b3=short(read(function() return lp.Mesh and lp.Mesh.SkeletalMesh end))
+            local b1=short(read(function() return lp.Mesh_1P and lp.Mesh_1P.SkeletalMesh end))
+            local hd=short(read(function() return lp.HeadMesh and lp.HeadMesh.SkeletalMesh end))
+            local ht=short(read(function() return lp.Helmet and lp.Helmet.StaticMesh end))
+            local wp=short(read(function() return lp.CurrentWeapon end))
+            local lpos=read(function() return lp:K2_GetActorLocation() end)
+            local nearCnt,minDist=0,999999
+            if lpos then
+                for _,bp in ipairs(allBots) do
+                    if obj(bp) and read(function() return bp.bActorIsBeingDestroyed end,false)~=true
+                        and obj(read(function() return bp.Mesh and bp.Mesh.SkeletalMesh end)) then
+                        local bpos=read(function() return bp:K2_GetActorLocation() end)
+                        if bpos and (math.abs(bpos.X)>1 or math.abs(bpos.Y)>1) then
+                            local dx,dy=bpos.X-lpos.X,bpos.Y-lpos.Y
+                            local dm=math.sqrt(dx*dx+dy*dy)*0.01
+                            if dm<minDist then minDist=dm end
+                            if dm<120 then nearCnt=nearCnt+1 end
+                        end
+                    end
+                end
+            end
+            appendBotFixLog(("[LAN-CLIENT-PAWN] cls=%s body3P=%s body1P=%s head=%s hat=%s weap=%s nearBots120m=%d closestBot=%.1fm"):format(
+                short(read(function() return lp:GetClass() end)),b3,b1,hd,ht,wp,nearCnt,minDist<99999 and minDist or -1))
+        end
+    end
+end
+
 teardownUnits=teardown
-return {alone=alone,tick=tick,teardown=teardown,build=BUILD,looks=Looks}
+return {alone=alone,tick=tick,tickClient=tickClient,teardown=teardown,build=BUILD,looks=Looks,preloadLoadouts=preloadTargetFactionLoadouts}
 
 end)()
 local function requestLocalRole(key)
@@ -10122,16 +14641,17 @@ end
 -- Cosmetic lists are reconstructed whenever a preset, role or category changes.
 -- Retain only plain row identifiers for this session; never keep widget handles.
 local categories={"Uniform","Head","Helmet"}
-local function presetKey(team,role,w)
+local function presetKey(x,team,role,w)
     local n=attempt(function()return w.CurrentPreset end)
     if type(n)~="number" then n=0 end
-    return tostring(team)..":"..tostring(role)..":"..tostring(n)
+    local effOpt=LocalUnits.looks.effectiveFactionOpt(x and x.units,team,x and x.active)
+    return tostring(team)..":"..tostring(effOpt)..":"..tostring(role)..":"..tostring(n)
 end
 local function entry(it)
     return attempt(function()return str(it.CosmeticItemHandle.RowName) end,"")
 end
 local function choice(it,cat,x,team,role)
-    local row=LocalUnits.looks.lookup(cat,entry(it),team,x.active,role)
+    local row=LocalUnits.looks.lookup(cat,entry(it),team,x.active,role,x.units)
     if not row then return end
     -- Re-check the active data table; don't trust a key reused after a game update.
     if row[6] then
@@ -10180,7 +14700,7 @@ end
 local function inspectPreset(x,w,team,now)
     local role=w.CurrentRole
     if not x.byRole[role] or not x.listen then return end
-    local key=presetKey(team,role,w)
+    local key=presetKey(x,team,role,w)
     local edge=x.gearPressed==true
     if x.presetKey~=key then
         x.nextKit=0;x.presetKey=key;x.lastPreview=nil;x.presetCheck=0;x.lastChoice=nil
@@ -10188,7 +14708,8 @@ local function inspectPreset(x,w,team,now)
     x.presetPicks=x.presetPicks or {}
     x.rolePresets=x.rolePresets or {}
     x.localModels=x.localModels or {}
-    x.rolePresets[team..":"..role]=key
+    local effOpt=LocalUnits.looks.effectiveFactionOpt(x and x.units,team,x and x.active)
+    x.rolePresets[team..":"..effOpt..":"..role]=key
     local pick=x.presetPicks[key]
     if not edge and now<(x.presetCheck or 0) then return end
     x.presetCheck=now+.022
@@ -10252,7 +14773,8 @@ local function deployedPreset(x,pc,ps)
         or p:GetFullName()~=pc.AcknowledgedPawn:GetFullName() or p.PlayerState:GetFullName()~=ps:GetFullName()
         or not ok(p:GetController()) or p:GetController():GetFullName()~=pc:GetFullName() then return end
     local team,role=ps.RepPlayerInfo.PlayerTeam,ps:GetPlayerRole()
-    local key=x.rolePresets[team..":"..role]
+    local effOpt=LocalUnits.looks.effectiveFactionOpt(x and x.units,team,x and x.active)
+    local key=x.rolePresets[team..":"..effOpt..":"..role]
     local pick=x.presetPicks[key]
     if not pick or not next(pick) then return end
     local stamp=p:GetFullName()..":"..key..":"..tostring(ps.LastPawnRestartTime)
@@ -10276,7 +14798,7 @@ local function wardrobe(w,x,team)
             count=count+1
             total=total+1
             if it.bIsUnlocked then
-                if section and LocalUnits.looks.lookup(section,entry(it),team,x.active,w.CurrentRole) then
+                if section and LocalUnits.looks.lookup(section,entry(it),team,x.active,w.CurrentRole,x.units) then
                     button(it);button(it.RootButton)
                 end
                 allowed=allowed+1;freeCount=freeCount+1;return
@@ -10288,7 +14810,7 @@ local function wardrobe(w,x,team)
                 return
             end
             if not free then return end
-            if section and not LocalUnits.looks.lookup(section,entry(it),team,x.active,w.CurrentRole) then return end
+            if section and not LocalUnits.looks.lookup(section,entry(it),team,x.active,w.CurrentRole,x.units) then return end
             present(it,x)
             freeCount=freeCount+1
             changed=changed+1;allowed=allowed+1
@@ -10302,12 +14824,20 @@ local function wardrobe(w,x,team)
     list(w.WeaponSkinCategory);visit(w.WeaponSkinCategories,function(cat) list(cat) end)
     return ("items=%d available=%d new=%d unread=%d"):format(count,allowed,changed,fails).." "..table.concat(details," ")
 end
-local function selectedKit(w)
-    if not ok(w.LoadoutSelector) then return end
+local function activeKitSet(w)
+    local validKits={}
     local pick
+    if not ok(w.LoadoutSelector) then return validKits,nil end
     visit(w.LoadoutSelector.ActiveLoadouts,function(it)
-        if it.bIsSelected and it.bIsUnlocked and type(it.LoadoutID)=="number" then pick=it.LoadoutID end
+        if type(it.LoadoutID)=="number" then
+            validKits[it.LoadoutID]=true
+            if it.bIsSelected and it.bIsUnlocked then pick=it.LoadoutID end
+        end
     end)
+    return validKits,pick
+end
+local function selectedKit(w)
+    local _,pick=activeKitSet(w)
     return pick
 end
 local function rolePanel(hud)
@@ -10460,6 +14990,7 @@ local function sample(x,pc,hud,ps)
         x.pendingConfirm=nil;x.kitRoleKey=nil;x.lastObservedKit=nil;return
     end
     local now=gs():GetTimeSeconds(pc)
+    pcall(LocalUnits.preloadLoadouts,x.units,x.active)
     local pass,why=pcall(inspectPreset,x,w,team,now)
     if not pass and not x.presetError then x.presetError=true;log("LocalKit preset: "..tostring(why):sub(-160)) end
     local clicked=x.gearPressed
@@ -10472,13 +15003,21 @@ local function sample(x,pc,hud,ps)
     local curRole=w.CurrentRole
     local curActual=attempt(function() return ps:GetPlayerRole() end)
     if curRole==curActual and x.byRole[curRole] and (hasPlatoon or isCommanderRole(x,curRole)) then
-        local rk=tostring(team)..":"..tostring(curRole)
-        local selKit=selectedKit(w)
+        local effOpt=LocalUnits.looks.effectiveFactionOpt(x.units,team,x.active)
+        local rk=tostring(team)..":"..tostring(effOpt)..":"..tostring(curRole)
+        local validKits,selKit=activeKitSet(w)
+        local curKit=attempt(function() return ps:GetLoadoutID() end)
         if x.kitRoleKey~=rk then
             x.kitRoleKey=rk;x.lastObservedKit=selKit
+            -- If custom faction switched and ps still holds an out-of-range old-faction LoadoutID, align to active UI kit!
+            if selKit and selKit>=0 and selKit<=254 and curKit~=nil and next(validKits)~=nil and not validKits[curKit] then
+                ps.RepPlayerInfo.LoadoutID=selKit
+                log(("LocalKit custom-faction kit align %s role=%s kit=%s->%s"):format(
+                    x.byRole[curRole],tostring(curRole),tostring(curKit),tostring(selKit)))
+            end
         elseif selKit and selKit>=0 and selKit<=254 and selKit~=x.lastObservedKit then
             x.lastObservedKit=selKit
-            if attempt(function() return ps:GetLoadoutID() end)~=selKit then
+            if curKit~=selKit then
                 ps.RepPlayerInfo.LoadoutID=selKit
                 log(("LocalKit loadout sync %s role=%s kit=%s"):format(
                     x.byRole[curRole],tostring(ps:GetPlayerRole()),tostring(ps:GetLoadoutID())))
@@ -10607,12 +15146,13 @@ local function inspectLocal(x)
     local pc=g:GetPlayerController(x.gi,0)
     if not valid(pc) or not pc:IsLocalController() then return end
     if x.listen and not x.finite then safe(finiteRound,x,pc) end
-    if x.autoTest and valid(pc.PlayerState) and not pc.PlayerState.bIsABot and not pc.PlayerState.bOnlySpectator then
+    if (x.autoTest or x.pveServer) and valid(pc.PlayerState) and not pc.PlayerState.bIsABot and not pc.PlayerState.bOnlySpectator then
         local psAuto=pc.PlayerState
+        local wantAutoTeam=(readLanIniFlags().humanTeam==1) and 1 or 2
         if psAuto.RepPlayerInfo.PlayerTeam==0 then
-            psAuto.RepPlayerInfo.PlayerTeam=2
-            x.synced=2
-            log("AutoTest auto-assigned local PlayerTeam -> 2 (Allies) for unattended battle")
+            psAuto.RepPlayerInfo.PlayerTeam=wantAutoTeam
+            x.synced=wantAutoTeam
+            log(("Auto/PvE auto-assigned local PlayerTeam -> %d for unattended battle"):format(wantAutoTeam))
         end
     end
     if not pc:IsDeploymentScreenVisible() then
@@ -10729,13 +15269,7 @@ local function pollAutoTestNext()
     if nowClock<nextAutoTravelPoll then return end
     nextAutoTravelPoll=nowClock+1.0
     if session and session.travelPending then return end
-    local paths={}
-    local cached=findBotFixDir()
-    if cached then paths[#paths+1]=cached.."autotest_next.txt" end
-    for _,pt in ipairs({"ue4ss/Mods/HLLBotFix/autotest_next.txt","Mods/HLLBotFix/autotest_next.txt",
-        "F:/Hell Let Loose/HLL/Binaries/Win64/ue4ss/Mods/HLLBotFix/autotest_next.txt"}) do
-        if pt~=paths[1] then paths[#paths+1]=pt end
-    end
+    local paths=botFixFileCandidates("autotest_next.txt")
     local raw,foundPath
     for _,pt in ipairs(paths) do
         local f=io.open(pt,"r")
@@ -10815,6 +15349,7 @@ local function pollAutoTestNext()
         end
         nextSession.travelStartedAt=(os and os.clock) and os.clock() or 0
         nextSession.travelPending=false
+        safe(indexAndPreloadCustomFactionAbilities,target)
         log("AutoTest Travel StartListenServer map="..target.." expected="..nextLeaf)
         gi:StartListenServer(target)
     end)
@@ -10824,8 +15359,10 @@ local countdown=0
 local function update()
     countdown=countdown-1
     local due=countdown<=0
-    if due then countdown=10;safe(pollAutoTestTitleBypass);safe(pollAutoTestNext);if session then safe(track);safe(watchProgress) end end
-    if session and session.active then
+    if due then countdown=10;safe(pollAutoTestTitleBypass);safe(pollAutoTestNext);if session then if session.client then safe(watchLanClient,session) else safe(track);safe(watchProgress) end end end
+    if session and session.client then
+        safe(LocalUnits.tickClient,session)
+    elseif session and session.active and not session.client then
         safe(watchLeaveConfirmFast,session)
         safe(inspectLocal,session)
         safe(LocalUnits.tick,session)

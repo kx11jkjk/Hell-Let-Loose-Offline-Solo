@@ -8,10 +8,17 @@ struct Config {
     float tankRangeCm          = 30000.0f; // AP anti-armor engagement range (default 300m, 30..800m)
     float difficulty           = 1.0f;     // AI difficulty multiplier (0.4..2.0)
     bool  tanksEnabled         = true;     // Master AI tank crew/drive/fire/balance switch (solo.ini TanksEnabled)
+    bool  spgEnabled           = true;     // Independent AI SPG director/crew/fire switch (max 1/faction, solo.ini SpgEnabled)
     bool  enableArmorBalance   = true;     // Auto-spawn +1 counter heavy tank when one side dominates
     float balanceScoreThresh   = 6.0f;     // 150s rolling combat score trigger (default 6.0)
     bool  tankIgnoreArmor      = false;    // Ignore enemy tanks completely; focus on HE infantry support (solo.ini TankIgnoreArmor)
-    bool  enabled              = true;
+    bool    tankBattleMode           = false;    // Pure AI Tank Battle Mode: 0 AI infantry, dynamic armor director, blue/red sector capture
+    int     tankBattleBaseTanks      = 5;        // Legacy base active tanks per team in Tank Battle Mode (1..999)
+    int     tankBattleBaseTanksTeam1 = 5;        // Team 1 base active tanks in Tank Battle Mode (1..999)
+    int     tankBattleBaseTanksTeam2 = 5;        // Team 2 base active tanks in Tank Battle Mode (1..999)
+    int     tankBattleMaxTanks       = 0;        // Per-team tank cap in Tank Battle Mode (0 = unlimited, 1..999 = explicit cap)
+    uint8_t tankBattleDifficulty = 1;        // 0=Easy (misses/turret/tracks), 1=Normal (mixed), 2=Hard (center-hull lock)
+    bool    enabled              = true;
 };
 
 struct Stats {
@@ -42,6 +49,18 @@ struct Stats {
     int64_t cannonFireFx    = 0;
     int64_t stuckEscapes    = 0;
     int64_t unstuckHops     = 0;
+    int64_t coaxShots       = 0;
+    int64_t hullMgShots     = 0;
+    int64_t atPrioShots     = 0;
+    int64_t opShots         = 0;
+    int64_t softVehShots    = 0;
+    int64_t coverHeShots    = 0;
+    int64_t wallHeShots     = 0;
+    int64_t waterDrownKills = 0;
+    int32_t dirDriveActive  = 0;
+    int64_t frontAlignSamples = 0;
+    double  frontAlignErrSumDeg = 0.0;
+    float   lastFrontAlignDeg = 0.0f;
     float   maxStallSec     = 0.0f;
     float   maxFwdSpeedCms  = 0.0f;
     float   maxEngineRpm    = 0.0f;
@@ -49,6 +68,10 @@ struct Stats {
 
 // Verify all tank/seat/turret/weapon binary signatures at DLL startup.
 bool Init(uintptr_t gameBase, void (*logFn)(const char*, ...));
+
+// Bind native water depth callback (from dllmain.cpp EvaluateWaterAtPointNative).
+using FnWaterDepthCb = bool(*)(void* world, float x, float y, float z, float& outDepthCm);
+void SetWaterDepthCallback(FnWaterDepthCb fn);
 
 // Set path to HLLBotFix mod folder (for armor_balance.txt IPC with Lua).
 void SetModDir(const wchar_t* modDirW);
@@ -87,6 +110,13 @@ struct FriendlyTankInfo {
     bool    isCombatReady = false;
 };
 int QueryFriendlyArmorState(uint8_t team, FriendlyTankInfo* outTanks, int maxTanks);
+
+// Fast snapshot of all living crewed combat tank positions for a team (in Tank Battle Mode, includes SPGs & Recon too!).
+int QueryLiveCombatTankPositions(uint8_t team, float (*outPos)[3], int maxOut, bool includeSpgs = false);
+
+// Helper used by test-only repair verification (checks live crew & safe teleport).
+bool HasLivingTankCrew(void* tankActor);
+bool TeleportActorSimple(void* actor, float x, float y, float z);
 
 // Notify tank engine when enemy infantry takes damage/dies (used for HE hit confirmation & balance score).
 void NotifyInfantryDamaged(uint8_t victimTeam, const float* victimPos3, bool killed);

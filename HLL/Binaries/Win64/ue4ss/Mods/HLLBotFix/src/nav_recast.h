@@ -17,31 +17,43 @@ struct TraceHit {
 };
 
 using FnWorldTrace = bool(*)(void* world, const Vec3& start, const Vec3& end, TraceHit& outHit);
+using FnWaterCheck = bool(*)(float x, float y, float z);
 
 enum PolyArea : uint8_t {
-    POLYAREA_GROUND = 1,
-    POLYAREA_VAULT  = 2,
-    POLYAREA_DANGER = 3,
+    POLYAREA_GROUND          = 1,
+    POLYAREA_VAULT           = 2,
+    POLYAREA_DANGER          = 3,
+    POLYAREA_NARROW          = 4,
+    POLYAREA_CLIMB_DEEP      = 5,
+    POLYAREA_VEHICLE_BLOCKED = 6,
+    POLYAREA_DROP_DOWN       = 7,
 };
 
 enum PolyFlags : uint16_t {
-    POLYFLAGS_WALK  = 0x01,
-    POLYFLAGS_VAULT = 0x02,
-    POLYFLAGS_ALL   = 0xFFFF,
+    POLYFLAGS_WALK            = 0x01,
+    POLYFLAGS_VAULT           = 0x02,
+    POLYFLAGS_CLIMB_DEEP      = 0x04,
+    POLYFLAGS_VEHICLE_BLOCKED = 0x08,
+    POLYFLAGS_DROP_DOWN       = 0x10,
+    POLYFLAGS_ALL             = 0xFFFF,
 };
 
 struct AgentSteer {
-    bool     valid          = false;
-    bool     wantOffMesh    = false;
-    bool     hasNextCorner  = false;
-    bool     partialPath    = false;
-    bool     atCorridorEnd  = false;
+    bool     valid              = false;
+    bool     wantOffMesh        = false;
+    bool     offMeshDeep        = false;
+    bool     offMeshDrop        = false;
+    bool     hasNextCorner      = false;
+    bool     partialPath        = false;
+    bool     atCorridorEnd      = false;
     Vec3     moveDir{};
-    float    speedScale     = 0.0f;
+    float    speedScale         = 0.0f;
     Vec3     nextCorner{};
+    Vec3     offMeshStart{};
     Vec3     offMeshEnd{};
-    int      neighbors      = 0;
-    uint32_t offMeshRef     = 0;
+    float    offMeshStartDistCm = 1e9f;
+    int      neighbors          = 0;
+    uint32_t offMeshRef         = 0;
 };
 
 struct NavStats {
@@ -56,6 +68,9 @@ struct NavStats {
 };
 
 bool Init(FnWorldTrace traceFn, void (*logFn)(const char*, ...));
+void SetWaterCheckCallback(FnWaterCheck waterFn);
+bool IsPointInDeepWater(const Vec3& uePos);
+void SetVehicleTraceCallback(FnWorldTrace vehicleTraceFn);
 void Reset();
 
 void SetCacheDir(const char* dirUtf8);
@@ -70,6 +85,7 @@ void StepTileBuilder(void* world,
                      float recentFrameMs = 0.0f);
 void RequestTileFocus(const Vec3& uePos);
 void RequestTileFocusSingle(const Vec3& uePos);
+void RequestTileFocusRing(const Vec3& uePos);
 
 void StepCrowd(float dt);
 double GetLastBakeMs();
@@ -88,6 +104,8 @@ bool HasConnectedPath(const Vec3& ueStart, const Vec3& ueGoal, bool allowVaultLi
 int  FindPathWaypoints(const Vec3& ueStart, const Vec3& ueGoal,
                        Vec3* outWaypoints, int maxWaypoints,
                        bool allowVaultLinks = false);
+int  FindTankPathWaypoints(const Vec3& ueStart, const Vec3& ueGoal,
+                           Vec3* outWaypoints, int maxWaypoints);
 int  SampleTacticalPoints(const Vec3& ueCenter, float minRadiusCm, float maxRadiusCm,
                           uint32_t& rngState, Vec3* outPoints, int maxPoints);
 

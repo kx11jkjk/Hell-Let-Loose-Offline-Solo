@@ -35,10 +35,18 @@ struct TankUnit {
     uint32_t  slotIdx      = 0;
     CrewState state        = CrewState::Transit;
 
-    TankShellProfile shells{};
-    TankAudioState   audio{};
-    FcsState         fcs{};
-    ArmorOrder       order{};
+    TankShellProfile     shells{};
+    TankAudioState       audio{};
+    FcsState             fcs{};
+    ArmorOrder           order{};
+    bool                 isSpg               = false;
+    bool                 isMountedHowitzer   = false;
+    TankWeightClass      weightClass         = TankWeightClass::Medium;
+    bool                 weightClassResolved = false;
+    SpgBallisticsProfile spgProf{};
+    bool                 spgTargetIsIndirect = false;
+    bool                 forcedAlignYaw      = false;
+    float                forcedAlignYawDeg   = 0.0f;
 
     // Crew occupancy snapshot
     bool  hasDriverBot  = false;
@@ -49,19 +57,57 @@ struct TankUnit {
     bool  enginePrimed     = false;
     bool  seatRepPrimed    = false;
 
-    // Commander target acquisition (4Hz AP / 2.5Hz HE staggered)
+    // Commander target acquisition (4Hz AP / 2.5Hz HE+AT staggered)
     float   nextApScanAt       = 0.0f;
     float   nextHeScanAt       = 0.0f;
     void*   targetActor        = nullptr; // enemy tank or concrete soldier pawn (nullptr for cluster/suppress HE)
     FVector targetPos{};
     bool    hasTarget          = false;
     bool    targetIsArmor      = false;
+    bool    targetIsSoftVehicle= false; // Non-tank enemy vehicle (Transport/Supply Truck, Halftrack, Jeep)
+    SoftVehicleKind targetSoftKind = SoftVehicleKind::Truck;
     bool    targetIsCluster    = false;
+    bool    targetIsAntiTank   = false;
+    bool    targetIsOutpost    = false;
+    bool    targetIsCoverSplash = false;
+    bool    hasKnownEnemyTank  = false;
+    FVector knownEnemyTankPos{};
     float   clusterLockUntil   = 0.0f;
     float   targetAimZOff      = 0.0f;
+    float   targetAimLatOff    = 0.0f;
+    TankApAimPlan tbAimPlan{};
+    bool    tbAimPlanReady     = false;
+    uint8_t tbAimPlanDiff      = 1;
+    bool    tbAimPlanMode      = false;
     FVector heSoldierPos{};
     FVector heAimRelPos{ 0.0f, 0.0f, -75.0f };
     bool    heAimUsedGround    = false;
+
+    // Last known enemy infantry cover cache (25s) for aggressive HE cover shelling
+    bool    hasLastEnemyCover  = false;
+    FVector lastEnemyCoverPos{};
+    float   lastEnemyCoverAt   = -99.0f;
+
+    // Enemy AT threat cache (feeds Req A AT priority + Req C primary threat facing & close ambush evade)
+    bool    hasKnownAtThreat   = false;
+    void*   knownAtActor       = nullptr;
+    FVector knownAtPos{};
+    float   knownAtSeenAt      = -99.0f;
+
+    // Req A: Coaxial MG & Driver Hull MG independent burst state
+    float        coaxFskpFallbackUntil = 0.0f;
+    MgBurstState coaxBurst{};
+    void*        lastCoaxWeapPtr       = nullptr;
+    MgBurstState hullMgBurst{};
+    HullMgLimits hullMgLimits{};
+    void*        lastHullMgWeapPtr     = nullptr;
+    float        nextHullMgScanAt      = 0.0f;
+    void*        hullMgTargetActor     = nullptr;
+    FVector      hullMgTargetPos{};
+    bool         hullMgTargetIsAt      = false;
+    bool         hullMgHasTarget       = false;
+    float        hullMgCurYawDeg       = 0.0f;
+    float        hullMgCurPitchDeg     = 0.0f;
 
     // Ground-verified strongpoint suppression cache (10s)
     bool    hasSuppressPt      = false;
@@ -79,6 +125,7 @@ struct TankUnit {
     void*     skipPlimTarget      = nullptr;
     float     skipPlimUntil       = 0.0f;
     float     noShotSec               = 0.0f;
+    float     sinceLastShotSec        = 1e9f; // real elapsed time since last actual main-cannon / MG shot
     float     engageLosLostAt         = -1.0f;
     float     engageBlockBypassUntil  = 0.0f; // 5s bypass out of Engage after consecLaneBlocks>=2 to prevent staring deadlock
     int       laneBlockedCount        = 0;
@@ -99,14 +146,21 @@ struct TankUnit {
     float     cumStall60Sec           = 0.0f;
     float     cumStallWindowAt        = -1.0f;
 
-    // Incoming damage detection
-    uint32_t lastTotalHp     = 0;
-    bool     hasLastHp       = false;
-    bool     tookHitRecently = false;
+    // Incoming damage detection & Req C front-armor threat facing
+    uint32_t            lastTotalHp            = 0;
+    bool                hasLastHp              = false;
+    bool                tookHitRecently        = false;
+    bool                hasDamageThreat        = false;
+    float               lastDamageThreatYawDeg = 0.0f;
+    float               lastDamageThreatUntil  = 0.0f;
+    PrimaryThreatResult primaryThreat{};
+    float               lastFrontAlignErrDeg   = 0.0f;
+    bool                combatEvadeActive      = false;
 
     // Pending shot confirmation & cm-scaled elevation bracketing
     bool    pendingShotActive       = false;
     bool    pendingShotIsAp         = false;
+    bool    pendingShotIntentMiss   = false;
     float   pendingShotAt           = -99.0f;
     float   pendingShotTof          = 0.5f;
     void*   pendingShotTarget       = nullptr;
@@ -121,15 +175,36 @@ struct TankUnit {
     HeBlast recentHeBlasts[4]{};
     int     recentHeHead            = 0;
 
-    // 20Hz Driver control + 60Hz cached PhysX outputs
-    float   nextDriverTickAt  = 0.0f;
-    float   lastDriverTickAt  = -1.0f;
-    float   cmdSteer          = 0.0f;
-    float   cmdThrottle       = 0.0f;
-    float   cmdBrake          = 1.0f;
-    float   cmdHandbrake      = 1.0f;
-    int32_t cmdGear           = 0;
-    uint8_t cmdPark           = 1;
+    // 20Hz Director-Drive velocity & yaw control + 60Hz direct PhysX feed
+    bool                dirDriveActive      = false;
+    DirectorDriveOutput dirDriveCmd{};
+    float               cmdAngVelZRad       = 0.0f;
+    float               pivotFrictionCompRad= 0.0f;
+    float               filtWhiskerBiasDeg  = 0.0f;
+    float               whiskerLeftClr      = 1.0f;
+    float               whiskerCenterClr    = 1.0f;
+    float               whiskerRightClr     = 1.0f;
+    float               antiJamStallSec     = 0.0f;
+    float               antiJamReverseUntil = 0.0f;
+    bool                antiJamActive       = false;
+    int                 antiJamAttempt      = 0;
+    float               antiJamDetourUntil  = 0.0f;
+    float               antiJamDetourYawDeg = 0.0f;
+    bool                transitPivoting     = false;
+    float               committedDetourUntil= 0.0f;
+    float               committedDetourBias = 0.0f;
+    float               hullLockedUntil     = 0.0f;
+    float               lastUnwedgeAt       = -999.0f;
+    bool                spgThreatenedByArmor= false;
+    float               spgNearestEnemyTankCm = 1e9f;
+    float               nextDriverTickAt    = 0.0f;
+    float               lastDriverTickAt    = -1.0f;
+    float               cmdSteer            = 0.0f;
+    float               cmdThrottle         = 0.0f;
+    float               cmdBrake            = 1.0f;
+    float               cmdHandbrake        = 1.0f;
+    int32_t             cmdGear             = 0;
+    uint8_t             cmdPark             = 1;
 
     float   curSteer          = 0.0f;
     float   curThrottle       = 0.0f;
@@ -181,6 +256,7 @@ struct TankUnit {
     float   evadeCooldownUntil= 0.0f;
     float   deferredEvadeAt   = -1.0f; // defers Evade up to 1.2s when lined up to fire a loaded AP shot back
     float   evadeSteer        = 0.0f;
+    bool    evadeBlockedRear  = false;
     FVector evadeStartPos{};
     float   evadeStallSec     = 0.0f;
     float   lowSpdStallSec    = 0.0f;
@@ -188,6 +264,8 @@ struct TankUnit {
     float   stuckCheckAt      = -1.0f;
     FVector progressPos{};
     float   progressAt        = -1.0f;
+    float   netGoalCheckAt    = -1.0f;
+    float   netGoalCheckDistCm= 0.0f;
     float   highCenterSec     = 0.0f;
     int     stuckCount        = 0;
     FVector stallStartPos{};
@@ -198,6 +276,7 @@ struct TankUnit {
     int     badSpotHead       = 0;
     int     consecHops        = 0;
     FVector lastHopPos{};
+    float   lastHopDistToGoalCm = 0.0f;
     float   lastHopAt         = -99.0f;
 
     // Relative-Z void-fall safety rescue
@@ -214,15 +293,19 @@ void StepUnitCommanderAndDriver(void* world, void* gameState, void* tank,
                                 const TankSeatInfo& seats,
                                 const FVector& pos, const FQuat& quat,
                                 const std::vector<CachedTank>& liveTanks,
+                                const std::vector<CachedSoftVehicle>& liveSoftVehicles,
                                 const Config& cfg, Stats& stats,
                                 TankUnit& u, float now, float dt);
 
-// Run Gunner (delegates to TankFCS::StepFireControl and updates stats/bracketing/events)
+// Run Gunner (delegates to TankFCS::StepFireControl + Coaxial MG bursts)
 void StepUnitGunner(void* world, void* gameState, void* tank,
                     const TankSeatInfo& seats,
                     const FVector& pos, const FQuat& quat,
                     const Config& cfg, Stats& stats,
                     TankUnit& u, float now, float dt);
+
+// Stop any active looping Coax/Hull MG audio/FX cleanly (e.g. on human handoff, disable, or reset)
+void StopUnitMgFx(TankUnit& u);
 
 // Match infantry damage/kill notifications to recent HE blasts
 void NotifyUnitInfantryDamaged(void* tankActor, TankUnit& u, uint8_t victimTeam,

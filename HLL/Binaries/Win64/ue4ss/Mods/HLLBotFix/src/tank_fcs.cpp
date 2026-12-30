@@ -10,6 +10,48 @@
 namespace HLLTank {
 
 // ---------------------------------------------------------------------------
+// Round 4 Pure Helpers: Tank Drowning Auto-Explode & HE Cover-Splash Validation
+// ---------------------------------------------------------------------------
+bool EvaluateTankDrownDestruction(float waterDepthCm,
+                                  bool nativeUnderwater,
+                                  bool hasHumanInside,
+                                  float dt,
+                                  float& ioSubmergedSec) {
+    if (hasHumanInside) {
+        ioSubmergedSec = 0.0f;
+        return false;
+    }
+    const float safeDt = ClampF(dt, 0.0f, 0.5f);
+    const bool deeplySubmerged =
+        (waterDepthCm >= kTankDrownDepthCm) ||
+        (nativeUnderwater && waterDepthCm >= kTankDrownNativeUwCm);
+    if (deeplySubmerged) {
+        ioSubmergedSec += safeDt;
+    } else {
+        ioSubmergedSec = std::max(0.0f, ioSubmergedSec - safeDt * 2.0f);
+    }
+    return ioSubmergedSec >= kTankDrownSustainSec;
+}
+
+bool EvaluateHeCoverSplashHit(float detDistFromTankCm,
+                              float aimDistFromTankCm,
+                              float detToEnemy2DCm,
+                              float detToEnemyZCm,
+                              bool isCoverSplash) {
+    // Hard self-splash safety guard: never detonate within 12m of own hull
+    if (detDistFromTankCm < 1200.0f) return false;
+    // Prevent near obstacle from intercepting shell far short of intended aim wall/target
+    const float minAllowedDetDist = isCoverSplash
+        ? std::max(1200.0f, aimDistFromTankCm - 1150.0f)
+        : std::max(1200.0f, aimDistFromTankCm - 750.0f);
+    if (detDistFromTankCm < minAllowedDetDist) return false;
+
+    const float maxDet2D = isCoverSplash ? 1150.0f : 650.0f;
+    const float maxDetZ  = isCoverSplash ? 450.0f  : 260.0f;
+    return detToEnemy2DCm <= maxDet2D && std::fabs(detToEnemyZCm) <= maxDetZ;
+}
+
+// ---------------------------------------------------------------------------
 // 2-Iteration Double-Precision Ballistic Intercept (30m..800m, 0.03 deg)
 // ---------------------------------------------------------------------------
 BallisticSolution SolveBallisticIntercept(const FVector& aimOrigin, const FVector& targetAimPos,
@@ -84,16 +126,302 @@ BallisticSolution SolveBallisticIntercept(const FVector& aimOrigin, const FVecto
     return sol;
 }
 
+// ---------------------------------------------------------------------------
+// Exact Inverse Pitch Solver for AHLLArmourWeapon_MountedHowitzer (SPG)
+// Matches HLL-Win64-Shipping.exe 0x00DDD5B0 (Normal) & 0x00DDE510 (Inverted).
+// ---------------------------------------------------------------------------
+SpgPitchSolution SolveSpgArtilleryPitch(float dist2DCm, const SpgBallisticsProfile& prof) {
+    SpgPitchSolution out{};
+    const float minR = std::max(300.0f, prof.minRangeCm);
+    const float maxR = prof.maxRangeCm;
+    if (maxR <= minR + 100.0f) {
+        out.inRange       = false;
+        out.worldPitchDeg = std::max(prof.minPitchCalcDeg, prof.turPitchMinDeg);
+        out.clampedDistCm = minR;
+        return out;
+    }
+
+    out.inRange       = (dist2DCm >= minR && dist2DCm <= maxR);
+    out.clampedDistCm = ClampF(dist2DCm, minR, maxR);
+    const float t     = ClampF((out.clampedDistCm - minR) / (maxR - minR), 0.0f, 1.0f);
+    out.rangeT        = t;
+
+    if (!prof.invertedMode) {
+        // Normal mode (0x00DDD91B..0x00DDDA07):
+        //   minP = max(MinPitchForRangeCalulations, turPitchMin), maxP = turPitchMax
+        //   t = (worldPitch - maxP) / (minP - maxP)  =>  worldPitch = maxP + t * (minP - maxP)
+        //   (higher elevation = shorter range MinRange; lower elevation = longer range MaxRange)
+        const float minP = std::max(prof.minPitchCalcDeg, prof.turPitchMinDeg);
+        const float maxP = prof.turPitchMaxDeg;
+        if (maxP <= minP + 0.1f) {
+            out.worldPitchDeg = minP;
+        } else {
+            out.worldPitchDeg = ClampF(maxP + t * (minP - maxP), minP, maxP);
+        }
+    } else {
+        // Inverted mode (0x00DDE46D..0x00DDEB76):
+        //   minP = (invMinPitch != 0) ? max(turPitchMin, invMinPitch) : max(turPitchMin, minPitchCalc)
+        //   maxP = (invMaxPitch != 0) ? min(turPitchMax, invMaxPitch) : (turPitchMax - 5.0)
+        //   t = (worldPitch - minP) / (maxP - minP)  =>  worldPitch = minP + t * (maxP - minP)
+        const float minP = (std::fabs(prof.invMinPitchDeg) > 1e-4f)
+            ? std::max(prof.turPitchMinDeg, prof.invMinPitchDeg)
+            : std::max(prof.turPitchMinDeg, prof.minPitchCalcDeg);
+        const float maxP = (std::fabs(prof.invMaxPitchDeg) > 1e-4f)
+            ? std::min(prof.turPitchMaxDeg, prof.invMaxPitchDeg)
+            : (prof.turPitchMaxDeg - 5.0f);
+        if (maxP <= minP + 0.1f) {
+            out.worldPitchDeg = minP;
+        } else {
+            out.worldPitchDeg = ClampF(minP + t * (maxP - minP), minP, maxP);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Req 6 Ammo State-Machine Kernel:
+//   When spotting an enemy tank (targetIsArmor), NEVER unload an already-loaded
+//   shell! Fire the chambered shell directly at the enemy tank using THAT shell's
+//   ballistics, and only load AP/HE on the next reload once the breech is empty.
+// ---------------------------------------------------------------------------
+TankAmmoDecision DecideTankAmmoAction(bool hasActiveTarget,
+                                      bool targetIsArmor,
+                                      bool isSpg,
+                                      bool tankIgnoreArmor,
+                                      bool preferHeStandby,
+                                      bool allowIdleApSwap,
+                                      const TankWeaponState& ws,
+                                      const TankShellProfile& shells) {
+    TankAmmoDecision dec{};
+    auto setBallisticsFor = [&](uint8_t ammoId) {
+        if (shells.hasDistinctAp && ammoId == shells.apAmmoId) {
+            dec.ballisticSpeedCm   = shells.apSpeedCm;
+            dec.ballisticGravScale = shells.apGravScale;
+        } else {
+            dec.ballisticSpeedCm   = shells.heSpeedCm;
+            dec.ballisticGravScale = shells.heGravScale;
+        }
+    };
+
+    const bool busy = (ws.isLoading != 0) || (ws.isUnloading != 0);
+
+    if (!hasActiveTarget) {
+        const uint8_t preloadAmmo = (isSpg || !shells.hasDistinctAp || tankIgnoreArmor || preferHeStandby)
+            ? shells.heAmmoId : shells.apAmmoId;
+        dec.ammoId = preloadAmmo;
+        setBallisticsFor(preloadAmmo);
+        if (busy) {
+            dec.action = TankAmmoAction::None;
+            return dec;
+        }
+        if (!ws.isLoaded) {
+            dec.action = TankAmmoAction::Load;
+            return dec;
+        }
+        if (isSpg) {
+            if (ws.curAmmo != shells.heAmmoId) {
+                dec.action = TankAmmoAction::Unload;
+                dec.ammoId = ws.curAmmo;
+                return dec;
+            }
+            dec.action = TankAmmoAction::None;
+            return dec;
+        }
+        const bool wantLiveHeSwap = tankIgnoreArmor && (ws.curAmmo != shells.heAmmoId);
+        const bool wantIdleApSwap = !tankIgnoreArmor && allowIdleApSwap && shells.hasDistinctAp && (ws.curAmmo != shells.apAmmoId);
+        if (wantLiveHeSwap || wantIdleApSwap) {
+            dec.action = TankAmmoAction::Unload;
+            dec.ammoId = ws.curAmmo;
+            return dec;
+        }
+        dec.action = TankAmmoAction::None;
+        return dec;
+    }
+
+    if (targetIsArmor) {
+        const uint8_t wantAmmo = shells.hasDistinctAp ? shells.apAmmoId : shells.heAmmoId;
+        if (busy) {
+            dec.action = TankAmmoAction::None;
+            dec.ammoId = wantAmmo;
+            setBallisticsFor(wantAmmo);
+            return dec;
+        }
+        if (!ws.isLoaded) {
+            dec.action = TankAmmoAction::Load;
+            dec.ammoId = wantAmmo;
+            setBallisticsFor(wantAmmo);
+            return dec;
+        }
+        // Req 6: Breech is already loaded -> NEVER unload! Fire chambered shell directly at enemy tank!
+        dec.action             = TankAmmoAction::FireReady;
+        dec.ammoId             = ws.curAmmo;
+        dec.firingChamberedAlt = shells.hasDistinctAp && (ws.curAmmo != shells.apAmmoId);
+        setBallisticsFor(ws.curAmmo);
+        return dec;
+    }
+
+    // Non-armor target (infantry / strongpoint / SPG indirect HE)
+    const uint8_t wantAmmo = shells.heAmmoId;
+    dec.ammoId = wantAmmo;
+    setBallisticsFor(wantAmmo);
+    if (busy) {
+        dec.action = TankAmmoAction::None;
+        return dec;
+    }
+    if (!ws.isLoaded) {
+        dec.action = TankAmmoAction::Load;
+        return dec;
+    }
+    if (ws.curAmmo != wantAmmo) {
+        dec.action = TankAmmoAction::Unload;
+        dec.ammoId = ws.curAmmo;
+        return dec;
+    }
+    dec.action = TankAmmoAction::FireReady;
+    return dec;
+}
+
+const char* TankApAimZoneName(TankApAimZone z) {
+    switch (z) {
+        case TankApAimZone::HullCenter: return "HULL";
+        case TankApAimZone::Turret:     return "TURRET";
+        case TankApAimZone::Tracks:     return "TRACKS";
+        case TankApAimZone::IntentMiss: return "MISS";
+    }
+    return "HULL";
+}
+
+TankApAimPlan RollTankBattleApAimPlan(bool tankBattleMode, uint8_t tbDiff,
+                                      float rollZone01, float rollSide01, float rollMag01) {
+    TankApAimPlan p{};
+    if (!tankBattleMode) {
+        return p; // Non-TankBattle preserves vanilla center-hull AP behavior unchanged
+    }
+    const float rz   = ClampF(rollZone01, 0.0f, 0.9999f);
+    const float rs   = ClampF(rollSide01, 0.0f, 0.9999f);
+    const float rm   = ClampF(rollMag01,  0.0f, 0.9999f);
+    const float side = (rs < 0.5f) ? -1.0f : 1.0f;
+
+    if (tbDiff == 0u) {
+        // Easy: AI misses ("空炮"), aims at turret ("打炮塔"), or aims at tracks ("打履带") — 0% hull lock!
+        if (rz < 0.36f) {
+            p.zone           = TankApAimZone::IntentMiss;
+            p.zOffCm         = 25.0f;
+            p.latOffCm       = 0.0f;
+            if (rm < 0.30f) {
+                // High flyby right over the enemy turret
+                p.missYawDeflDeg   = side * (0.20f + rm * 0.65f);
+                p.missPitchDeflDeg = 0.78f + rm * 0.55f;
+            } else {
+                // Dramatic wide left/right miss past hull
+                p.missYawDeflDeg   = side * (1.10f + rm * 0.85f);
+                p.missPitchDeflDeg = 0.14f + rm * 0.22f;
+            }
+            p.spreadMult     = 2.8f;
+            p.fireCdBonusSec = 1.8f;
+            p.minStabSec     = 0.20f;
+        } else if (rz < 0.70f) {
+            // High turret / mantlet shot
+            p.zone           = TankApAimZone::Turret;
+            p.zOffCm         = 66.0f + rm * 18.0f;
+            p.latOffCm       = side * (22.0f + rm * 26.0f);
+            p.spreadMult     = 2.1f;
+            p.fireCdBonusSec = 1.4f;
+            p.minStabSec     = 0.18f;
+        } else {
+            // Low lateral track shot (spares hull, hits left/right tracks)
+            p.zone           = TankApAimZone::Tracks;
+            p.zOffCm         = -70.0f - rm * 12.0f;
+            p.latOffCm       = side * (128.0f + rm * 24.0f);
+            p.spreadMult     = 1.9f;
+            p.fireCdBonusSec = 1.4f;
+            p.minStabSec     = 0.18f;
+        }
+        return p;
+    }
+
+    if (tbDiff == 1u) {
+        // Normal: Balanced mix of hull, turret, tracks, and occasional misses
+        if (rz < 0.16f) {
+            p.zone             = TankApAimZone::IntentMiss;
+            p.zOffCm           = 20.0f;
+            p.missYawDeflDeg   = side * (0.90f + rm * 0.65f);
+            p.missPitchDeflDeg = 0.12f + rm * 0.22f;
+            p.spreadMult       = 1.8f;
+            p.fireCdBonusSec   = 0.6f;
+            p.minStabSec       = 0.14f;
+        } else if (rz < 0.42f) {
+            p.zone           = TankApAimZone::Turret;
+            p.zOffCm         = 62.0f + rm * 16.0f;
+            p.latOffCm       = side * (18.0f + rm * 20.0f);
+            p.spreadMult     = 1.4f;
+            p.fireCdBonusSec = 0.4f;
+            p.minStabSec     = 0.13f;
+        } else if (rz < 0.62f) {
+            p.zone           = TankApAimZone::Tracks;
+            p.zOffCm         = -68.0f - rm * 10.0f;
+            p.latOffCm       = side * (124.0f + rm * 20.0f);
+            p.spreadMult     = 1.4f;
+            p.fireCdBonusSec = 0.4f;
+            p.minStabSec     = 0.13f;
+        } else {
+            p.zone           = TankApAimZone::HullCenter;
+            p.zOffCm         = -10.0f;
+            p.latOffCm       = 0.0f;
+            p.spreadMult     = 1.15f;
+            p.fireCdBonusSec = 0.15f;
+            p.minStabSec     = 0.12f;
+        }
+        return p;
+    }
+
+    // Hard (tbDiff >= 2): Strict 100% center-of-mass hull lock ("锁车体"), 0% misses, razor-sharp accuracy!
+    p.zone             = TankApAimZone::HullCenter;
+    p.zOffCm           = -10.0f;
+    p.latOffCm         = 0.0f;
+    p.missYawDeflDeg   = 0.0f;
+    p.missPitchDeflDeg = 0.0f;
+    p.spreadMult       = 0.65f;
+    p.fireCdBonusSec   = -0.35f;
+    p.minStabSec       = 0.08f;
+    return p;
+}
+
+FVector ApplyAngularMissDeflection(const FVector& baseDir, float yawDeflDeg, float pitchDeflDeg) {
+    const float horiz = std::max(1e-4f, std::hypot(baseDir.X, baseDir.Y));
+    const float yaw   = std::atan2(baseDir.Y, baseDir.X) + yawDeflDeg * kDegRad;
+    const float pitch = ClampF(std::atan2(baseDir.Z, horiz) + pitchDeflDeg * kDegRad, -1.35f, 1.35f);
+    const float cp    = std::cos(pitch);
+    return { std::cos(yaw) * cp, std::sin(yaw) * cp, std::sin(pitch) };
+}
+
 FVector ComputeTankAimPoint(const void* tank, const FVector& fallbackPos, float zOffCm) {
     FVector center{};
     float boundsTopZ = fallbackPos.Z + 145.0f;
     GetTankHullCenter(tank, fallbackPos, center, &boundsTopZ);
     float aimZ = center.Z + zOffCm;
+    if (zOffCm <= -55.0f) {
+        aimZ = std::max(aimZ, fallbackPos.Z + 20.0f);
+    }
     if (boundsTopZ > center.Z + 65.0f) {
-        const float topMargin = (zOffCm >= 30.0f) ? 18.0f : 50.0f;
+        const float topMargin = (zOffCm >= 55.0f) ? 14.0f : ((zOffCm >= 30.0f) ? 18.0f : 50.0f);
         aimZ = std::min(aimZ, boundsTopZ - topMargin);
     }
     return { center.X, center.Y, aimZ };
+}
+
+FVector ComputeTankAimPointEx(const void* tank, const FVector& fallbackPos, const FQuat& targetQuat,
+                              float zOffCm, float latOffCm) {
+    FVector pt = ComputeTankAimPoint(tank, fallbackPos, zOffCm);
+    if (std::fabs(latOffCm) > 0.5f) {
+        const FVector rVec = QuatRotate(targetQuat, { 0.0f, 1.0f, 0.0f });
+        const float rLen   = std::hypot(rVec.X, rVec.Y);
+        if (rLen > 1e-4f) {
+            pt.X += (rVec.X / rLen) * latOffCm;
+            pt.Y += (rVec.Y / rLen) * latOffCm;
+        }
+    }
+    return pt;
 }
 
 bool ParabolicArcClear(void* world, void* tank, void* targetActor,
@@ -282,14 +610,28 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     }
 
     float pitchMin = -8.0f, pitchMax = 20.0f;
-    ReadTankPitchLimits(tank, pitchMin, pitchMax);
+    ReadTankPitchLimits(tank, pitchMin, pitchMax, seats.turretComp);
+    bool  clampYaw = false;
+    float yawLimitDeg = 180.0f;
+    ReadTurretYawLimits(seats.turretComp, clampYaw, yawLimitDeg);
 
-    const bool  useAp           = hasActiveTarget && tgt.isArmor;
-    const bool  suppressObjHe   = hasActiveTarget && tgt.isSuppressHe;
-    const float activeSpeedCm   = useAp ? shells.apSpeedCm   : shells.heSpeedCm;
-    const float activeGravScale = useAp ? shells.apGravScale : shells.heGravScale;
+    const bool useAp         = hasActiveTarget && tgt.isArmor;
+    const bool isSpgIndirect = hasActiveTarget && tgt.isSpgIndirect && tgt.spgProf.valid;
+    const bool suppressObjHe = hasActiveTarget && tgt.isSuppressHe;
 
-    // 1. Solve 2-iter ballistic intercept & hull-local desired angles (roll/slope clean!)
+    // Read weapon breech state BEFORE ballistic solving so Req 6 solves using the ACTUAL chambered shell!
+    const TankWeaponState ws = seats.mainCannon ? ReadWeaponState(seats.mainCannon) : TankWeaponState{};
+    const TankAmmoDecision ammoDec = DecideTankAmmoAction(
+        hasActiveTarget, useAp, seats.isSpg,
+        tgt.tankIgnoreArmor, tgt.preferHeStandby, tgt.allowIdleApSwap,
+        ws, shells);
+
+    const float activeSpeedCm   = (hasActiveTarget && tgt.useCoaxAim && !useAp && !isSpgIndirect)
+        ? 80000.0f : ammoDec.ballisticSpeedCm;
+    const float activeGravScale = (hasActiveTarget && tgt.useCoaxAim && !useAp && !isSpgIndirect)
+        ? 1.0f : ammoDec.ballisticGravScale;
+
+    // 1. Solve ballistic intercept (or SPG pitch-to-range) & hull-local desired angles (roll/slope clean!)
     float wantLocalYawDeg         = 0.0f;
     float wantLocalPitchSignedDeg = 1.5f;
     FVector desiredAimDir         = muz.dir;
@@ -298,11 +640,61 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     float apErrLim          = 0.60f;
     float barrelAimErrDeg   = 180.0f;
     bool  localPitchClamped = false;
+    bool  localYawClamped   = false;
+    bool  spgOutOfRange     = false;
 
-    if (hasActiveTarget) {
-        FVector aimedPos = tgt.aimPos;
-        if (!suppressObjHe) aimedPos.Z += tgt.bracketZCm;
-        activeSol = SolveBallisticIntercept(aimOrigin, aimedPos, useAp ? tgt.targetVel : FVector{},
+    if (hasActiveTarget && isSpgIndirect) {
+        const float dx     = tgt.aimPos.X - pos.X;
+        const float dy     = tgt.aimPos.Y - pos.Y;
+        const float dist2D = std::hypot(dx, dy);
+        const float wYaw   = std::atan2(dy, dx) * kRadDeg;
+        const SpgPitchSolution spgSol = SolveSpgArtilleryPitch(dist2D, tgt.spgProf);
+        spgOutOfRange = !spgSol.inRange;
+
+        const float yRad = wYaw * kDegRad;
+        const float pRad = spgSol.worldPitchDeg * kDegRad;
+        const float cp   = std::cos(pRad);
+        desiredAimDir    = { std::cos(yRad) * cp, std::sin(yRad) * cp, std::sin(pRad) };
+        activeSol.aimDir        = desiredAimDir;
+        activeSol.predictedPos  = tgt.aimPos;
+        activeSol.worldYawDeg   = wYaw;
+        activeSol.worldPitchDeg = spgSol.worldPitchDeg;
+        activeSol.tof           = ClampF(dist2D / 14000.0f, 1.5f, 9.0f);
+        activeSol.exact         = spgSol.inRange;
+
+        const FVector localDir   = QuatUnrotate(quat, desiredAimDir);
+        const float   localHoriz = std::max(1e-4f, std::hypot(localDir.X, localDir.Y));
+        float rawLocalYawDeg     = std::atan2(localDir.Y, localDir.X) * kRadDeg;
+        const float rawLocPitch  = std::atan2(localDir.Z, localHoriz) * kRadDeg;
+        const float clampedPitch = ClampF(rawLocPitch, pitchMin, pitchMax);
+
+        if (clampYaw && std::fabs(WrapDeg(rawLocalYawDeg)) > (yawLimitDeg - 1.5f)) {
+            localYawClamped         = true;
+            res.requestHullAlignYaw = true;
+            res.hullAlignYawDeg     = wYaw;
+            rawLocalYawDeg          = ClampF(WrapDeg(rawLocalYawDeg), -yawLimitDeg, yawLimitDeg);
+        }
+
+        targetDist3D            = dist2D;
+        localPitchClamped       = (std::fabs(clampedPitch - rawLocPitch) > 0.05f);
+        wantLocalYawDeg         = Mod360(rawLocalYawDeg);
+        wantLocalPitchSignedDeg = clampedPitch;
+        fcs.lastTargetWorldYaw  = wYaw;
+        fcs.holdTurretUntil     = now + 8.0f;
+
+        if (hasMuzzleXform) {
+            const float dot = ClampF(
+                muz.dir.X * desiredAimDir.X +
+                muz.dir.Y * desiredAimDir.Y +
+                muz.dir.Z * desiredAimDir.Z, -1.0f, 1.0f);
+            barrelAimErrDeg = std::acos(dot) * kRadDeg;
+        }
+    } else if (hasActiveTarget) {
+        FVector aimedPos = tgt.useCoaxAim
+            ? FVector{ tgt.heSoldierPos.X, tgt.heSoldierPos.Y, tgt.heSoldierPos.Z + 45.0f }
+            : tgt.aimPos;
+        if (!suppressObjHe && !tgt.useCoaxAim) aimedPos.Z += tgt.bracketZCm;
+        activeSol = SolveBallisticIntercept(aimOrigin, aimedPos, (useAp || tgt.isSoftVehicle) ? tgt.targetVel : FVector{},
                                             activeSpeedCm, activeGravScale);
 
         FVector localDir = QuatUnrotate(quat, activeSol.aimDir);
@@ -313,13 +705,20 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
 
         // Do not let cm-bracketing push an otherwise reachable shot into false PLIM
         if (std::fabs(clampedPitch - rawLocalPitchDeg) > 0.05f && !suppressObjHe && std::fabs(tgt.bracketZCm) > 1.0f) {
-            activeSol        = SolveBallisticIntercept(aimOrigin, tgt.aimPos, useAp ? tgt.targetVel : FVector{},
+            activeSol        = SolveBallisticIntercept(aimOrigin, tgt.aimPos, (useAp || tgt.isSoftVehicle) ? tgt.targetVel : FVector{},
                                                        activeSpeedCm, activeGravScale);
             localDir         = QuatUnrotate(quat, activeSol.aimDir);
             localHoriz       = std::max(1e-4f, std::hypot(localDir.X, localDir.Y));
             rawLocalYawDeg   = std::atan2(localDir.Y, localDir.X) * kRadDeg;
             rawLocalPitchDeg = std::atan2(localDir.Z, localHoriz) * kRadDeg;
             clampedPitch     = ClampF(rawLocalPitchDeg, pitchMin, pitchMax);
+        }
+
+        if (clampYaw && std::fabs(WrapDeg(rawLocalYawDeg)) > (yawLimitDeg - 1.5f)) {
+            localYawClamped         = true;
+            res.requestHullAlignYaw = true;
+            res.hullAlignYawDeg     = activeSol.worldYawDeg;
+            rawLocalYawDeg          = ClampF(WrapDeg(rawLocalYawDeg), -yawLimitDeg, yawLimitDeg);
         }
 
         desiredAimDir           = activeSol.aimDir;
@@ -344,25 +743,32 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     } else {
         // Idle sector scan (hold last threat bearing briefly, then gentle sweep around watchPos/enemy approach axis)
         float scanWorldYaw = QuatYawDeg(quat);
-        float idlePitchDeg = 1.5f;
+        float idlePitchDeg = seats.isSpg ? ClampF(12.0f, pitchMin + 1.0f, pitchMax - 2.0f) : 1.5f;
         if (now < fcs.holdTurretUntil) {
             scanWorldYaw = WrapDeg(fcs.lastTargetWorldYaw + std::sin(now * 0.35f) * 6.0f);
-            idlePitchDeg = 1.0f;
+            idlePitchDeg = seats.isSpg ? ClampF(12.0f, pitchMin + 1.0f, pitchMax - 2.0f) : 1.0f;
         } else {
             const float dx = tgt.fallbackLookPos.X - pos.X;
             const float dy = tgt.fallbackLookPos.Y - pos.Y;
             const float baseWorldYaw = (dx * dx + dy * dy > 250000.0f)
                 ? (std::atan2(dy, dx) * kRadDeg)
                 : QuatYawDeg(quat);
-            scanWorldYaw = WrapDeg(baseWorldYaw + std::sin(now * 0.35f + static_cast<float>(team) * 1.1f) * 22.0f);
-            idlePitchDeg = 1.5f + std::sin(now * 0.25f + static_cast<float>(team) * 0.7f) * 1.5f; // 0..+3 deg
+            const float sweepAmp = clampYaw ? std::min(yawLimitDeg * 0.5f, 8.0f) : 22.0f;
+            scanWorldYaw = WrapDeg(baseWorldYaw + std::sin(now * 0.35f + static_cast<float>(team) * 1.1f) * sweepAmp);
+            if (!seats.isSpg) {
+                idlePitchDeg = 1.5f + std::sin(now * 0.25f + static_cast<float>(team) * 0.7f) * 1.5f; // 0..+3 deg
+            }
         }
         const float wrad = scanWorldYaw * kDegRad;
         const float prad = idlePitchDeg * kDegRad;
         const float cp   = std::cos(prad);
         const FVector wdir{ std::cos(wrad) * cp, std::sin(wrad) * cp, std::sin(prad) };
         const FVector ldir = QuatUnrotate(quat, wdir);
-        wantLocalYawDeg         = Mod360(std::atan2(ldir.Y, ldir.X) * kRadDeg);
+        float idleLocYaw = std::atan2(ldir.Y, ldir.X) * kRadDeg;
+        if (clampYaw) {
+            idleLocYaw = ClampF(WrapDeg(idleLocYaw), -yawLimitDeg, yawLimitDeg);
+        }
+        wantLocalYawDeg         = Mod360(idleLocYaw);
         wantLocalPitchSignedDeg = ClampF(std::atan2(ldir.Z, std::max(1e-4f, std::hypot(ldir.X, ldir.Y))) * kRadDeg, pitchMin, pitchMax);
         fcs.turretStableSec = 0.0f;
         fcs.heStableSec     = 0.0f;
@@ -399,7 +805,7 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
         } else {
             fcs.turretStableSec = 0.0f;
         }
-        const float heErrLim = suppressObjHe ? 1.0f : 0.65f;
+        const float heErrLim = isSpgIndirect ? 1.25f : (suppressObjHe ? 1.0f : 0.65f);
         if (fcs.unjamStage == 0 && chassisSteady && barrelAimErrDeg <= heErrLim && bYawRate <= 8.0f && bPitchRate <= 4.0f) {
             fcs.heStableSec += dt;
         } else if (fcs.unjamStage != 0 || !chassisSteady || barrelAimErrDeg > (heErrLim + 0.25f) || bYawRate > 12.0f || bPitchRate > 6.0f) {
@@ -457,7 +863,10 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
 
     const bool atPitchLimit     = localPitchClamped ||
                                   (WrapDeg(curLocalPitch) <= (pitchMin + 0.35f) && trueCmdLocalPitSigned <= (pitchMin + 0.35f));
-    const bool pitchLimitedOnly = atPitchLimit && (trueYawGap <= 4.5f);
+    const bool atYawLimit       = clampYaw && (localYawClamped ||
+                                  (std::fabs(WrapDeg(curLocalYaw)) >= (yawLimitDeg - 0.5f) &&
+                                   std::fabs(WrapDeg(trueCmdLocalYaw)) >= (yawLimitDeg - 0.5f)));
+    const bool pitchLimitedOnly = (atPitchLimit && (trueYawGap <= 4.5f)) || (atYawLimit && (truePitchGap <= 2.5f));
     const bool turretNotMoving  = (yawMoved < 0.08f && pitchMoved < 0.08f) &&
                                   (yawMoved / std::max(dt, 0.001f) < 2.0f) &&
                                   (pitchMoved / std::max(dt, 0.001f) < 1.5f);
@@ -614,21 +1023,16 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
         return res;
     }
 
-    // 5. Native breech pre-load (idle/transit) & combat reload / ammo-type swap (AP vs HE)
-    const TankWeaponState ws = ReadWeaponState(seats.mainCannon);
-
+    // 5. Native breech pre-load (idle/transit) & combat reload / Req 6 no-unload armor fire
     if (!hasActiveTarget) {
-        const uint8_t preloadAmmo = (tgt.tankIgnoreArmor || tgt.preferHeStandby) ? shells.heAmmoId : shells.apAmmoId;
-        if (!ws.isLoaded && !ws.isLoading && !ws.isUnloading && now >= fcs.nextLoadAt) {
-            LoadWeaponAmmo(seats.mainCannon, preloadAmmo);
+        if (ammoDec.action == TankAmmoAction::Load && now >= fcs.nextLoadAt) {
+            LoadWeaponAmmo(seats.mainCannon, ammoDec.ammoId);
             fcs.nextLoadAt  = now + 0.35f;
             fcs.dbgFireGate = "PLOD";
             return res;
         }
-        const bool wantLiveHeSwap = tgt.tankIgnoreArmor && ws.isLoaded && (ws.curAmmo != shells.heAmmoId);
-        const bool wantIdleApSwap = !tgt.tankIgnoreArmor && tgt.allowIdleApSwap && ws.isLoaded && (ws.curAmmo != shells.apAmmoId);
-        if ((wantLiveHeSwap || wantIdleApSwap) && !ws.isLoading && !ws.isUnloading && now >= fcs.nextLoadAt) {
-            UnloadWeaponAmmo(seats.mainCannon, ws.curAmmo);
+        if (ammoDec.action == TankAmmoAction::Unload && now >= fcs.nextLoadAt) {
+            UnloadWeaponAmmo(seats.mainCannon, ammoDec.ammoId);
             fcs.nextLoadAt  = now + 0.35f;
             fcs.dbgFireGate = "PUNL";
             return res;
@@ -637,18 +1041,26 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
         return res;
     }
 
-    const uint8_t wantAmmo = useAp ? shells.apAmmoId : shells.heAmmoId;
-
-    if (ws.isLoaded && ws.curAmmo != wantAmmo && !ws.isLoading && !ws.isUnloading && now >= fcs.nextLoadAt) {
-        UnloadWeaponAmmo(seats.mainCannon, ws.curAmmo);
+    if (ammoDec.action == TankAmmoAction::Unload && now >= fcs.nextLoadAt) {
+        UnloadWeaponAmmo(seats.mainCannon, ammoDec.ammoId);
         fcs.nextLoadAt  = now + 0.35f;
-        fcs.dbgFireGate = "UNLD";
-        return res;
+        fcs.dbgFireGate = tgt.useCoaxAim ? "COAX" : "UNLD";
+        if (!tgt.useCoaxAim) return res;
+    } else if (ammoDec.action == TankAmmoAction::Load && now >= fcs.nextLoadAt) {
+        LoadWeaponAmmo(seats.mainCannon, ammoDec.ammoId);
+        fcs.nextLoadAt  = now + 0.35f;
+        fcs.dbgFireGate = tgt.useCoaxAim ? "COAX" : "LOAD";
+        if (!tgt.useCoaxAim) return res;
     }
-    if (!ws.isLoaded && !ws.isLoading && !ws.isUnloading && now >= fcs.nextLoadAt) {
-        LoadWeaponAmmo(seats.mainCannon, wantAmmo);
-        fcs.nextLoadAt  = now + 0.35f;
-        fcs.dbgFireGate = "LOAD";
+
+    // Coaxial MG mode: turret tracks infantry chest & main cannon reloads in background;
+    // return coaxAimReady without firing main cannon on this tick.
+    if (tgt.useCoaxAim && !useAp && !isSpgIndirect) {
+        res.coaxAimDir = activeSol.aimDir;
+        const bool coaxAimOk = (fcs.unjamStage == 0) && !isEvading && !localYawClamped && !localPitchClamped &&
+                               (hasMuzzleXform ? (barrelAimErrDeg <= 3.5f) : (std::fabs(WrapDeg(wantLocalYawDeg - curLocalYaw)) <= 3.5f));
+        res.coaxAimReady = coaxAimOk;
+        fcs.dbgFireGate  = coaxAimOk ? "COAX" : "CERR";
         return res;
     }
 
@@ -661,11 +1073,47 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     if (fcs.unjamStage != 0) { fcs.dbgFireGate = "UJAM"; return res; }
     if (isEvading)           { fcs.dbgFireGate = "EVD";  return res; }
     if ((isMoving || isTurning) && seats.hasDriverBot) { fcs.dbgFireGate = "MOV"; return res; }
-    if (!ws.isLoaded || ws.curAmmo != wantAmmo) { fcs.dbgFireGate = ws.isLoading ? "LDING" : "UNLD"; return res; }
+    if (ammoDec.action != TankAmmoAction::FireReady) { fcs.dbgFireGate = ws.isLoading ? "LDING" : "UNLD"; return res; }
     if (now < fcs.nextFireAt) { fcs.dbgFireGate = "CD"; return res; }
 
-    if (useAp) {
+    if (isSpgIndirect) {
+        if (spgOutOfRange)   { fcs.dbgFireGate = "RNG";  return res; }
+        if (localYawClamped) { fcs.dbgFireGate = "YLIM"; return res; }
+        const FVector hullUp = QuatRotate(quat, { 0.0f, 0.0f, 1.0f });
+        const float tiltDeg  = std::acos(ClampF(hullUp.Z, -1.0f, 1.0f)) * kRadDeg;
+        if (tiltDeg > std::max(6.0f, tgt.spgProf.maxTerrainGrad - 0.5f)) {
+            fcs.plimSec += dt;
+            if (fcs.plimSec >= 1.5f && seats.hasDriverBot) {
+                res.requestLaneRepos = true;
+                fcs.plimSec = 0.0f;
+            }
+            fcs.dbgFireGate = "GRAD";
+            return res;
+        }
+        if (hasMuzzleXform) {
+            if (barrelAimErrDeg > 1.25f) {
+                if (localPitchClamped) {
+                    fcs.plimSec += dt;
+                    if (fcs.plimSec >= 1.2f) {
+                        res.requestPlimSkip = true;
+                        fcs.plimSec = 0.0f;
+                    }
+                    fcs.dbgFireGate = "PLIM";
+                } else {
+                    fcs.plimSec     = 0.0f;
+                    fcs.dbgFireGate = "HERR";
+                }
+                return res;
+            }
+            fcs.plimSec = 0.0f;
+            if (fcs.heStableSec < 0.20f) { fcs.dbgFireGate = "HSTB"; return res; }
+        } else if (yawErr > 1.5f || pitchErr > 1.5f) {
+            fcs.dbgFireGate = "HERR";
+            return res;
+        }
+    } else if (useAp) {
         if (!hasMuzzleXform) { fcs.dbgFireGate = "NOMUZ"; return res; }
+        if (localYawClamped) { fcs.dbgFireGate = "YLIM"; return res; }
         if (barrelAimErrDeg > apErrLim) {
             if (localPitchClamped) {
                 fcs.plimSec += dt;
@@ -681,9 +1129,12 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
             return res;
         }
         fcs.plimSec = 0.0f;
-        if (fcs.turretStableSec < 0.12f) { fcs.dbgFireGate = "STAB"; return res; }
+        const float apMinStab = (tgt.tankBattleMode && tgt.apAimPlan.minStabSec > 0.04f)
+            ? tgt.apAimPlan.minStabSec : 0.12f;
+        if (fcs.turretStableSec < apMinStab) { fcs.dbgFireGate = "STAB"; return res; }
     } else {
         const float heGateDeg = suppressObjHe ? 1.0f : 0.65f;
+        if (localYawClamped) { fcs.dbgFireGate = "YLIM"; return res; }
         if (hasMuzzleXform) {
             if (barrelAimErrDeg > heGateDeg) {
                 if (localPitchClamped) {
@@ -707,19 +1158,8 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
         }
     }
 
-    // Friendly blast & corridor check (only runs right before an HE round is actually ready to fire!)
-    if (!useAp) {
-        static std::vector<FVector> s_friendlies;
-        CollectFriendlyInfantryPositions(gameState, team, s_friendlies);
-        const float safeRad  = suppressObjHe ? 1400.0f : 900.0f;
-        const float safeCorr = suppressObjHe ? 350.0f  : 300.0f;
-        if (!IsFriendlyClearForHe(pos, tgt.aimPos, s_friendlies, safeRad, safeCorr)) {
-            res.requestFskpSkip = true;
-            fcs.nextFireAt      = now + 0.35f;
-            fcs.dbgFireGate     = "FSKP";
-            return res;
-        }
-    }
+    // Round 4: Friendly-fire FSKP blocking removed per user directive — fire unconditionally whenever an enemy is locked!
+    (void)gameState;
 
     if (!CanWeaponFire(seats.mainCannon)) { fcs.dbgFireGate = "CAN0"; return res; }
 
@@ -730,10 +1170,16 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     FVector fireDir = fireMuz.dir;
     float fireTargetDist3D = Dist3D(fireOrigin, useAp ? activeSol.predictedPos : tgt.aimPos);
 
-    // Distance-tightened spread: 0.0003 rad beyond 250m for laser-accurate 300..800m AP
+    // Distance-tightened spread: 0.0003 rad beyond 250m for laser-accurate 300..800m AP;
+    // SPG MountedHowitzer applies its own native MinMaxDispersion server-side, so keep minimal angular jitter.
     float spreadRad = 0.0015f;
-    if (useAp) {
+    if (isSpgIndirect) {
+        spreadRad = 0.0020f;
+    } else if (useAp) {
         spreadRad = (fireTargetDist3D > 25000.0f) ? 0.0003f : 0.0008f;
+        if (tgt.tankBattleMode) {
+            spreadRad *= ClampF(tgt.apAimPlan.spreadMult, 0.4f, 4.0f);
+        }
     } else if (suppressObjHe) {
         spreadRad = 0.010f;
     }
@@ -745,28 +1191,53 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     const float flen = std::sqrt(fireDir.X * fireDir.X + fireDir.Y * fireDir.Y + fireDir.Z * fireDir.Z);
     if (flen > 1e-4f) { fireDir.X /= flen; fireDir.Y /= flen; fireDir.Z /= flen; }
 
-    // 7. Pre-fire 4-segment parabolic arc & surface detonation validation
+    // 7. Pre-fire 4-segment parabolic arc & surface detonation validation (or 16m muzzle-exit clear for SPG)
     bool    laneBlocked   = false;
     bool    skyOvershoot  = false;
     FVector actualDetPos  = tgt.aimPos;
     float   actualDetDist = fireTargetDist3D;
 
-    if (!useAp && !suppressObjHe) {
+    if (isSpgIndirect) {
+        // Indirect artillery arcs over terrain/buildings: only ensure 16m muzzle-exit corridor is clear!
+        const FVector muzStart{
+            fireOrigin.X + fireDir.X * 120.0f,
+            fireOrigin.Y + fireDir.Y * 120.0f,
+            fireOrigin.Z + fireDir.Z * 120.0f
+        };
+        const FVector muzEnd{
+            fireOrigin.X + fireDir.X * 1600.0f,
+            fireOrigin.Y + fireDir.Y * 1600.0f,
+            fireOrigin.Z + fireDir.Z * 1600.0f
+        };
+        if (LineTraceSimple(world, muzStart, muzEnd, tank, nullptr)) {
+            laneBlocked = true;
+        }
+    } else if (!useAp && !suppressObjHe && !tgt.isSoftVehicle) {
         const FVector soldierPos   = tgt.heSoldierPos;
         const FVector soldierChest = { soldierPos.X, soldierPos.Y, soldierPos.Z + 38.0f };
         FHitResult_UE425 hit{};
         float detDist = 0.0f;
-        const float maxDet2D = (!tgt.heAimUsedGround && fireTargetDist3D > 11000.0f) ? 560.0f : 720.0f;
-        const float maxDetZ  = (!tgt.heAimUsedGround && fireTargetDist3D > 11000.0f) ? 300.0f : 360.0f;
+        const float maxDet2D = tgt.isOutpostTarget ? 360.0f
+            : (tgt.isCoverSplash ? 1150.0f : (!tgt.heAimUsedGround ? 780.0f : 720.0f));
+        const float maxDetZ  = tgt.isOutpostTarget ? 260.0f
+            : (tgt.isCoverSplash ? 450.0f : (!tgt.heAimUsedGround ? 380.0f : 360.0f));
         if (TraceParabolicHeDetonation(world, tank, tgt.targetActor, fireOrigin, fireDir,
                                        activeSpeedCm, activeGravScale, activeSol.tof, 850.0f, hit, detDist)) {
             actualDetDist = detDist;
             actualDetPos  = hit.ImpactPoint;
-            if (actualDetDist < std::max(150.0f, fireTargetDist3D - 800.0f)) {
+            if (tgt.isCoverSplash) {
+                // Round 4 Wall/Cover HE Splash: allow detonation on intervening wall/hedgerow/corner within 11.5m 2D / 4.5m Z
+                // while enforcing >=12m self-splash safety and NEVER rejecting due to wall between blastOrg and soldierChest!
+                if (!EvaluateHeCoverSplashHit(actualDetDist, fireTargetDist3D,
+                                              Dist2D(actualDetPos, soldierPos),
+                                              actualDetPos.Z - soldierPos.Z, true)) {
+                    laneBlocked = true;
+                }
+            } else if (actualDetDist < std::max(1200.0f, fireTargetDist3D - 800.0f)) {
                 laneBlocked = true;
             } else if (Dist2D(actualDetPos, soldierPos) > maxDet2D || std::fabs(actualDetPos.Z - soldierPos.Z) > maxDetZ) {
                 laneBlocked = true;
-            } else {
+            } else if (!tgt.isOutpostTarget && tgt.heAimUsedGround) {
                 const FVector blastOrg{
                     actualDetPos.X + hit.ImpactNormal.X * 25.0f,
                     actualDetPos.Y + hit.ImpactNormal.Y * 25.0f,
@@ -776,7 +1247,7 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
                     laneBlocked = true;
                 }
             }
-        } else if (fireTargetDist3D > 8500.0f) {
+        } else if (!tgt.isOutpostTarget && (tgt.isCoverSplash || fireTargetDist3D > 8500.0f)) {
             skyOvershoot = true;
         }
     } else if (suppressObjHe) {
@@ -830,11 +1301,13 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
 
     if (laneBlocked) {
         if (!useAp) res.heBlocked = true;
-        const bool sameTgt = (suppressObjHe && fcs.lastBlockedWasSuppress) ||
-                             (!suppressObjHe && tgt.targetActor != nullptr && tgt.targetActor == fcs.lastBlockedTarget);
+        const bool sameTgt = fcs.hasBlockedTarget &&
+                             ((suppressObjHe && fcs.lastBlockedWasSuppress) ||
+                              (!suppressObjHe && !fcs.lastBlockedWasSuppress && tgt.targetActor == fcs.lastBlockedTarget));
         if (sameTgt) {
             fcs.consecLaneBlocks++;
         } else {
+            fcs.hasBlockedTarget       = true;
             fcs.lastBlockedTarget      = suppressObjHe ? nullptr : tgt.targetActor;
             fcs.lastBlockedWasSuppress = suppressObjHe;
             fcs.consecLaneBlocks       = 1;
@@ -843,6 +1316,7 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
             res.requestLaneRepos       = true;
             res.laneReposTargetPos     = tgt.aimPos;
             fcs.consecLaneBlocks       = 0;
+            fcs.hasBlockedTarget       = false;
             fcs.lastBlockedTarget      = nullptr;
             fcs.lastBlockedWasSuppress = false;
         }
@@ -852,6 +1326,22 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     }
 
     // 8. Fire native shell + native 3D/2D audio FX!
+    // Tank Battle Easy/Normal intentional near-miss ("空炮"): deflect shell cleanly past/over target
+    // while verifying >=25m muzzle clearance so we never hit a wall/tree in front of our own tank!
+    if (useAp && tgt.tankBattleMode && tgt.apAimPlan.zone == TankApAimZone::IntentMiss &&
+        (std::fabs(tgt.apAimPlan.missYawDeflDeg) > 0.05f || std::fabs(tgt.apAimPlan.missPitchDeflDeg) > 0.05f)) {
+        const FVector missDir = ApplyAngularMissDeflection(fireDir, tgt.apAimPlan.missYawDeflDeg, tgt.apAimPlan.missPitchDeflDeg);
+        const FVector mStart{ fireOrigin.X + missDir.X * 140.0f, fireOrigin.Y + missDir.Y * 140.0f, fireOrigin.Z + missDir.Z * 140.0f };
+        const FVector mEnd{ fireOrigin.X + missDir.X * 2500.0f, fireOrigin.Y + missDir.Y * 2500.0f, fireOrigin.Z + missDir.Z * 2500.0f };
+        if (!LineTraceSimple(world, mStart, mEnd, tank, tgt.targetActor)) {
+            fireDir = missDir;
+        } else {
+            // If side miss clipped a nearby tree/wall, lift over-turret instead!
+            const FVector hiDir = ApplyAngularMissDeflection(fireDir, 0.0f, std::max(0.85f, tgt.apAimPlan.missPitchDeflDeg + 0.65f));
+            fireDir = hiDir;
+        }
+    }
+
     float apFireErrDeg = barrelAimErrDeg;
     if (useAp) {
         const float fdot = ClampF(
@@ -862,15 +1352,20 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     }
 
     bool simFxPlayed = false;
-    FireWeaponProjectile(seats.mainCannon, fireOrigin, fireDir, simFxPlayed);
+    FireWeaponProjectile(seats.mainCannon, seats.isMountedHowitzer, fireOrigin, fireDir, simFxPlayed);
 
     fcs.dbgFireGate            = "FIRE";
     fcs.consecLaneBlocks       = 0;
+    fcs.hasBlockedTarget       = false;
     fcs.lastBlockedTarget      = nullptr;
     fcs.lastBlockedWasSuppress = false;
 
+    const bool firedRealAp = useAp && !ammoDec.firingChamberedAlt && shells.hasDistinctAp;
+
     res.fired            = true;
-    res.firedAp          = useAp;
+    res.firedAp          = firedRealAp;
+    res.firedAtArmor     = useAp;
+    res.firedSpg         = isSpgIndirect;
     res.simFxPlayed      = simFxPlayed;
     res.firedStationary  = !isMoving;
     res.apFireErrDeg     = apFireErrDeg;
@@ -879,28 +1374,718 @@ FcsFireResult StepFireControl(void* world, void* gameState, void* tank,
     res.detPos           = actualDetPos;
     res.predictedPos     = activeSol.predictedPos;
 
-    if (useAp) {
-        fcs.lastApAimErrDeg = apFireErrDeg;
+    if (isSpgIndirect) {
         if (logFn) {
-            logFn("HLLTank AP fire: team=%u dist=%.0fm apAimErr=%.2fdeg stab=%.2fs spd=%.0f g=%.2f zOff=%+.0f muzZ=%.0f tgtZ=%.0f brk=%.0f lead=%.1fm simFx=%d",
+            logFn("HLLTank SPG fire: team=%u dist=%.0fm pitch=%.1fdeg inv=%d bErr=%.2fdeg stab=%.2fs supp=%d simFx=%d",
+                  team, targetDist3D * 0.01f, activeSol.worldPitchDeg, tgt.spgProf.invertedMode ? 1 : 0,
+                  barrelAimErrDeg, fcs.heStableSec, suppressObjHe ? 1 : 0, simFxPlayed ? 1 : 0);
+        }
+        fcs.heStableSec = 0.0f;
+    } else if (useAp) {
+        if (firedRealAp) fcs.lastApAimErrDeg = apFireErrDeg;
+        if (logFn) {
+            logFn("HLLTank %s fire: team=%u dist=%.0fm apAimErr=%.2fdeg stab=%.2fs spd=%.0f g=%.2f zOff=%+.0f lat=%+.0f zone=%s tbDiff=%u muzZ=%.0f tgtZ=%.0f brk=%.0f lead=%.1fm simFx=%d",
+                  firedRealAp ? "AP" : "HE(breech-at-armor)",
                   team, fireTargetDist3D * 0.01f, apFireErrDeg, fcs.turretStableSec,
-                  activeSpeedCm, activeGravScale, tgt.targetAimZOff, fireOrigin.Z, activeSol.predictedPos.Z,
+                  activeSpeedCm, activeGravScale, tgt.targetAimZOff, tgt.apAimPlan.latOffCm,
+                  TankApAimZoneName(tgt.apAimPlan.zone), static_cast<unsigned>(tgt.tankBattleDiff),
+                  fireOrigin.Z, activeSol.predictedPos.Z,
                   tgt.bracketZCm, activeSol.leadCm * 0.01f, simFxPlayed ? 1 : 0);
         }
         fcs.turretStableSec = 0.0f;
     } else {
         if (logFn) {
-            logFn("HLLTank HE fire: team=%u dist=%.0fm det=%.0fm bErr=%.2fdeg stab=%.2fs spd=%.0f muzZ=%.0f aimZ=%.0f(gnd=%d) supp=%d simFx=%d",
+            logFn("HLLTank HE fire: team=%u dist=%.0fm det=%.0fm bErr=%.2fdeg stab=%.2fs spd=%.0f muzZ=%.0f aimZ=%.0f(gnd=%d wall=%d) supp=%d simFx=%d",
                   team, fireTargetDist3D * 0.01f, actualDetDist * 0.01f, barrelAimErrDeg, fcs.heStableSec,
                   fwdSpd, fireOrigin.Z, tgt.aimPos.Z,
-                  (!suppressObjHe && tgt.heAimUsedGround) ? 1 : 0, suppressObjHe ? 1 : 0, simFxPlayed ? 1 : 0);
+                  (!suppressObjHe && tgt.heAimUsedGround) ? 1 : 0,
+                  tgt.isCoverSplash ? 1 : 0,
+                  suppressObjHe ? 1 : 0, simFxPlayed ? 1 : 0);
         }
         fcs.heStableSec = 0.0f;
     }
 
-    fcs.nextFireAt = now + (useAp ? 1.5f : (isMoving ? 10.5f : (suppressObjHe ? (9.5f + Rand01() * 3.0f) : 3.5f)));
+    const float apNextFireCd = tgt.tankBattleMode
+        ? ClampF(1.5f + tgt.apAimPlan.fireCdBonusSec, 0.85f, 4.5f) : 1.5f;
+    fcs.nextFireAt = now + (isSpgIndirect ? (5.5f + Rand01() * 2.5f)
+                          : (useAp ? apNextFireCd : (isMoving ? 10.5f : (suppressObjHe ? (5.0f + Rand01() * 2.0f)
+                          : (tgt.isCoverSplash ? 3.5f : 3.2f)))));
     fcs.nextLoadAt = now + 0.10f;
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// Requirement A: Coaxial MG + Driver Hull MG + Enemy AT Priority Kernels
+// ---------------------------------------------------------------------------
+float ScoreInfantryTarget(float distCm, bool isAntiTank, float yawErrDeg, int clusterCount) {
+    const float atBonus = isAntiTank ? kAtPriorityBonus : 0.0f;
+    const float clBonus = static_cast<float>(std::max(1, clusterCount)) * 1800.0f;
+    return atBonus + clBonus - distCm * 0.25f - std::fabs(yawErrDeg) * 28.0f;
+}
+
+float ScoreSoftVehicleTarget(float distCm, SoftVehicleKind kind, bool occupied, float yawErrDeg) {
+    // Priority: Enemy Halftrack (mobile spawn!) > Occupied Transport/Supply Truck > Occupied Jeep > Unoccupied Truck/Jeep
+    float kindBonus = 8000.0f;
+    if (kind == SoftVehicleKind::Halftrack) kindBonus = 18000.0f;
+    else if (kind == SoftVehicleKind::Truck) kindBonus = 11500.0f;
+    else if (kind == SoftVehicleKind::Jeep) kindBonus = 8500.0f;
+    const float occBonus = occupied ? 6500.0f : 0.0f;
+    return kindBonus + occBonus - distCm * 0.30f - std::fabs(yawErrDeg) * 32.0f;
+}
+
+GunnerWeaponChoice DecideGunnerWeapon(const GunnerWeaponInput& in) {
+    // Active enemy armor (strictly honoring TankIgnoreArmor=1!) keeps main cannon focused on AP duel.
+    if (!in.tankIgnoreArmor && in.hasArmorTarget) {
+        return in.hasMainCannon ? GunnerWeaponChoice::MainCannonAp : GunnerWeaponChoice::Hold;
+    }
+    if (!in.hasInfantryTarget) {
+        return GunnerWeaponChoice::Hold;
+    }
+    // Enemy Non-Tank Vehicles (Transport/Supply Trucks, Jeeps): destroy with Main Cannon HE (1-shot kill + passengers!),
+    // and hose with Coaxial MG while cannon is reloading or moving slowly!
+    if (in.isSoftVehicle) {
+        const bool cannonReady = in.hasMainCannon && in.mainCannonLoaded && !in.mainCannonLoading &&
+                                 (in.mainCannonCooldownSec <= 0.15f) && (std::fabs(in.tankFwdSpeedCms) < 45.0f);
+        if (cannonReady) {
+            return GunnerWeaponChoice::MainCannonHe;
+        }
+        if (in.hasCoaxMg && in.infDistCm >= 400.0f && in.infDistCm <= kCoaxMaxRangeCm &&
+            std::fabs(in.tankFwdSpeedCms) < kCoaxMaxMoveSpeedCms) {
+            return GunnerWeaponChoice::CoaxMg;
+        }
+        return in.hasMainCannon ? GunnerWeaponChoice::MainCannonHe : GunnerWeaponChoice::Hold;
+    }
+    // Enemy Outposts (AOutpost) MUST be destroyed by Main Cannon HE — bullets cannot destroy OPs!
+    if (in.isOutpostTarget) {
+        return in.hasMainCannon ? GunnerWeaponChoice::MainCannonHe : GunnerWeaponChoice::Hold;
+    }
+    // Round 4: Enemy behind wall/hedgerow/corner MUST be shelled with Main Cannon HE — NEVER waste Coax MG spraying walls!
+    if (in.isCoverSplash) {
+        return in.hasMainCannon ? GunnerWeaponChoice::MainCannonHe : GunnerWeaponChoice::Hold;
+    }
+
+    // Round 4: Friendly-fire FSKP blocking removed — engage whenever an enemy is targeted!
+    const bool coaxReachable     = in.hasCoaxMg && !in.isSuppressHe &&
+                                   (in.infDistCm >= 400.0f && in.infDistCm <= kCoaxMaxRangeCm);
+    const bool slowEnoughForCoax = std::fabs(in.tankFwdSpeedCms) < kCoaxMaxMoveSpeedCms;
+    const bool movingForCannon   = std::fabs(in.tankFwdSpeedCms) >= 45.0f;
+    const bool cannonReloading   = !in.hasMainCannon || !in.mainCannonLoaded ||
+                                   in.mainCannonLoading || (in.mainCannonCooldownSec > 0.15f);
+
+    if (coaxReachable && slowEnoughForCoax) {
+        // 1. Main cannon reloading / on cooldown (3..8s): zero firepower downtime with Coax MG!
+        if (cannonReloading) {
+            return GunnerWeaponChoice::CoaxMg;
+        }
+        // 2. Slow movement (<250 cm/s): suppressive Coax MG bursts on the move while keeping cannon stillFire=100%
+        if (movingForCannon) {
+            return GunnerWeaponChoice::CoaxMg;
+        }
+        // 3. Close/exposed/scattered infantry (8m..130m) or isolated AT soldier (<=180m)
+        const bool isolatedAt       = in.infIsAntiTank && (in.infClusterCount <= 2) && (in.infDistCm <= kCoaxMaxRangeCm);
+        const bool closeOrScattered = (in.infDistCm >= 800.0f && in.infDistCm <= 13000.0f) &&
+                                      (in.infClusterCount <= 2 || in.infDistCm <= 4500.0f);
+        if (isolatedAt || closeOrScattered) {
+            return GunnerWeaponChoice::CoaxMg;
+        }
+    }
+
+    if (in.hasMainCannon) {
+        return GunnerWeaponChoice::MainCannonHe;
+    }
+    return GunnerWeaponChoice::Hold;
+}
+
+MgBurstStepResult StepMgBurstController(MgBurstState& st, bool wantEngage, float fireIntervalSec, float now, float rand01,
+                                        bool externalReloading, bool trackSoftwareBelt) {
+    MgBurstStepResult out{};
+    const float r = ClampF(rand01, 0.0f, 1.0f);
+    const float safeInterval = ClampF(fireIntervalSec, 0.05f, 0.25f);
+
+    // Native belt reload (CurrentClip==0 or bIsLoading!=0) OR software belt reload pause:
+    // immediately silence looping fire FX and wait out the authentic belt-change duration!
+    if (externalReloading) {
+        if (st.fxPlaying) out.wantStopFx = true;
+        st.burstActive       = false;
+        st.fxPlaying         = false;
+        st.reloading         = true;
+        st.roundsFiredInBelt = 0;
+        return out;
+    }
+    if (st.reloading) {
+        if (now < st.reloadUntil) {
+            if (st.fxPlaying) out.wantStopFx = true;
+            st.burstActive = false;
+            st.fxPlaying   = false;
+            return out;
+        }
+        st.reloading = false;
+    }
+
+    if (!wantEngage) {
+        if (st.fxPlaying) out.wantStopFx = true;
+        st.burstActive = false;
+        st.fxPlaying   = false;
+        return out;
+    }
+
+    if (!st.burstActive) {
+        if (now >= st.nextBurstAt) {
+            st.burstActive = true;
+            st.burstEndAt  = now + (0.60f + r * 0.60f); // 0.6..1.2s burst
+            st.nextShotAt  = now;
+        } else {
+            return out;
+        }
+    }
+
+    if (now >= st.burstEndAt) {
+        st.burstActive = false;
+        st.nextBurstAt = now + (0.30f + r * 0.20f); // 0.3..0.5s pause
+        if (st.fxPlaying) {
+            out.wantStopFx = true;
+            st.fxPlaying   = false;
+        }
+        return out;
+    }
+
+    if (now >= st.nextShotAt) {
+        out.wantFireRound = true;
+        out.wantStartFx   = true;
+        st.nextShotAt     = now + safeInterval;
+        st.fxPlaying      = true;
+        if (trackSoftwareBelt && st.beltCapacity > 0) {
+            st.roundsFiredInBelt++;
+            if (st.roundsFiredInBelt >= st.beltCapacity) {
+                st.roundsFiredInBelt = 0;
+                st.reloading         = true;
+                st.reloadUntil       = now + std::max(0.5f, st.reloadDurationSec);
+                st.burstActive       = false;
+                out.wantReload       = true;
+            }
+        }
+    }
+    return out;
+}
+
+bool IsFriendlyClearForBullet(const FVector& origin, const FVector& targetPos,
+                              const std::vector<FVector>& friendlies, float safeCorrCm) {
+    const float dx = targetPos.X - origin.X;
+    const float dy = targetPos.Y - origin.Y;
+    const float len = std::hypot(dx, dy);
+    if (len < 50.0f) return true;
+    const float fx = dx / len;
+    const float fy = dy / len;
+    for (const auto& fp : friendlies) {
+        const float fdx = fp.X - origin.X;
+        const float fdy = fp.Y - origin.Y;
+        const float along = fdx * fx + fdy * fy;
+        if (along > 200.0f && along < len + 200.0f) {
+            const float perp = std::fabs(fdx * (-fy) + fdy * fx);
+            if (perp < safeCorrCm) return false;
+        }
+    }
+    return true;
+}
+
+HullMgConeResult EvaluateHullMgCone(const FVector& muzzleOrigin, const FQuat& hullQuat,
+                                    const FVector& targetChestPos, const HullMgLimits& limits,
+                                    float maxRangeCm) {
+    HullMgConeResult out{};
+    const FVector worldDelta{
+        targetChestPos.X - muzzleOrigin.X,
+        targetChestPos.Y - muzzleOrigin.Y,
+        targetChestPos.Z - muzzleOrigin.Z
+    };
+    const float dist = std::sqrt(worldDelta.X * worldDelta.X + worldDelta.Y * worldDelta.Y + worldDelta.Z * worldDelta.Z);
+    out.distCm = dist;
+    if (dist < 400.0f || dist > maxRangeCm) return out;
+
+    const FVector localDelta = QuatUnrotate(hullQuat, worldDelta);
+    const float localHoriz = std::max(1e-4f, std::hypot(localDelta.X, localDelta.Y));
+    out.localYawDeg   = std::atan2(localDelta.Y, localDelta.X) * kRadDeg;
+    out.localPitchDeg = std::atan2(localDelta.Z, localHoriz) * kRadDeg;
+
+    const float effMaxYaw   = ClampF(std::min(limits.maxYawDeg, 28.0f), 5.0f, 28.0f);
+    const float effMinPitch = ClampF(std::max(limits.minPitchDeg, -15.0f), -15.0f, 0.0f);
+    const float effMaxPitch = ClampF(std::min(limits.maxPitchDeg,  15.0f),  0.0f, 15.0f);
+
+    out.inCone = (localDelta.X > 0.0f) &&
+                 (std::fabs(out.localYawDeg) <= effMaxYaw) &&
+                 (out.localPitchDeg >= effMinPitch) &&
+                 (out.localPitchDeg <= effMaxPitch);
+    return out;
+}
+
+int SelectBestHullMgTarget(const FVector& muzzleOrigin, const FQuat& hullQuat,
+                           const HullMgLimits& limits,
+                           const std::vector<EnemyInfantryInfo>& enemies,
+                           const std::vector<FVector>& friendlies,
+                           HullMgConeResult* outBestCone) {
+    (void)friendlies; // Round 4: friendly-fire FSKP removed for tank crews
+    int bestIdx = -1;
+    float bestScore = -1e30f;
+    HullMgConeResult bestCone{};
+
+    for (size_t i = 0; i < enemies.size(); ++i) {
+        const auto& e = enemies[i];
+        const FVector chest{ e.pos.X, e.pos.Y, e.pos.Z + 45.0f };
+        const HullMgConeResult cone = EvaluateHullMgCone(muzzleOrigin, hullQuat, chest, limits, kHullMgMaxRangeCm);
+        if (!cone.inCone) continue;
+        const float sc = ScoreInfantryTarget(cone.distCm, e.isAntiTank, cone.localYawDeg, 1);
+        if (sc > bestScore) {
+            bestScore = sc;
+            bestIdx   = static_cast<int>(i);
+            bestCone  = cone;
+        }
+    }
+    if (outBestCone && bestIdx >= 0) *outBestCone = bestCone;
+    return bestIdx;
+}
+
+// ---------------------------------------------------------------------------
+// Requirement B: Director-Driven Direct Velocity & Yaw Controller Kernels
+// ---------------------------------------------------------------------------
+DirectorDriveParams GetDirectorDriveParams(TankWeightClass cls) {
+    switch (cls) {
+        case TankWeightClass::ReconLight:
+            return { 700.0f, 32.0f, 240.0f, 390.0f, 580.0f, 3.2f };
+        case TankWeightClass::Heavy:
+            return { 390.0f, 19.0f, 210.0f, 250.0f, 460.0f, 2.0f };
+        case TankWeightClass::Spg:
+            return { 420.0f, 20.0f, 210.0f, 260.0f, 460.0f, 2.1f };
+        case TankWeightClass::Medium:
+        default:
+            return { 520.0f, 25.0f, 220.0f, 320.0f, 520.0f, 2.6f };
+    }
+}
+
+float ComputeAntiJamEscapeAngleDeg(int attempt, float escapeSign) {
+    const float baseSign = (escapeSign < 0.0f) ? -1.0f : 1.0f;
+    const int step = std::max(1, attempt);
+    const float altSign = ((step & 1) != 0) ? baseSign : -baseSign;
+    if (step == 1) return altSign * 50.0f;
+    if (step == 2) return altSign * 90.0f;
+    return altSign * 130.0f;
+}
+
+DirectorDriveOutput ComputeDirectorDriveCommand(const DirectorDriveInput& in) {
+    DirectorDriveOutput out{};
+    out.nextTurnSign        = in.turnSign;
+    out.nextWhiskerBiasDeg  = in.filtWhiskerBiasDeg;
+    out.nextTransitPivoting = in.transitPivoting;
+
+    // CRITICAL HUMAN HANDOFF: immediately yield 100% native control the moment humanInDriver is true!
+    if (!in.enabled || in.humanInDriver) {
+        out.applyPhysics        = false;
+        out.nextTransitPivoting = false;
+        return out;
+    }
+
+    out.applyPhysics = true;
+    const DirectorDriveParams p = GetDirectorDriveParams(in.weightClass);
+    const float safeDt = ClampF(in.dt, 0.005f, 0.25f);
+
+    if (in.mode == DirectorDriveMode::Hold) {
+        out.stationaryHold      = true;
+        out.vTargetCms          = 0.0f;
+        out.omegaTargetDeg      = 0.0f;
+        out.keepAwakeThrottle   = 0.0f;
+        out.applyHandbrake      = true;
+        out.nextTurnSign        = 0;
+        out.nextTransitPivoting = false;
+        out.nextWhiskerBiasDeg  = 0.0f;
+        return out;
+    }
+
+    if (in.mode == DirectorDriveMode::AntiJamReverse) {
+        out.stationaryHold      = false;
+        out.vTargetCms          = -220.0f;
+        out.omegaTargetDeg      = ClampF(in.escapeSign * std::min(22.0f, p.maxYawRateDeg), -p.maxYawRateDeg, p.maxYawRateDeg);
+        out.keepAwakeThrottle   = 0.20f;
+        out.applyHandbrake      = false;
+        out.nextTurnSign        = 0;
+        out.nextTransitPivoting = false;
+        return out;
+    }
+
+    if (in.mode == DirectorDriveMode::CombatEvadeReverse) {
+        // Req C: ALWAYS keep front glacis facing threat while reversing smoothly (-240 cm/s) — NEVER spin 180!
+        const float threatErr   = WrapDeg(in.desiredYawDeg - in.hullYawDeg);
+        out.yawErrDeg           = threatErr;
+        out.stationaryHold      = false;
+        out.vTargetCms          = -240.0f;
+        const float rawOmega    = (std::fabs(threatErr) > 3.5f)
+            ? (threatErr * 0.95f - in.curYawRateDeg * 0.28f) : (-in.curYawRateDeg * 0.30f);
+        out.omegaTargetDeg      = ClampF(rawOmega, -p.maxYawRateDeg, p.maxYawRateDeg);
+        out.keepAwakeThrottle   = 0.20f;
+        out.applyHandbrake      = false;
+        out.nextTurnSign        = 0;
+        out.nextTransitPivoting = false;
+        return out;
+    }
+
+    if (in.mode == DirectorDriveMode::Pivot) {
+        float pivotErr = WrapDeg(in.desiredYawDeg - in.hullYawDeg);
+        const float absErr = std::fabs(pivotErr);
+        if (absErr > 125.0f) {
+            if (out.nextTurnSign == 0) out.nextTurnSign = (pivotErr >= 0.0f) ? 1 : -1;
+            pivotErr = static_cast<float>(out.nextTurnSign) * absErr;
+        } else if (absErr < 30.0f) {
+            out.nextTurnSign = 0;
+        }
+        out.yawErrDeg           = pivotErr;
+        out.stationaryHold      = false;
+        out.vTargetCms          = 0.0f;
+        const float rawOmega    = (absErr > 1.5f) ? (pivotErr * 1.05f - in.curYawRateDeg * 0.28f) : 0.0f;
+        out.omegaTargetDeg      = ClampF(rawOmega, -p.maxYawRateDeg, p.maxYawRateDeg);
+        out.keepAwakeThrottle   = 0.20f;
+        out.applyHandbrake      = false;
+        out.nextTransitPivoting = false;
+        return out;
+    }
+
+    // Transit Mode (Round 3):
+    //   - ZERO continuous side-whisker (cR-cL)*42 deg jitter! Drive dead-straight along locked Recast route
+    //     whenever center lane is clear (cC >= 0.55); ONLY push smoothly when center is genuinely blocked (cC < 0.55).
+    //   - Turn-then-drive hysteresis: enter neutral pivot at |yawErr| > 42 deg, finish down to <= 12 deg before rolling.
+    //   - +-4.5 deg cruise heading deadband with active yaw-rate damping -> rock-solid straight tracking!
+    const float cL = ClampF(in.whiskerLeftClr,   0.0f, 1.0f);
+    const float cC = ClampF(in.whiskerCenterClr, 0.0f, 1.0f);
+    const float cR = ClampF(in.whiskerRightClr,  0.0f, 1.0f);
+
+    float rawWhiskerBias = 0.0f;
+    if (cC < 0.55f) {
+        const float blockedFrac = (0.55f - cC) / 0.55f;
+        const float pushSign = (std::fabs(cR - cL) >= 0.08f) ? ((cR > cL) ? 1.0f : -1.0f) : in.escapeSign;
+        rawWhiskerBias = ClampF(pushSign * (18.0f + blockedFrac * 26.0f), -44.0f, 44.0f);
+    }
+    const float wAlpha = (cC < 0.55f) ? ClampF(safeDt * 4.0f, 0.08f, 0.35f) : ClampF(safeDt * 6.0f, 0.12f, 0.45f);
+    out.nextWhiskerBiasDeg = in.filtWhiskerBiasDeg + (rawWhiskerBias - in.filtWhiskerBiasDeg) * wAlpha;
+    if (cC >= 0.60f && std::fabs(out.nextWhiskerBiasDeg) < 0.35f) {
+        out.nextWhiskerBiasDeg = 0.0f;
+    }
+
+    const float effDesiredYaw = WrapDeg(in.desiredYawDeg + out.nextWhiskerBiasDeg);
+    float yawErr = WrapDeg(effDesiredYaw - in.hullYawDeg);
+    const float absErr = std::fabs(yawErr);
+    if (absErr > 115.0f) {
+        if (out.nextTurnSign == 0) out.nextTurnSign = (yawErr >= 0.0f) ? 1 : -1;
+        yawErr = static_cast<float>(out.nextTurnSign) * absErr;
+    } else if (absErr < 35.0f) {
+        out.nextTurnSign = 0;
+    }
+    out.yawErrDeg = yawErr;
+
+    bool pivoting = in.transitPivoting;
+    if (!pivoting && absErr > 42.0f) {
+        pivoting = true;
+    } else if (pivoting && absErr <= 12.0f) {
+        pivoting = false;
+    }
+    out.nextTransitPivoting = pivoting;
+
+    if (pivoting) {
+        const float rawOmega = (absErr > 1.5f) ? (yawErr * 1.05f - in.curYawRateDeg * 0.28f) : 0.0f;
+        out.omegaTargetDeg   = ClampF(rawOmega, -p.maxYawRateDeg, p.maxYawRateDeg);
+        out.vTargetCms       = 0.0f; // Complete turn cleanly first before rolling forward!
+    } else {
+        // Cruise deadband +-4.5 deg: eliminates micro-hunting / fishtailing on straight roads!
+        float rawOmega = -in.curYawRateDeg * 0.35f;
+        if (absErr > 4.5f) {
+            const float effErr = (yawErr > 0.0f) ? (yawErr - 4.5f) : (yawErr + 4.5f);
+            rawOmega = effErr * 0.85f - in.curYawRateDeg * 0.32f;
+        }
+        out.omegaTargetDeg = ClampF(rawOmega, -p.maxYawRateDeg, p.maxYawRateDeg);
+
+        const float cosScale     = std::max(0.0f, std::cos(absErr * kDegRad));
+        const float arriveScale  = (in.distToGoalCm > 0.0f && in.distToGoalCm < 2400.0f)
+            ? ClampF(in.distToGoalCm / 2400.0f, 0.25f, 1.0f) : 1.0f;
+        const float whiskerScale = (cC < 0.55f) ? ClampF(cC / 0.55f, 0.30f, 1.0f) : 1.0f;
+        out.vTargetCms = p.maxSpeedCms * cosScale * arriveScale * whiskerScale;
+    }
+
+    out.stationaryHold    = false;
+    out.keepAwakeThrottle = 0.20f;
+    out.applyHandbrake    = false;
+    return out;
+}
+
+DirectorPhysicsResult ComputeDirectorPhysicsStep(const DirectorDriveOutput& cmd,
+                                                 const FQuat& hullQuat,
+                                                 const FVector& curLinVel,
+                                                 const FVector& curAngVelRad,
+                                                 TankWeightClass cls,
+                                                 float dt,
+                                                 float prevCmdAngVelZRad,
+                                                 float prevPivotCompRad) {
+    DirectorPhysicsResult res{};
+    if (!cmd.applyPhysics) return res;
+    res.applyPhysics = true;
+
+    const DirectorDriveParams p = GetDirectorDriveParams(cls);
+    const float safeDt = ClampF(dt, 0.001f, 0.15f);
+
+    // Local ground-slope horizontal forward & right basis vectors
+    const FVector hullFwd = QuatRotate(hullQuat, { 1.0f, 0.0f, 0.0f });
+    const float fwdLenXY  = std::hypot(hullFwd.X, hullFwd.Y);
+    const float fx = (fwdLenXY > 1e-4f) ? (hullFwd.X / fwdLenXY) : 1.0f;
+    const float fy = (fwdLenXY > 1e-4f) ? (hullFwd.Y / fwdLenXY) : 0.0f;
+    const float rx = -fy;
+    const float ry =  fx;
+
+    // Decompose current horizontal velocity into forward & lateral components
+    const float curFwd = curLinVel.X * fx + curLinVel.Y * fy;
+    const float curLat = curLinVel.X * rx + curLinVel.Y * ry;
+
+    // Target horizontal speed scaled by cos(slopePitch) = fwdLenXY along local ground-slope tangent.
+    // Anti-berm-climb guard: NEVER push forward at full power up a >20 deg hedgerow berm (hullFwd.Z > 0.34)
+    // or while launching airborne (curLinVel.Z > 110 cm/s)!
+    float effTargetCms = cmd.vTargetCms;
+    if (effTargetCms > 0.0f && (hullFwd.Z > 0.34f || curLinVel.Z > 110.0f)) {
+        effTargetCms = 0.0f;
+    }
+    const float slopeHorizTarget = effTargetCms * ClampF(fwdLenXY, 0.70f, 1.0f);
+    const bool braking = (std::fabs(slopeHorizTarget) < std::fabs(curFwd)) ||
+                         ((slopeHorizTarget * curFwd) < 0.0f);
+    const float maxDv  = (braking ? p.brakeCms2 : p.accelCms2) * safeDt;
+    const float newFwd = curFwd + ClampF(slopeHorizTarget - curFwd, -maxDv, maxDv);
+
+    // Track lateral grip damping (eliminates sideways skating while turning)
+    const float latDamp = std::exp(-6.5f * safeDt);
+    const float newLat  = cmd.stationaryHold ? (curLat * std::exp(-12.0f * safeDt)) : (curLat * latDamp);
+
+    res.newLinVel.X = fx * newFwd + rx * newLat;
+    res.newLinVel.Y = fy * newFwd + ry * newLat;
+    // STRICTLY PRESERVE PhysX native vz (gravity & terrain contact!)
+    res.newLinVel.Z = curLinVel.Z;
+
+    // STRICTLY PRESERVE PhysX native roll/pitch angular velocities (wx, wy)!
+    // Ramp internal commanded wz independently of PhysX static-tire damping so neutral-pivot
+    // is NEVER starved at ~0.04 rad/s when stationary wheels kill curAngVelRad.Z each substep!
+    const float targetWz = cmd.stationaryHold ? 0.0f : (cmd.omegaTargetDeg * kDegRad);
+    const bool  stoppingW = cmd.stationaryHold ||
+                            (std::fabs(targetWz) < std::fabs(prevCmdAngVelZRad)) ||
+                            ((targetWz * prevCmdAngVelZRad) < 0.0f);
+    const float maxDw = (stoppingW ? (p.yawAccelRad2 * 2.4f) : (p.yawAccelRad2 * 1.5f)) * safeDt;
+    const float cmdWz = prevCmdAngVelZRad + ClampF(targetWz - prevCmdAngVelZRad, -maxDw, maxDw);
+    res.nextCmdAngVelZRad = cmdWz;
+
+    res.newAngVelRad.X = curAngVelRad.X;
+    res.newAngVelRad.Y = curAngVelRad.Y;
+
+    if (cmd.stationaryHold) {
+        // Stationary firing Hold: lock horizontal drift & yaw jitter dead-zero while preserving PhysX vz/wx/wy!
+        if (std::hypot(res.newLinVel.X, res.newLinVel.Y) < 8.0f) {
+            res.newLinVel.X = 0.0f;
+            res.newLinVel.Y = 0.0f;
+        }
+        res.nextCmdAngVelZRad      = 0.0f;
+        res.nextPivotCompRad       = 0.0f;
+        res.needKinematicYawAssist = false;
+        res.kinematicYawStepDeg    = 0.0f;
+        res.newAngVelRad.Z         = 0.0f;
+        return res;
+    }
+
+    if (std::fabs(targetWz) < 0.015f) {
+        // Settled heading: drop friction bias immediately & damp wz cleanly to 0
+        res.nextPivotCompRad       = 0.0f;
+        res.needKinematicYawAssist = false;
+        res.kinematicYawStepDeg    = 0.0f;
+        const float dampDw = p.yawAccelRad2 * 2.4f * safeDt;
+        res.newAngVelRad.Z = curAngVelRad.Z + ClampF(0.0f - curAngVelRad.Z, -dampDw, dampDw);
+        return res;
+    }
+
+    const float maxYawRad = p.maxYawRateDeg * kDegRad;
+
+    // Round 3: Strictly restrict static-friction integral compensation to neutral in-place pivots (|vTarget| < 20 cm/s)!
+    // During rolling cruise, command smooth cmdWz directly with ZERO integral overshoot/fishtailing!
+    const bool isNeutralPivot = (std::fabs(cmd.vTargetCms) < 20.0f);
+    if (!isNeutralPivot) {
+        res.nextPivotCompRad       = 0.0f;
+        res.needKinematicYawAssist = false;
+        res.kinematicYawStepDeg    = 0.0f;
+        res.newAngVelRad.Z         = ClampF(cmdWz, -maxYawRad, maxYawRad);
+        return res;
+    }
+
+    // Closed-loop PhysX static tire-friction compensation ONLY during stationary neutral-pivots (capped at 1.6x)
+    const float signW    = (cmdWz >= 0.0f) ? 1.0f : -1.0f;
+    const float alignedW = curAngVelRad.Z * signW;
+    const float deficit  = std::fabs(cmdWz) - alignedW;
+
+    float nextComp = ((prevCmdAngVelZRad * targetWz) < 0.0f) ? 0.0f : std::max(0.0f, prevPivotCompRad);
+    if (deficit > 0.015f) {
+        nextComp += deficit * ClampF(safeDt * 18.0f, 0.10f, 0.38f);
+    } else {
+        nextComp *= std::exp(-14.0f * safeDt);
+    }
+    const float maxComp = std::max(0.65f, maxYawRad * 1.1f);
+    nextComp = ClampF(nextComp, 0.0f, maxComp);
+    res.nextPivotCompRad = nextComp;
+
+    const float maxCmdWz = std::max(0.85f, maxYawRad * 1.6f);
+    res.newAngVelRad.Z   = ClampF(cmdWz + signW * nextComp, -maxCmdWz, maxCmdWz);
+
+    // Bulletproof fallback when PhysX 3.4 sticky-tire PGS constraints still pin a stationary tank
+    // below 45% of commanded yaw rate: emit a smooth, bounded incremental yaw step!
+    const bool isLowSpeedPivot = (std::fabs(curFwd) < 40.0f);
+    if (isLowSpeedPivot && std::fabs(cmdWz) >= 0.07f && nextComp >= 0.35f &&
+        alignedW < 0.45f * std::fabs(cmdWz)) {
+        const float missingDeg = (cmdWz - curAngVelRad.Z) * kRadDeg * safeDt;
+        const float maxStepDeg = std::max(0.50f, p.maxYawRateDeg * safeDt * 1.10f);
+        res.needKinematicYawAssist = true;
+        res.kinematicYawStepDeg    = ClampF(missingDeg, -maxStepDeg, maxStepDeg);
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Requirement C: Tank Front-Armor Threat Facing Kernels
+// ---------------------------------------------------------------------------
+PrimaryThreatResult ResolvePrimaryThreatYaw(const PrimaryThreatInput& in) {
+    PrimaryThreatResult out{};
+    auto yawTo = [&](const FVector& pt, float minDistSq) -> bool {
+        const float dx = pt.X - in.tankPos.X;
+        const float dy = pt.Y - in.tankPos.Y;
+        if (dx * dx + dy * dy < minDistSq) return false;
+        out.threatYawDeg = std::atan2(dy, dx) * kRadDeg;
+        out.valid        = true;
+        return true;
+    };
+
+    // 1. Enemy Tank (strictly skipped when TankIgnoreArmor == true!)
+    if (!in.tankIgnoreArmor && in.hasEnemyTank && yawTo(in.enemyTankPos, 2500.0f)) {
+        out.source = PrimaryThreatSource::EnemyTank;
+        return out;
+    }
+
+    // 2. Enemy AT Soldier / Recent Incoming Damage Bearing
+    //    Close AT ambush (<60m) takes direct bearing; otherwise recent incoming damage bearing or AT soldier!
+    if (in.hasEnemyAt && (!in.hasRecentDamage || Dist2D(in.tankPos, in.enemyAtPos) <= 6000.0f) &&
+        yawTo(in.enemyAtPos, 2500.0f)) {
+        out.source = PrimaryThreatSource::EnemyAntiTank;
+        return out;
+    }
+    if (in.hasRecentDamage && std::isfinite(in.recentDamageYawDeg)) {
+        out.valid        = true;
+        out.threatYawDeg = WrapDeg(in.recentDamageYawDeg);
+        out.source       = PrimaryThreatSource::IncomingDamage;
+        return out;
+    }
+    if (in.hasEnemyAt && yawTo(in.enemyAtPos, 2500.0f)) {
+        out.source = PrimaryThreatSource::EnemyAntiTank;
+        return out;
+    }
+
+    // 3. Active HE Target / InfantryFireRequest
+    if (in.hasActiveHe && yawTo(in.activeHePos, 40000.0f)) {
+        out.source = PrimaryThreatSource::ActiveHeTarget;
+        return out;
+    }
+    if (in.hasInfFireReq && yawTo(in.infFireReqPos, 40000.0f)) {
+        out.source = PrimaryThreatSource::InfantryFireReq;
+        return out;
+    }
+
+    // 4. Watch Axis (bb.watchPos / bb.objPos)
+    if (in.hasWatchPos) {
+        if (!yawTo(in.watchPos, 160000.0f)) {
+            out.valid        = true;
+            out.threatYawDeg = WrapDeg(in.watchYawDeg);
+        }
+        out.source = PrimaryThreatSource::WatchAxis;
+        return out;
+    }
+    if (in.hasObjPos && yawTo(in.objPos, 160000.0f)) {
+        out.source = PrimaryThreatSource::WatchAxis;
+        return out;
+    }
+    return out;
+}
+
+FrontArmorAlignResult EvaluateFrontArmorAlignment(const FrontArmorAlignInput& in) {
+    FrontArmorAlignResult out{};
+    out.goalYawDeg = in.hullYawDeg;
+
+    const float minNormZ = in.forcedCasemateAlign ? 0.65f : 0.72f;
+    if (in.groundNormZ < minNormZ) return out;
+
+    // Casemate / limited-yaw SPG alignment (points hull directly on target/watch bearing)
+    if (in.forcedCasemateAlign || in.isCasemateSpg) {
+        const bool  hasTgt = in.forcedCasemateAlign || in.threat.valid;
+        if (!hasTgt) return out;
+        const float tgtYaw = in.forcedCasemateAlign ? in.forcedCasemateYaw : in.threat.threatYawDeg;
+        const float err    = std::fabs(WrapDeg(in.hullYawDeg - tgtYaw));
+        out.frontAlignErrDeg = err;
+        out.goalYawDeg       = tgtYaw;
+        const float startThresh  = in.forcedCasemateAlign
+            ? ClampF(in.casemateYawLimDeg * 0.45f, 1.5f, 8.0f)
+            : ClampF(in.casemateYawLimDeg - 2.0f, 2.0f, 15.0f);
+        const float settleThresh = ClampF(in.casemateYawLimDeg * 0.40f, 1.2f, 7.0f);
+        out.wantPivot = in.currentlyAligning ? (err > settleThresh) : (err > startThresh);
+        return out;
+    }
+
+    if (!in.threat.valid) return out;
+
+    const float threatYaw = in.threat.threatYawDeg;
+    const float rawErr    = std::fabs(WrapDeg(in.hullYawDeg - threatYaw));
+    out.frontAlignErrDeg  = rawErr;
+
+    // Optional +-15 deg slight diamond angle vs enemy AP armor (always inside +-20 deg frontal arc!)
+    float desiredGoal = threatYaw;
+    if (in.threat.source == PrimaryThreatSource::EnemyTank) {
+        const float candPlus  = WrapDeg(threatYaw + 15.0f);
+        const float candMinus = WrapDeg(threatYaw - 15.0f);
+        desiredGoal = (std::fabs(WrapDeg(candPlus - in.hullYawDeg)) <= std::fabs(WrapDeg(candMinus - in.hullYawDeg)))
+            ? candPlus : candMinus;
+    }
+    if (in.currentlyAligning && std::fabs(WrapDeg(in.curAlignGoalYawDeg - threatYaw)) <= 16.0f) {
+        desiredGoal = in.curAlignGoalYawDeg;
+    }
+    out.goalYawDeg = desiredGoal;
+
+    const float goalErr = std::fabs(WrapDeg(in.hullYawDeg - desiredGoal));
+
+    // Round 3 Hull-Lock (Zero Wobble While Firing):
+    //   Once aligned at anchor/engage (or actively firing HE/AP), lock the hull rock-steady for 14s!
+    //   NEVER twist the hull during HE reloads or for infantry movement!
+    //   ONLY unlock if an Enemy Tank or real Incoming Damage bearing is > 55 deg off bow
+    //   (and never interrupt an immediately ready shot!).
+    const bool isMajorArmorThreat = (in.threat.source == PrimaryThreatSource::EnemyTank) ||
+                                    (in.threat.source == PrimaryThreatSource::IncomingDamage);
+
+    if (in.hullLocked || in.isFiringHe || in.isFiringAp) {
+        if (!isMajorArmorThreat) {
+            out.wantPivot  = false;
+            out.settledNow = !in.hullLocked;
+            return out;
+        }
+        if ((in.isFiringAp || in.isFiringHe) && !in.mainCannonInReload) {
+            out.wantPivot = false;
+            return out;
+        }
+        if (in.currentlyAligning) {
+            out.wantPivot  = (rawErr > 20.0f && goalErr > 6.0f);
+            out.settledNow = !out.wantPivot;
+        } else {
+            out.wantPivot = (rawErr > kHullUnlockArmorErrDeg);
+        }
+        return out;
+    }
+
+    // Initial one-time alignment on Anchor arrival (+-22 deg -> once settled, caller enters 14s HullLocked!)
+    if (in.currentlyAligning) {
+        out.wantPivot = (goalErr > 6.0f) && (rawErr > 20.0f || in.threat.source == PrimaryThreatSource::EnemyTank);
+        if (rawErr <= 20.0f && goalErr <= 6.0f) out.wantPivot = false;
+    } else {
+        out.wantPivot = (rawErr > 22.0f);
+    }
+    out.settledNow = !out.wantPivot;
+    return out;
 }
 
 } // namespace HLLTank

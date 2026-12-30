@@ -5,14 +5,21 @@ set "ROOT=%~dp0"
 set "SRC=%ROOT%HLL\Binaries\Win64\ue4ss\Mods\HLLBotFix\src"
 
 echo ============================================================
-echo [1/2] Building HLLBotFix native C++ core (main.dll)...
+echo [1/3] Building HLLBotFix native C++ core (main.dll)...
 echo ============================================================
 call "%SRC%\build.bat"
 if errorlevel 1 exit /b 1
 
 echo.
 echo ============================================================
-echo [2/2] Building Solo Control Panel (FieldPanel.cs)...
+echo [2/3] Building Steam/Epic offline launcher and shim...
+echo ============================================================
+call "%SRC%\build_launcher.bat"
+if errorlevel 1 exit /b 1
+
+echo.
+echo ============================================================
+echo [3/3] Building Solo Control Panel (FieldPanel.cs)...
 echo ============================================================
 set "CSC="
 for %%C in (
@@ -28,12 +35,12 @@ if not defined CSC (
 echo [INFO] Using C# compiler: %CSC%
 "%CSC%" /nologo /codepage:65001 /optimize+ /warn:4 /warnaserror /target:winexe ^
     /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll ^
-    /out:"%ROOT%HLLSoloConsole.exe" "%SRC%\FieldPanel.cs"
+    /out:"%ROOT%单机控制台.exe" "%SRC%\FieldPanel.cs"
 if errorlevel 1 (
     echo [ERROR] C# compilation failed.
     exit /b 1
 )
-echo [OK] Built "%ROOT%HLLSoloConsole.exe"
+echo [OK] Built "%ROOT%单机控制台.exe"
 echo.
-echo All components built successfully!
+echo All components (Steam + Epic universal) built successfully!
 exit /b 0

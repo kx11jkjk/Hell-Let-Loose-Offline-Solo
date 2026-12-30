@@ -69,10 +69,15 @@
 #include <unordered_map>
 #include <vector>
 #include "ai_engine.h"
+#include "binary_profile.h"
 #include "ai_perf.h"
 #include "bot_local_guard.h"
+#include "faction_override.h"
+#include "host_sync.h"
 #include "nav_recast.h"
+#include "settings_guard.h"
 #include "tank_engine.h"
+#include "armor_director.h"
 
 namespace {
 
@@ -94,6 +99,13 @@ constexpr uintptr_t kRva_AController_BeginInactive            = 0x005BC410;
 constexpr uintptr_t kRva_AShooterGameMode_FinishRestartPlayer = 0x00B346C0;
 constexpr uintptr_t kRva_AGameModeBase_FinishRestartPlayer    = 0x0256B330;
 constexpr uintptr_t kRva_AShooterGameMode_FinishMatch         = 0x00B33D00;
+constexpr uintptr_t kRva_AShooterGameMode_PreLogin            = 0x00B3B7E0;
+constexpr uintptr_t kRva_AGameModeBase_PreLogin               = 0x0257BFA0;
+constexpr uintptr_t kRva_FCrossplayAuth_Initialize            = 0x00998670;
+constexpr uintptr_t kRva_FCrossplayAuth_NotifyHandshakeBegin  = 0x00998730;
+constexpr uintptr_t kRva_FSteamAuth_Initialize                = 0x00601970;
+constexpr uintptr_t kRva_FSteamAuth_NotifyHandshakeBegin      = 0x00603490;
+constexpr uintptr_t kRva_HandlerComponent_Initialized         = 0x02217FC0;
 constexpr uintptr_t kRva_WeakObjectPtr_Get                    = 0x012D4130;
 constexpr uintptr_t kRva_AShooterPlayerController_StaticClass = 0x00F6C370;
 constexpr uintptr_t kRva_AShooterPlayerController_OnRep_Pawn  = 0x00C0CCA0;
@@ -172,6 +184,25 @@ constexpr uintptr_t kRva_SeatRole_AVeh                        = 0x00C26860;
 // VTable slot RVAs in .rdata
 constexpr uintptr_t kRva_VTable_AShooterBot                   = 0x033561B8;
 constexpr uintptr_t kRva_VSlot_AShooterBot_Destroyed          = 0x033566E8; // 0x033561B8 + 0x530
+// All 3 VTable slots pointing to AShooterCharacter::Destroyed (0x00BC96C0):
+//   AShooterBot (0x033566E8), AShooterCharacter (0x033B1990), and subclass (0x033C48D8).
+//   Hooking ALL 3 prevents a remote LAN/PvE client's human pawn destruction / redeploy from
+//   invoking vanilla 0x00BC97A6..0x00BC97FB (GetPlayerController(0)->ChangeState(NAME_Inactive))
+//   and freezing the Host on the map/spectator screen!
+constexpr uintptr_t kRva_VSlots_ShooterChar_Destroyed[]       = {
+    0x033566E8, 0x033B1990, 0x033C48D8,
+};
+// Client-side friendly bot 3D overhead indicator registration & cleanup (verified on Steam & Epic)
+constexpr uintptr_t kRva_HUDWidget_AddIndicator               = 0x00D4A590; // Epic 0x00D4A290
+constexpr uintptr_t kRva_Nameplate_Disable                    = 0x00C84710; // Epic 0x00C85390
+constexpr uint8_t   kSig_HUDWidgetAddIndicator[16] = {
+    0x40, 0x53, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC,
+    0x40, 0x48, 0x8B, 0x02, 0x48, 0x8B, 0xF2, 0x4C,
+};
+constexpr uint8_t   kSig_NameplateDisable[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6,
+    0x81, 0xB8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9,
+};
 constexpr uintptr_t kRva_VSlot_AShooterAI_BeginInactiveState  = 0x03355F70; // 0x03355820 + 0x750
 constexpr uintptr_t kRva_VSlot_UHLLMapComponent_BeginPlay     = 0x03381AA0; // 0x03381780 + 0x320
 constexpr uintptr_t kRva_VSlot_UHLLMapIcon_Player_Update      = 0x033E74A0; // 0x033E6FF8 + 0x4A8
@@ -205,6 +236,27 @@ constexpr uintptr_t kRva_VSlots_GameMode_FinishMatch[] = {
     0x033775B0, 0x03377F98, 0x03378980, 0x03379D00, 0x0337A6E8,
     0x0337B518, 0x03392B90, 0x03398148, 0x03545970, 0x03546360,
 };
+
+// All 10 GameMode VTable slots inheriting AShooterGameMode::PreLogin (+0x738 -> Steam 0x00B3B7E0 / Epic 0x00B3C2D0)
+constexpr uintptr_t kRva_VSlots_GameMode_PreLogin[] = {
+    0x03377368, 0x03377D50, 0x03378738, 0x03379AB8, 0x0337A4A0,
+    0x0337B2D0, 0x03392948, 0x03397F00, 0x03545728, 0x03546118,
+};
+constexpr uint8_t kSig_GMPreLogin[] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
+    0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC,
+};
+
+// Offline LAN/PvE PacketHandler Auth bypass VTable slots (Steam & Epic 16-byte verified)
+constexpr uintptr_t kRva_VSlot_CrossplayAuth_Init  = 0x033442C8; // FCrossplayAuthHandlerComponent::Initialize (+0x60)
+constexpr uintptr_t kRva_VSlot_CrossplayAuth_Begin = 0x033442D0; // FCrossplayAuthHandlerComponent::NotifyHandshakeBegin (+0x68)
+constexpr uintptr_t kRva_VSlot_SteamAuth_Init      = 0x032560C8; // FSteamAuthHandlerComponent::Initialize (+0x60)
+constexpr uintptr_t kRva_VSlot_SteamAuth_Begin     = 0x032560D0; // FSteamAuthHandlerComponent::NotifyHandshakeBegin (+0x68)
+constexpr uint8_t kSig_CrossplayAuthInit[]  = { 0x80, 0x79, 0x28, 0x00, 0x75, 0x10, 0x48, 0x83, 0x79, 0x08, 0x00, 0x75, 0x0E, 0x48, 0x8B, 0x01 };
+constexpr uint8_t kSig_CrossplayAuthBegin[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x79, 0x28, 0x00, 0x48, 0x8B, 0xD9, 0x74, 0x4E, 0x48 };
+constexpr uint8_t kSig_SteamAuthInit[]      = { 0x48, 0x8B, 0x41, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x09, 0x80, 0xB8, 0x90, 0x00, 0x00, 0x00, 0x00 };
+constexpr uint8_t kSig_SteamAuthBegin[]     = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x79, 0x41, 0x00, 0x48, 0x8B, 0xD9, 0x74, 0x48, 0x48 };
+constexpr uint8_t kSig_HandlerCompInit[]    = { 0xC6, 0x41, 0x1B, 0x01, 0x48, 0x8B, 0xD1, 0x48, 0x8B, 0x49, 0x08, 0xE9, 0x20, 0xF1, 0xFF, 0xFF };
 
 // All 4 GameState VTable slots inheriting AShooterGameState::Tick (+0x450)
 constexpr uintptr_t kRva_VSlots_GameState_Tick[] = {
@@ -562,6 +614,50 @@ constexpr uintptr_t kRva_AShooterChar_OnDeath_Dismember  = 0x00BD912E;
 constexpr uintptr_t kRva_DismemberComp_OnDeath           = 0x00B94BC0;
 constexpr uintptr_t kRva_DismemberComp_CooldownGate      = 0x00B94D25;
 constexpr uintptr_t kRva_DismemberComp_ApplyRadial_Data  = 0x00B9467E;
+constexpr uintptr_t kRva_UHLLGoreComp_OnRegister         = 0x00B956A0;
+constexpr uintptr_t kRva_VSlot_UHLLGoreComp_OnRegister   = 0x033A9578; // UHLLGoreComponent::OnRegister (+0x2B8)
+constexpr uint8_t kSig_GoreCompOnRegister[] = {
+    0x40, 0x55, 0x41, 0x54, 0x48, 0x8D, 0x6C, 0x24,
+    0xB1, 0x48, 0x81, 0xEC, 0xB8, 0x00, 0x00, 0x00,
+};
+// UHLLGoreComponent::SetBloodTrailState(EBloodTrailState) (Steam 0x00B95A30 / Epic 0x00B966B0):
+// Dispatches Bleeding (1 -> UpdateTrail_Bleeding), Dismemberment (2), and BloodPool (3 -> 0xB97630),
+// all of which dereference [this+0xB0]->+0x40 unchecked (client-join 0x00000040 AV on AShooterBot!).
+constexpr uintptr_t kRva_UHLLGoreComp_SetBloodTrailState = 0x00B95A30;
+constexpr uint8_t kSig_GoreCompSetBloodTrailState[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x48, 0x83, 0xEC, 0x20,
+    0x0F, 0xB6, 0x81, 0x78, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xD9,
+};
+// AHLLMapData_Player::SetUsePlayerMapReplicator NetMode check (Steam 0x00A96BE6 / Epic 0x00A96BF6):
+// Vanilla checks `cmp eax, 1; jne +0x83` (NM_DedicatedServer only), skipping NM_ListenServer (2) so
+// remote LAN/PvE clients receive ZERO infantry map icons! Patching to `nop; test al, 3; jpe +0x83`
+// enables PlayerMapReplicator on BOTH NM_DedicatedServer (1) & NM_ListenServer (2) while skipping
+// NM_Standalone (0) & NM_Client (3).
+constexpr uintptr_t kRva_MapDataPlayer_SetUseMapRep_NetMode = 0x00A96BE6;
+constexpr uint8_t kSig_MapDataPlayer_SetUseMapRep_NetMode[] = {
+    0x83, 0xF8, 0x01, 0x0F, 0x85, 0x83, 0x00, 0x00,
+    0x00, 0x48, 0x8B, 0x8B, 0x50, 0x02, 0x00, 0x00,
+};
+// AShooterGameMode::CheckPlayerGlobalBanStatus(APlayerController*) (Steam 0x00B30050 / Epic 0x00B30B40):
+// On Epic ListenServer, when a Steam Client joins directly over LAN/CloudHub with a FUniqueNetIdSteam,
+// CheckPlayerGlobalBanStatus calls FUserManagerEOS::QueryUserInfo which blind-casts it to FUniqueNetIdEOS
+// and crashes reading [rdi+0x30] (0xe3030040). Patching entry to `ret` (0xC3) skips the online ban query
+// cleanly on both Steam & Epic ListenServers (never invoked on NM_Client).
+constexpr uintptr_t kRva_AShooterGM_CheckGlobalBanStatus = 0x00B30050;
+constexpr uint8_t kSig_GMCheckGlobalBanStatus[] = {
+    0x48, 0x85, 0xD2, 0x0F, 0x84, 0xD1, 0x02, 0x00,
+    0x00, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x48,
+    0x83, 0xBA, 0x28, 0x02, 0x00, 0x00, 0x00, 0x48,
+};
+// AShooterGameState::SetAllowedCheatRoles(const TArray<ECheatRoles>&) (Steam 0x00B58B50 / Epic 0x00B597D0):
+// Safely populates replicated TArray<uint8> AllowedCheatRoles (+0x3C0) using UE4's native allocator
+// to replicate HostSync config payload (64 valid 2-bit symbols in 0..3) to all remote clients.
+constexpr uintptr_t kRva_AShooterGS_SetAllowedCheatRoles = 0x00B58B50;
+constexpr uint8_t kSig_GSSetAllowedCheatRoles[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x56, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8D, 0x99, 0xC0, 0x03, 0x00,
+    0x00, 0x48, 0x8B, 0xF2, 0x83, 0x7B, 0x0C, 0x00,
+};
 constexpr uintptr_t kRva_UGameplayStatics_SetGlobalTimeDilation = 0x02580F00;
 constexpr uintptr_t kRva_UWorld_GetWorldSettings                = 0x029A1E40;
 constexpr uintptr_t kRva_AGameState_HasMatchEnded               = 0x02574090;
@@ -1076,6 +1172,281 @@ constexpr uint8_t kSig_StrafingRunFireBullet[] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x78, 0x18, 0x55, 0x48, 0x8D, 0xA8, 0x28,
 };
 
+// Reqs 3, 4b, 5: PlayerTankGod (Tank+Recon), AllowBombTankDestroyGR (Garrison TakeDamage), TankAmmo (Cannon Fire/Reload)
+constexpr uintptr_t kRva_ABaseTank_StaticClass             = 0x00E98AD0;
+constexpr uintptr_t kRva_ABaseReconVehicle_StaticClass     = 0x00E986E0;
+constexpr uintptr_t kRva_AGarrison_StaticClass             = 0x00EB3050;
+constexpr uintptr_t kRva_AHLLHowitzerShell_StaticClass     = 0x00EDB980;
+constexpr uintptr_t kRva_ASpgProjectile_StaticClass        = 0x00F4BE20;
+constexpr uintptr_t kRva_ArmourWeapProj_StaticClass        = 0x00EC2300;
+constexpr uintptr_t kRva_ArmourWeapMountedHow_StaticClass  = 0x00EC1DE0;
+constexpr uintptr_t kRva_UShooterDamageType_StaticClass    = 0x00F58FA0;
+
+constexpr uintptr_t kRva_ABaseWheeledVehicle_TakeDamage    = 0x00DEF7C0;
+constexpr uintptr_t kRva_VSlots_WheeledVehicle_TakeDamage[] = {
+    0x03423218, 0x03423C10, 0x03424708, 0x03426240, 0x03428B30,
+};
+
+constexpr uintptr_t kRva_AHLLDynamicSpawn_TakeDamage       = 0x00A0F320;
+constexpr uintptr_t kRva_VSlots_DynamicSpawn_TakeDamage[]  = {
+    0x0335D588, 0x0335E998, 0x0335F3D8, 0x03361298, 0x03361AB0, 0x033627C0, 0x033A45E8,
+};
+
+constexpr uintptr_t kRva_ArmourWeapProj_FireWeapon         = 0x00DDF690;
+constexpr uintptr_t kRva_VSlot_ArmourWeapProj_FireWeapon   = 0x03421D50; // VT 0x03421700 + 0x650
+constexpr uintptr_t kRva_ArmourWeapMountedHow_FireWeapon   = 0x00DDDF20;
+constexpr uintptr_t kRva_VSlot_ArmourWeapMountedHow_Fire   = 0x03420F98; // VT 0x03420948 + 0x650
+constexpr uintptr_t kRva_AmmoMgr_FinishLoad                = 0x00DDA8C0;
+constexpr uintptr_t kRva_ArmourWeap_OnLoadDone             = 0x00DD72E0;
+
+constexpr uint8_t kSig_ABaseTankStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x1F, 0x15, 0x63,
+};
+constexpr uint8_t kSig_ABaseReconStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xF7, 0x17, 0x63,
+};
+constexpr uint8_t kSig_AGarrisonStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xBF, 0x8E, 0x61,
+};
+constexpr uint8_t kSig_AHowitzerShellStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0x36, 0x5F,
+};
+constexpr uint8_t kSig_ASpgProjStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xD7, 0xD9, 0x58,
+};
+constexpr uint8_t kSig_ArmourWeapProjStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0xB1, 0x60,
+};
+constexpr uint8_t kSig_ArmourWeapMountedHowStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x8F, 0xB5, 0x60,
+};
+constexpr uint8_t kSig_UShooterDmgTypeStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0x18, 0x58,
+};
+constexpr uint8_t kSig_WheeledVehTakeDamage[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0xF3,
+};
+constexpr uint8_t kSig_DynSpawnTakeDamage[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0xF3,
+};
+constexpr uint8_t kSig_ArmourWeapProjFire[] = {
+    0x40, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xB4, 0x24, 0x90, 0x00, 0x00,
+};
+constexpr uint8_t kSig_ArmourWeapMountedHowFire[] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55,
+};
+constexpr uint8_t kSig_AmmoMgrFinishLoad[] = {
+    0x0F, 0xB6, 0x41, 0x1A, 0x4C, 0x8B, 0xC1, 0xA8, 0x01, 0x74, 0x49, 0x44, 0x0F, 0xB6, 0x51, 0x18,
+};
+constexpr uint8_t kSig_ArmourWeapOnLoadDone[] = {
+    0x48, 0x8B, 0xC4, 0x56, 0x41, 0x56, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58,
+};
+
+// Phase 2 Reqs 2, 3, 5: FreeTeamSwitch, InstantFreeBuild, FreeSatchelPlace
+constexpr uintptr_t kRva_SPC_ServerSetTeam                 = 0x00C0FF60;
+constexpr uintptr_t kRva_VSlot_SPC_ServerSetTeam           = 0x033B6C50; // VT 0x033B5A78 + 0x11D8
+constexpr uintptr_t kRva_AShooterPS_SetTeam                = 0x00B6CD30;
+
+constexpr uintptr_t kRva_UHLLUpgradeData_StaticClass       = 0x00F16540;
+constexpr uintptr_t kRva_AShooterWeapon_Hammer_StaticClass = 0x00F7F880;
+// Native Practice-Range / Admin Observer Free-Camera (AShooterPlayerController::ToggleAdminCam)
+constexpr uintptr_t kRva_SPC_ToggleAdminCam                    = 0x00C15E20; // Epic 0x00C16AA0
+constexpr uintptr_t kRva_SPC_CanPlayerUseAdminCamera           = 0x00C091D0; // Epic 0x00C09E50
+constexpr uintptr_t kRva_SPC_IsDeploymentScreenVisible         = 0x00C09F50; // Epic 0x00C0ABD0
+constexpr uintptr_t kRva_SPC_OnRep_AdminCamera                 = 0x00C0C6F0; // Epic 0x00C0D370
+constexpr uintptr_t kRva_HUD_HideDeploymentScreen              = 0x00D87EE0; // Epic 0x00D87580
+constexpr uintptr_t kRva_HUD_ShowDeploymentScreen              = 0x00D8AD10; // Epic 0x00D8A3B0
+// FHLLRconLog::LogAdminCamera(PlayerState*, bool bEntered) (Steam 0x00B08090 / Epic 0x00B080A0):
+// Called by LeaveAdminCamera (0x00C0A370, triggered on UnPossess/LeaveServer/Quit/Death) and
+// Server_AdminCamera_Implementation (0x00C086C0, triggered by remote LAN clients). On ListenServer,
+// the DedicatedServer-only RconLog singleton (0x044B7EA8) is NULL, so LogAdminCamera passes RCX=NULL
+// to EnterCriticalSection and crashes (AV writing 0x00000008). Patching entry to `ret` (0xC3) eliminates
+// all OBS exit/death/client-toggle crashes cleanly on both Steam & Epic.
+constexpr uintptr_t kRva_RconLog_LogAdminCam                   = 0x00B08090; // Epic 0x00B080A0
+constexpr uint8_t   kSig_RconLogAdminCam[16] = {
+    0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54,
+    0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55
+};
+constexpr uint8_t   kSig_SPCToggleAdminCam[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+    0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57
+};
+
+// Instant Vehicle Repair (Blowtorch AShooterWeapon_Repair + Repair Station AHLLRepairStation + native RepairComponent)
+constexpr uintptr_t kRva_ArmourHealth_RepairComponent          = 0x00DBB580; // Epic 0x00DBAC10
+constexpr uintptr_t kRva_UHLLArmourHealthComponent_StaticClass = 0x00EBCA70; // Epic 0x00EBBFB0
+constexpr uintptr_t kRva_AHLLRepairStation_StaticClass         = 0x00EF7950; // Epic 0x00EF6E90
+constexpr uintptr_t kRva_AShooterWeapon_Repair_StaticClass     = 0x00F82CF0; // Epic 0x00F820A0
+constexpr uint8_t   kSig_ArmourHealthRepairComponent[16] = {
+    0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41,
+    0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48
+};
+constexpr uintptr_t kRva_VSlot_DispenserBase_BeginPlay     = 0x0342F328; // VT 0x0342F000 + 0x328 (Mines/Crates/Base)
+constexpr uintptr_t kRva_VTable_DispenserNode              = 0x03431A08;
+
+constexpr uintptr_t kRva_Dispenser_UpdatePlacement         = 0x00E1A360;
+constexpr uintptr_t kRva_Dispenser_ApplyPlacement          = 0x00E19EA0;
+constexpr uintptr_t kRva_DispenserSlot638_DynSpawn         = 0x00E1DAC0;
+constexpr uintptr_t kRva_DispenserSlot638_StructBase       = 0x00E23170;
+constexpr uintptr_t kRva_DispenserSlot638_Node             = 0x00E1FE10;
+constexpr uintptr_t kRva_DispenserSlot638_Sub6             = 0x00E21050;
+constexpr uintptr_t kRva_DispenserSlot638_SupplyOnly       = 0x00E23230;
+
+constexpr uintptr_t kRva_VSlots_Dispenser638_DynSpawn[]    = { 0x03430240, 0x03431268, 0x03431998, 0x03432818 };
+constexpr uintptr_t kRva_VSlots_Dispenser638_StructBase[]  = { 0x03430900, 0x03434488, 0x034B99F8 };
+constexpr uintptr_t kRva_VSlot_Dispenser638_Node           = 0x03432040;
+constexpr uintptr_t kRva_VSlot_Dispenser638_Sub6           = 0x03432EC0;
+constexpr uintptr_t kRva_VSlot_Dispenser638_SupplyOnly     = 0x03433DF0;
+
+constexpr uintptr_t kRva_VSlot_TimedSatchel_Slot630        = 0x03433648; // VT 0x03433018 + 0x630
+constexpr uintptr_t kRva_VSlot_TimedSatchel_Slot638        = 0x03433650; // VT 0x03433018 + 0x638
+constexpr uintptr_t kRva_MID_SetScalarParam                = 0x0267F430;
+constexpr uintptr_t kRva_Name_GhostValidLoc                = 0x044C6C30;
+constexpr uintptr_t kRva_Name_GhostCanPlace                = 0x044C6C38;
+constexpr uintptr_t kRva_Name_GhostIsAttached              = 0x044C6C40;
+
+constexpr uint8_t kSig_SPCServerSetTeam[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x99, 0x28, 0x02, 0x00,
+};
+constexpr uint8_t kSig_PSSetTeam[] = {
+    0x48, 0x89, 0x6C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0xF0, 0x00, 0x00, 0x00,
+};
+constexpr uint8_t kSig_UHLLUpgradeDataStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xF7, 0xD3, 0x5B,
+};
+constexpr uint8_t kSig_HammerWeaponStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDF, 0xE1, 0x55,
+};
+constexpr uint8_t kSig_DispenserUpdatePlacement[] = {
+    0x40, 0x55, 0x53, 0x56, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x90, 0xFC, 0xFF, 0xFF,
+};
+constexpr uint8_t kSig_DispenserApplyPlacement[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+};
+constexpr uint8_t kSig_Dispenser638DynSpawn[] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x89, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B,
+};
+constexpr uint8_t kSig_Dispenser638StructBase[] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0xB2, 0x00, 0x00, 0x00, 0x48, 0x8B,
+};
+constexpr uint8_t kSig_Dispenser638Node[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48,
+};
+constexpr uint8_t kSig_Dispenser638Sub6[] = {
+    0x40, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x89, 0x5C, 0x24, 0x50, 0x48, 0x8B, 0xF1, 0x48, 0x89,
+};
+constexpr uint8_t kSig_Dispenser638SupplyOnly[] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x4C, 0x89, 0x74, 0x24, 0x68, 0x48, 0x8B, 0xD9, 0x4C, 0x8B,
+};
+constexpr uint8_t kSig_MidSetScalarParam[] = {
+    0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0x54, 0x24, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x20, 0xC6, 0x44,
+};
+
+// Native HLL Water Volume & Ground Trace RVAs (verified on BOTH Steam & Epic binaries)
+//   - AHLLWaterVolume::WaterVolume (+0x270 = UBoxComponent*, BoxExtent at +0x410),
+//     SurfacePlane (+0x280 = UStaticMeshComponent*, world Z at +0x1D8),
+//     APhysicsVolume::bWaterVolume (+0x264 bit 0), BrushComponent (+0x238),
+//     USceneComponent::Bounds (+0x100 Origin, +0x10C BoxExtent), ComponentToWorld (+0x1C0).
+constexpr uintptr_t kRva_AHLLWaterVolume_ContainsPoint         = 0x00A17F60;
+constexpr uintptr_t kRva_AHLLWaterVolume_FindWaterVolume       = 0x00A18360;
+constexpr uintptr_t kRva_AHLLWaterVolume_GetWaterDepth         = 0x00A185E0;
+constexpr uintptr_t kRva_AHLLWaterVolume_GetWaterPlaneHeightWS = 0x00A18650;
+constexpr uintptr_t kRva_AHLLWaterVolume_StaticClass           = 0x00F1F9A0;
+constexpr uintptr_t kRva_APhysicsVolume_StaticClass            = 0x02ACE410;
+constexpr uintptr_t kRva_UWorld_LineTraceSingleByChannel       = 0x024096B0;
+constexpr uintptr_t kRva_CollisionDefaultRespParam             = 0x0472C160;
+
+constexpr uint8_t kSig_WaterContainsPoint[] = {
+    0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x89, 0x70, 0x02, 0x00, 0x00, 0x4C, 0x8D, 0x4C, 0x24, 0x20,
+};
+constexpr uint8_t kSig_WaterFindVolume[] = {
+    0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, 0x48, 0x8B,
+};
+constexpr uint8_t kSig_WaterGetDepth[] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x81, 0x80, 0x02, 0x00, 0x00, 0x0F, 0x28, 0xE1, 0x0F, 0x10,
+};
+constexpr uint8_t kSig_WaterGetPlaneHeightWS[] = {
+    0x48, 0x8B, 0x81, 0x80, 0x02, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x80, 0xD8, 0x01, 0x00, 0x00, 0xC3,
+};
+constexpr uint8_t kSig_WaterVolumeStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x87, 0x4D, 0x5B,
+};
+constexpr uint8_t kSig_PhysicsVolumeStaticClass[] = {
+    0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0xEF, 0xC8,
+};
+constexpr uint8_t kSig_WorldLineTraceSingle[] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x56, 0x57, 0x41, 0x56, 0x48,
+};
+
+// ---------------------------------------------------------------------------
+// Offline Engagement Bypass (Epic + Offline Steam: zero "Network Error" on Press Any Button, and
+// zero splash hang even when 100% offline / Team17 DirectoryService unreachable!)
+//   - UDirectoryServiceSetupSubsystem::OnBackendDataRetrieved (Steam 0x00A62290 / Epic 0x00A622A0):
+//     NOP `je +0x2F` when bSuccess==false so offline/blocked boot still broadcasts setup-complete & inits EOS!
+//   - FClientUserEngagementSubsystemDesktop::CustomTick DirectoryService check (Steam 0x00D97971 / Epic 0x00D97011)
+//   - FClientUserEngagementSubsystemDesktop::HandlePreClientTravelModify T17 guard (Steam 0x00D98681 / Epic 0x00D97D21):
+//     NOP the two `jle` early-returns when GlobalPlayerID/PlatformID are empty so HandlePreClientTravelModify
+//     ALWAYS reaches UEosUserSubsystem::GetLoggedInEosId() and appends `?EosId=<PUID>` to ListenServer travel URLs
+//     (fixes Epic fatal assert "Couldn't spawn player: EosId is empty" in AShooterGameMode::InitNewPlayer!).
+//   - FClientUserEngagementSubsystemDesktop::SetupXplay (Steam 0x00D99E50 / Epic 0x00D994E0)
+//   - FClientUserEngagementSubsystemDesktop::OnXplaySetupFailed (Steam 0x00D995D0 / Epic 0x00D98C80)
+// Full Loadout Deploy + All Cosmetics Unlock (Uniforms, Helmets, Heads, Skins, DLCs):
+//   - Patch ONLY the 7 exact CALL UHLLFunctionLibrary::IsRunningPlaytest sites inside CosmeticManager &
+//     FLoadout (`E8 rel32` -> `B8 01 00 00 00` = `mov eax, 1`), leaving execIsRunningPlaytest (Blueprints),
+//     UHLLPlayerAchievements, and UHLLOnlinePlayerStats untouched so startup/splash/EOS boot never alters!
+// ---------------------------------------------------------------------------
+constexpr uintptr_t kRva_Call_CosmCheckDLC_IsPlaytest        = 0x009FADFD;
+constexpr uintptr_t kRva_Call_CosmQueryVis1_IsPlaytest       = 0x009FB3F8;
+constexpr uintptr_t kRva_Call_CosmQueryVis2_IsPlaytest       = 0x009FB50D;
+constexpr uintptr_t kRva_Call_CosmMetRoleLvl_IsPlaytest      = 0x009FB73A;
+constexpr uintptr_t kRva_Call_LoadoutCanUse_IsPlaytest       = 0x00BA71C0;
+constexpr uintptr_t kRva_Call_LoadoutMetPlrLvl_IsPlaytest    = 0x00BA7C21;
+constexpr uintptr_t kRva_Call_LoadoutMetRoleLvl_IsPlaytest   = 0x00BA7E56;
+constexpr uintptr_t kRva_UDirSvcSetup_OnBackendRetrieved     = 0x00A62290;
+constexpr uintptr_t kRva_ClientEngage_CustomTick_DirChk      = 0x00D97971;
+constexpr uintptr_t kRva_ClientEngage_PreTravel_T17Guard     = 0x00D98681;
+constexpr uintptr_t kRva_ClientEngage_OnXplaySetupFailed     = 0x00D995D0;
+constexpr uintptr_t kRva_ClientEngage_SetupXplay             = 0x00D99E50;
+
+constexpr uint8_t kSig_CallCosmCheckDLC[] = {
+    0xE8, 0xFE, 0xBC, 0x04, 0x00, 0x84, 0xC0, 0x0F, 0x85, 0x7C, 0x05, 0x00, 0x00, 0x65, 0x48, 0x8B,
+};
+constexpr uint8_t kSig_CallCosmQueryVis1[] = {
+    0xE8, 0x03, 0xB7, 0x04, 0x00, 0x44, 0x0F, 0xB6, 0x56, 0x60, 0x84, 0xC0, 0x74, 0x20, 0xB8, 0x02,
+};
+constexpr uint8_t kSig_CallCosmQueryVis2[] = {
+    0xE8, 0xEE, 0xB5, 0x04, 0x00, 0x84, 0xC0, 0x0F, 0x85, 0x56, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x87,
+};
+constexpr uint8_t kSig_CallCosmMetRoleLvl[] = {
+    0xE8, 0xC1, 0xB3, 0x04, 0x00, 0x84, 0xC0, 0x0F, 0x85, 0x61, 0x01, 0x00, 0x00, 0x0F, 0xB6, 0x0B,
+};
+constexpr uint8_t kSig_CallLoadoutCanUse[] = {
+    0xE8, 0x3B, 0xF9, 0xE9, 0xFF, 0x41, 0x0F, 0xB6, 0x8E, 0xA1, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74,
+};
+constexpr uint8_t kSig_CallLoadoutMetPlrLvl[] = {
+    0xE8, 0xDA, 0xEE, 0xE9, 0xFF, 0x84, 0xC0, 0x74, 0x0A, 0x33, 0xFF, 0x48, 0x89, 0x3B, 0xE9, 0xCB,
+};
+constexpr uint8_t kSig_CallLoadoutMetRoleLvl[] = {
+    0xE8, 0xA5, 0xEC, 0xE9, 0xFF, 0x84, 0xC0, 0x74, 0x0A, 0x33, 0xFF, 0x48, 0x89, 0x3B, 0xE9, 0x0B,
+};
+constexpr uint8_t kSig_OnBackendRetrieved[] = {
+    0x84, 0xD2, 0x74, 0x2F, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0x5F, 0xEC, 0xFF,
+};
+constexpr uint8_t kSig_CustomTickDirChk[] = {
+    0x49, 0x39, 0x70, 0x48, 0x75, 0x1E, 0x49, 0x8B, 0x40, 0x60, 0x48, 0xF7,
+    0xD8, 0x1B, 0xC9, 0x83, 0xC1, 0x03, 0x89, 0x8F, 0xBC, 0x00, 0x00, 0x00,
+};
+constexpr uint8_t kSig_PreTravelT17Guard[] = {
+    0x0F, 0x8E, 0x58, 0x02, 0x00, 0x00, 0x83, 0x79, 0x50, 0x01, 0x0F, 0x8E, 0x4E, 0x02, 0x00, 0x00,
+};
+constexpr uint8_t kSig_OnXplaySetupFailed[] = {
+    0xC7, 0x81, 0xD8, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+};
+constexpr uint8_t kSig_SetupXplay[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+    0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30,
+};
+
 // ---------------------------------------------------------------------------
 // Function pointer typedefs (Microsoft x64 ABI)
 // ---------------------------------------------------------------------------
@@ -1123,6 +1494,11 @@ using FnWidgetSetVisibility         = void(*)(void* thisWidget, uint8_t visibili
 using FnTaskGraphWait               = void(*)(void* taskGraph, const void* graphEventRef, int32_t currentThreadIfKnown);
 using FnSkelSetSkeletalMesh         = void(*)(void* thisComp, void* newMesh, uint8_t bReinitPose);
 using FnSkelCompleteParallelAnim    = void(*)(void* thisComp, uint8_t bDoPostAnimEvaluation);
+using FnServerSetTeam               = void(*)(void* thisPC, uint8_t newTeam);
+using FnPSSetTeam                   = void(*)(void* thisPS, uint8_t newTeam, uint8_t bForce);
+using FnDispenserUpdatePlacement    = void(*)(void* thisItem, void* ownerPawn, float rotDelta, uint64_t errName);
+using FnDispenserApplyPlacement     = void(*)(void* thisItem, const void* placementInfo, uint64_t errName);
+using FnMidSetScalarParam           = void(*)(void* mid, uint64_t paramFName, float value);
 
 struct RawTArray16 {
     void*   data;
@@ -1158,13 +1534,79 @@ struct alignas(16) UETransform {
     float sx, sy, sz, spad;
 };
 
+struct alignas(16) UEQuat {
+    float x, y, z, w;
+};
+
+struct alignas(16) UECollisionShape {
+    int32_t shapeType; // 0=Line, 1=Box, 2=Sphere, 3=Capsule
+    float   data[3];   // Sphere: data[0]=radius; Box: halfExtent X,Y,Z
+};
+static_assert(sizeof(UECollisionShape) == 16, "UE4 FCollisionShape must be 16 bytes");
+
+struct alignas(8) WaterTraceQueryParams {
+    uint64_t traceTag                = 0;
+    uint64_t ownerTag                = 0;
+    uint8_t  bTraceComplex           = 0;
+    uint8_t  bFindInitialOverlaps    = 1;
+    uint8_t  bReturnFaceIndex        = 0;
+    uint8_t  bReturnPhysicalMaterial = 0;
+    uint8_t  bIgnoreBlocks           = 0;
+    uint8_t  bIgnoreTouches          = 0;
+    uint8_t  bSkipNarrowPhase        = 0;
+    uint8_t  pad17                   = 0;
+    uint32_t mobilityType            = 0;
+    uint8_t  bIgnoreMask             = 0;
+    uint8_t  pad1D                   = 0;
+    uint8_t  bComponentListUnique    = 1;
+    uint8_t  pad1F                   = 0;
+    uint32_t inlineComps[8]{};
+    void*    compHeapPtr             = nullptr;
+    int32_t  compNum                 = 0;
+    int32_t  compMax                 = 8;
+    uint32_t inlineActors[4]{};
+    void*    actorHeapPtr            = nullptr;
+    int32_t  actorNum                = 0;
+    int32_t  actorMax                = 4;
+};
+static_assert(sizeof(WaterTraceQueryParams) == 0x70, "WaterTraceQueryParams layout mismatch");
+
+struct alignas(8) WaterTraceHitResult {
+    uint8_t  flags = 0; // bit 0 = bBlockingHit, bit 1 = bStartPenetrating
+    uint8_t  pad01[3]{};
+    int32_t  faceIndex = -1;
+    float    time = 1.0f;
+    float    distance = 0.0f;
+    UEVec3   location{};
+    UEVec3   impactPoint{};
+    UEVec3   normal{};
+    UEVec3   impactNormal{};
+    UEVec3   traceStart{};
+    UEVec3   traceEnd{};
+    float    penetrationDepth = 0.0f;
+    int32_t  item = -1;
+    uint64_t physMaterial = 0;
+    uint64_t actorWeak = 0;
+    uint64_t componentWeak = 0;
+    uint64_t boneName = 0;
+    uint64_t myBoneName = 0;
+};
+static_assert(sizeof(WaterTraceHitResult) == 0x88, "WaterTraceHitResult layout mismatch");
+
+using FnFindWaterVolume       = void*(*)(const void* world, const UEVec3* pos, const UEQuat* rot, const UECollisionShape* shape);
+using FnWaterContainsPoint    = uint8_t(*)(const void* waterVol, const UEVec3* point);
+using FnWaterGetDepth         = float(*)(const void* waterVol, float worldZ);
+using FnWaterGetPlaneHeightWS = float(*)(const void* waterVol);
+using FnWorldLineTrace        = bool(*)(void* world, WaterTraceHitResult* outHit, const UEVec3* start, const UEVec3* end,
+                                        uint8_t channel, const WaterTraceQueryParams* params, const void* respParams);
+
 struct PatchRecord {
     void** slot;
     void*  original;
     void*  replacement;
 };
 
-constexpr size_t kMaxPatches   = 256;
+constexpr size_t kMaxPatches   = 384;
 constexpr size_t kFSectorSize  = 0x88;
 
 thread_local int g_suppressBotLocalCtrl      = 0;
@@ -1178,9 +1620,16 @@ wchar_t          g_logPath[MAX_PATH]         = {};
 wchar_t          g_soloSettings[MAX_PATH]    = {};
 wchar_t          g_leavingFlagPath[MAX_PATH] = {};
 wchar_t          g_clearTanksFlagPath[MAX_PATH] = {};
+wchar_t          g_obsToggleFlagPath[MAX_PATH]  = {};
 wchar_t          g_autotestSpeedPath[MAX_PATH]   = {};
 wchar_t          g_autotestLayoutPath[MAX_PATH]  = {};
 wchar_t          g_autotestAdvancePath[MAX_PATH] = {};
+wchar_t          g_autotestFastRepairPath[MAX_PATH] = {};
+wchar_t          g_waterVolumesPath[MAX_PATH]    = {};
+wchar_t          g_waterVolumesTmpPath[MAX_PATH] = {};
+wchar_t          g_grSiteReqPath[MAX_PATH]       = {};
+wchar_t          g_grSiteResPath[MAX_PATH]       = {};
+wchar_t          g_grSiteResTmpPath[MAX_PATH]    = {};
 wchar_t          g_packagesPath[MAX_PATH]    = {};
 wchar_t          g_panelExePath[MAX_PATH]    = {};
 wchar_t          g_rootDirPath[MAX_PATH]     = {};
@@ -1203,7 +1652,26 @@ FnVoid1          g_fnDisablePostProcess      = nullptr;
 FnVoid1          g_fnPawnDestroyed           = nullptr;
 FnVoid1          g_fnDestroyInventory        = nullptr;
 FnVoid1          g_fnSuperBeginInactive      = nullptr;
-FnVoid3          g_fnSuperFinishRestart      = nullptr;
+struct RawFStringLan {
+    const wchar_t* Data     = nullptr;
+    int32_t        ArrayNum = 0;
+    int32_t        ArrayMax = 0;
+};
+using FnGMPreLogin = void(*)(void* thisGM, const RawFStringLan* options, const RawFStringLan* address,
+                             const void* uniqueId, RawFStringLan* errorMessage);
+using FnSetAllowedCheatRoles = void(*)(void* thisGS, const HLLHostSync::RawTArrayUint8* roles);
+using FnSetBloodTrailState   = void(*)(void* thisComp, uint8_t newState);
+FnGMPreLogin           g_fnOrigGMPreLogin          = nullptr;
+FnVoid1                g_fnHandlerCompInitialized  = nullptr;
+FnVoid1                g_fnOrigGoreOnRegister      = nullptr;
+FnSetAllowedCheatRoles g_fnGSSetAllowedCheatRoles  = nullptr;
+FnSetBloodTrailState   g_fnOrigSetBloodTrailState  = nullptr;
+void*                  g_trampSetBloodTrail        = nullptr;
+volatile LONG    g_authBypassLogCount        = 0;
+FnVoid1          g_fnOrigShooterCharDestroyed = nullptr;
+FnVoid2          g_fnHUDWidgetAddIndicator    = nullptr;
+FnVoid1          g_fnNameplateDisable         = nullptr;
+FnVoid3          g_fnSuperFinishRestart       = nullptr;
 FnPtr0           g_fnSPCStaticClass          = nullptr;
 FnVoid1          g_fnSPCOnRepPawn            = nullptr;
 
@@ -1335,6 +1803,50 @@ FnPtr0                          g_fnTankGunnerSeatUIStaticClass       = nullptr;
 FnPtr0                          g_fnHLLScopeWidgetStaticClass         = nullptr;
 FnPtr0                          g_fnPlayerCameraMgrStaticClass        = nullptr;
 FnPtr0                          g_fnShooterPlayerCameraMgrStaticClass = nullptr;
+FnPtr0                          g_fnBaseTankStaticClass               = nullptr;
+FnPtr0                          g_fnBaseReconStaticClass              = nullptr;
+FnPtr0                          g_fnGarrisonStaticClass               = nullptr;
+FnPtr0                          g_fnHowitzerShellStaticClass          = nullptr;
+FnPtr0                          g_fnSpgProjStaticClass                = nullptr;
+FnPtr0                          g_fnArmourWeapProjStaticClass         = nullptr;
+FnPtr0                          g_fnArmourWeapMountedHowStaticClass   = nullptr;
+FnPtr0                          g_fnShooterDmgTypeStaticClass         = nullptr;
+FnCharTakeDamage                g_fnOrigBaseWheeledTakeDamage         = nullptr;
+FnCharTakeDamage                g_fnOrigDynSpawnTakeDamage            = nullptr;
+FnBool1                         g_fnOrigArmourWeapProjFire            = nullptr;
+FnBool1                         g_fnOrigArmourWeapMountedHowFire      = nullptr;
+FnVoid1                         g_fnAmmoMgrFinishLoad                 = nullptr;
+FnSetCastShadow                 g_fnArmourWeapOnLoadDone              = nullptr;
+FnServerSetTeam                 g_fnOrigSPCServerSetTeam              = nullptr;
+FnPSSetTeam                     g_fnPSSetTeam                         = nullptr;
+FnPtr0                          g_fnUpgradeDataStaticClass            = nullptr;
+FnPtr0                          g_fnHammerWeaponStaticClass           = nullptr;
+FnVoid1                         g_fnSPCToggleAdminCam                 = nullptr;
+FnBool1                         g_fnSPCIsDeploymentScreenVisible      = nullptr;
+FnVoid1                         g_fnHUDHideDeploymentScreen           = nullptr;
+FnVoid1                         g_fnHUDShowDeploymentScreen           = nullptr;
+using FnArmourRepairComp = uint16_t(*)(void* armourHealthComp, uint16_t amount, uint8_t category, void* instigatorCtrl, void* repairActor);
+FnArmourRepairComp              g_fnArmourRepairComponent             = nullptr;
+FnPtr0                          g_fnArmourHealthStaticClass           = nullptr;
+FnPtr0                          g_fnRepairStationStaticClass          = nullptr;
+FnPtr0                          g_fnRepairWeaponStaticClass           = nullptr;
+FnDispenserUpdatePlacement      g_fnOrigTimedSatchelSlot630           = nullptr;
+FnDispenserApplyPlacement       g_fnOrigTimedSatchelSlot638           = nullptr;
+FnDispenserApplyPlacement       g_fnOrigDisp638DynSpawn               = nullptr;
+FnDispenserApplyPlacement       g_fnOrigDisp638StructBase             = nullptr;
+FnDispenserApplyPlacement       g_fnOrigDisp638Node                   = nullptr;
+FnDispenserApplyPlacement       g_fnOrigDisp638Sub6                   = nullptr;
+FnDispenserApplyPlacement       g_fnOrigDisp638SupplyOnly             = nullptr;
+FnMidSetScalarParam             g_fnMidSetScalarParam                 = nullptr;
+FnPtr0                          g_fnWaterVolumeStaticClass            = nullptr;
+FnPtr0                          g_fnPhysicsVolumeStaticClass          = nullptr;
+FnFindWaterVolume               g_fnFindWaterVolume                   = nullptr;
+FnWaterContainsPoint            g_fnWaterContainsPoint                = nullptr;
+FnWaterGetDepth                 g_fnWaterGetDepth                     = nullptr;
+FnWaterGetPlaneHeightWS         g_fnWaterGetPlaneHeightWS             = nullptr;
+FnWorldLineTrace                g_fnWorldLineTrace                    = nullptr;
+const void*                     g_pDefaultRespParam                   = nullptr;
+bool                            g_waterApiVerified                    = false;
 bool                            g_botTickLocalSitesVerified           = false;
 bool                            g_botAudioLocalSitesVerified          = false;
 volatile LONG64                 g_botAudioCache3PForced               = 0;
@@ -1353,9 +1865,18 @@ volatile LONG64                 g_skelTransformRepairs                = 0;
 volatile LONG64                 g_loadoutsUnlockedTotal               = 0;
 volatile LONG64                 g_tankOpticFadeClears                 = 0;
 volatile LONG64                 g_vehIgnitionClamps                   = 0;
+volatile LONG64                 g_playerTankGodBlocks                 = 0;
+volatile LONG64                 g_grBombTankBlocks                    = 0;
+volatile LONG64                 g_grBombTankAllows                    = 0;
+volatile LONG64                 g_playerTankAmmoNoReloadShots         = 0;
 volatile LONG64                 g_clearTanksCalls                     = 0;
 volatile LONG64                 g_multiDiveBombCalls                  = 0;
 volatile LONG64                 g_multiStrafeCalls                    = 0;
+volatile LONG64                 g_freeTeamSwitchCalls                 = 0;
+volatile LONG64                 g_freeBuildUpgradeDataCount           = 0;
+volatile LONG64                 g_freeBuildHammerFastCount            = 0;
+volatile LONG64                 g_freeBuildSlot638Count               = 0;
+volatile LONG64                 g_freeSatchelPlaceCount               = 0;
 
 struct RawUObjectItem {
     void*         Object;
@@ -1442,6 +1963,91 @@ void*               g_destroyedAiWorld           = nullptr;
 bool                  g_soloSingleHumanActive      = false;
 int                   g_cfgFreeRoles               = 1;
 int                   g_cfgHitSound                = 1;
+int                   g_cfgPlayerTankGod           = 0;
+int                   g_cfgAllowBombTankDestroyGR  = 1;
+int                   g_cfgTankAmmo                = 0;
+int                   g_cfgFreeTeamSwitch          = 1;
+int                   g_cfgInstantFreeBuild        = 1;
+int                   g_cfgFreeSatchelPlace        = 1;
+int                   g_cfgFactionTeam1            = 0;
+int                   g_cfgFactionTeam2            = 0;
+int                   g_cfgLanEnabled              = 0;
+int                   g_cfgPvEServerMode           = 0;
+int                   g_cfgLanMaxPlayers           = 16;
+int                   g_cfgLanForceSameTeam        = 1;
+wchar_t               g_cfgLanPassword[64]         = {};
+int                   g_lastLiveHumans             = 1;
+bool                  g_lanCfgLogged               = false;
+int                   g_lastLoggedLanEnabled       = -1;
+int                   g_lastLoggedPvEServer        = -1;
+int                   g_lastLoggedLanMaxPlayers    = -1;
+bool                  g_req25CfgLogged             = false;
+bool                  g_p2NewCfgLogged             = false;
+int                   g_lastLoggedFreeTeamSwitch   = 1;
+int                   g_lastLoggedInstantFreeBuild = 1;
+int                   g_lastLoggedFreeSatchelPlace = 1;
+int                   g_lastLoggedFactionTeam1     = 0;
+int                   g_lastLoggedFactionTeam2     = 0;
+
+struct OrigTeamSwitchGsState {
+    void*   gs              = nullptr;
+    bool    valid           = false;
+    bool    overridden      = false;
+    uint8_t autoBalFlag     = 0;
+    uint8_t autoBalThresh   = 2;
+    uint8_t cooldownMin     = 15;
+    uint8_t maxPlayers      = 100;
+};
+OrigTeamSwitchGsState g_origTeamSwitchGs{};
+
+struct OrigDispenserFields {
+    uint8_t maxPerPlayer     = 1;
+    float   placementDur     = 0.0f;
+    uint8_t teamLimit        = 0;
+    bool    hasStructFields  = false;
+    int32_t suppliesCost     = 0;
+    uint8_t diffNonFriendly  = 0;
+    int32_t nonFriendlyCost  = 0;
+    int32_t activeCost       = 0;
+    float   minDist          = 0.0f;
+    bool    isNodeClass      = false;
+    float   nodeSpacing      = 0.0f;
+    uint8_t nodeSecLimit     = 0;
+};
+struct OrigHammerParams {
+    float    tickRate    = 1.0f;
+    uint16_t workPerTick = 1u;
+    float    salvageTime = 10.0f;
+};
+struct OrigBlowtorchParams {
+    float   timeBetweenRepairs = 1.0f;
+    int32_t repairPerSecond    = 20;
+};
+std::unordered_map<void*, OrigDispenserFields> g_origDispenserFields;
+std::unordered_map<void*, int32_t>             g_origUpgradeDataCost;
+std::unordered_map<void*, OrigHammerParams>    g_origHammerParams;
+std::unordered_map<void*, OrigBlowtorchParams> g_origBlowtorchParams;
+std::unordered_map<void*, int32_t>             g_origRepairStationRps;
+std::vector<void*>                             g_cachedRepairStations;
+std::vector<void*>                             g_cachedRepairTanks;
+void*                                          g_lastRepairScanWorld = nullptr;
+ULONGLONG                                      g_lastRepairScanMs    = 0;
+ULONGLONG                                      g_lastRepairTickMs    = 0;
+volatile LONG64                                g_fastRepairTorchHits = 0;
+volatile LONG64                                g_fastRepairStatHits  = 0;
+void*                                          g_lastUpgradeDataScanWorld = nullptr;
+int32_t                                        g_lastUpgradeDataObjCount  = 0;
+DWORD                                          g_lastUpgradeDataScanMs    = 0;
+int                                            g_lastUpgradeDataMode      = -1;
+bool                  g_lastLoggedSpgEnabled       = true;
+bool                  g_lastLoggedForbidAt         = false;
+int                   g_lastLoggedPlayerTankGod    = 0;
+bool                  g_lastLoggedDefSpGrRespawn   = true;
+int                   g_lastLoggedDefSpGrSec       = 120;
+int                   g_lastLoggedAllowBombTankGr  = 1;
+int                   g_lastLoggedTankAmmo         = 0;
+void*                 g_localHumanPawn             = nullptr;
+std::unordered_map<uint64_t, int32_t> g_playerTankAmmoMaxSeen;
 int                   g_cfgTimerWarfare            = 0;
 int                   g_cfgTimerOffensive          = 0;
 int                   g_cfgTimerSkirmish           = 0;
@@ -1606,8 +2212,80 @@ volatile LONG64       g_bodyHitSoundCalls          = 0;
 volatile LONG64       g_seatUnlockCalls            = 0;
 volatile LONG64       g_seatEvictCalls             = 0;
 volatile LONG64       g_dismemberNullGuards        = 0;
+volatile LONG64       g_bloodTrailNullGuards       = 0;
+
+// Host -> Client full config sync state (encoded into AShooterGameState::AllowedCheatRoles +0x3C0)
+int                   g_cfgUniformMode             = 0;
+int                   g_cfgBotHeadMode             = 0;
+int                   g_cfgGerUniform              = 0;
+int                   g_cfgUsUniform               = 0;
+int                   g_cfgRusUniform              = 0;
+int                   g_cfgGerHelmet               = 0;
+int                   g_cfgUsHelmet                = 0;
+int                   g_cfgRusHelmet               = 0;
+int                   g_cfgGbHelmet                = 0;
+int                   g_cfgDakHelmet               = 0;
+int                   g_cfgGbDesertHelmet          = 0;
+int                   g_cfgLanHumanTeam            = 0;
+int                   g_cfgLanHumanReplacesBot     = 1;
+int                   g_cfgPlayerGod               = 0;
+int                   g_cfgForbidAiAtWeapons       = 0;
+int                   g_cfgAiInfantryOnly          = 0;
+int                   g_cfgFriendlyFire            = 0;
+int                   g_cfgPerfCorpse              = 0;
+int                   g_cfgZombieTeam              = 0;
+int                   g_cfgZombieSpeedPct          = 125;
+int                   g_cfgZombieCapMult           = 250;
+bool                  g_tankBattleCfgLogged        = false;
+int                   g_cfgTankBattleMode          = 0;
+int                   g_cfgTankBattleBaseTanks     = 5;
+int                   g_cfgTankBattleBaseTanksTeam1 = 5;
+int                   g_cfgTankBattleBaseTanksTeam2 = 5;
+int                   g_cfgTankBattleMaxTanks      = 0;
+int                   g_cfgTankBattleDifficulty    = 1;
+int                   g_cfgFastVehicleRepair       = 0;
+int                   g_cfgCapture                 = 0;
+bool                  g_zombieCfgLogged            = false;
+HLLHostSync::Payload  g_lastPublishedHostSync{};
+bool                  g_hasPublishedHostSync       = false;
+void*                 g_hostSyncPublishedGS        = nullptr;
+uint8_t               g_hostSyncSeq                = 0;
+bool                  g_clientHostSyncValid        = false;
+HLLHostSync::Payload  g_clientHostSync{};
+void*                 g_clientHostSyncGS           = nullptr;
+float                 g_lastClientWorldTime        = -1.0f;
+float                 g_lastServerAiWorldTime      = -1.0f;
+
+// Client-side (NM_Client == 3) replicated bot grounding + 3D friendly overhead marker sync state
+int                   g_clientBotCdoFixStage       = 0; // 0=unfixed, 1=fallback(-hh), 2=human-calibrated
+float                 g_clientTargetBotMeshZ       = -88.0f;
+void*                 g_clientBotSyncWorld         = nullptr;
+ULONGLONG             g_clientLastBotSyncMs        = 0;
+ULONGLONG             g_clientLastIndScanMs        = 0;
+void*                 g_clientPlayerIndCls         = nullptr;
+void*                 g_clientMedicIndCls          = nullptr;
+void*                 g_clientCritIndCls           = nullptr;
+volatile LONG64       g_clientBotFeetFixes         = 0;
+volatile LONG64       g_clientBotMarkerEnables     = 0;
+volatile LONG64       g_clientBotMarkerDisables    = 0;
+volatile LONG64       g_remoteCharDestroyGuards    = 0;
+
+// In-game crash-resilient user settings monitor state (GameUserSettings.ini / Input.ini / ProgressionData.sav)
+ULONGLONG             g_settingsGuardLastPollMs    = 0;
+FILETIME              g_settingsGuardGusMtime{};
+uint64_t              g_settingsGuardGusSize       = 0;
+bool                  g_settingsGuardHaveGusMeta   = false;
+FILETIME              g_settingsGuardInpMtime{};
+uint64_t              g_settingsGuardInpSize       = 0;
+bool                  g_settingsGuardHaveInpMeta   = false;
 
 FnModBaseDtor    g_fnCppModDtor              = nullptr;
+
+bool      g_obsF7PrevDown       = false;
+bool      g_obsHidDeployScreen  = false;
+bool      g_obsPatchedActive    = false;
+ULONGLONG g_obsLastToggleMs     = 0;
+ULONGLONG g_obsLastFlagPollMs   = 0;
 
 void*            g_activeMapGS               = nullptr;
 void*            g_activeMapWorld            = nullptr;
@@ -1681,17 +2359,20 @@ bool             g_inHowitzerVfx             = false;
 bool             g_inDynSpawnBeginPlay       = false;
 LONG64           g_dynSpawnInitCalls         = 0;
 
-bool             g_humanDeployPending        = false;
-void*            g_humanDeployPC             = nullptr;
-void*            g_humanDeploySpawn          = nullptr;
-float            g_humanDeployStartTime      = 0.0f;
-int32_t          g_humanDeployAttempts       = 0;
-float            g_humanDeployDue            = 0.0f;   // countdown end (deploy MUST succeed by then)
-float            g_humanDeployLoc[3]         = {};
-bool             g_humanDeployHasLoc         = false;
-void*            g_pinPawn                   = nullptr;  // freshly rescued pawn kept at the chosen spawn
-float            g_pinUntil                  = 0.0f;
-float            g_pinLoc[3]                 = {};
+// Per-PlayerController deploy watchdog state (isolates Host and every remote LAN/PvE Client!)
+struct HumanDeployWatchdogState {
+    bool    pending   = false;
+    void*   spawn     = nullptr;
+    float   startTime = 0.0f;
+    int32_t attempts  = 0;
+    float   due       = 0.0f;
+    float   loc[3]    = {};
+    bool    hasLoc    = false;
+    void*   pinPawn   = nullptr;
+    float   pinUntil  = 0.0f;
+    float   pinLoc[3] = {};
+};
+std::unordered_map<void*, HumanDeployWatchdogState> g_deployWatchdogs;
 
 volatile LONG64  g_destroyedCalls            = 0;
 volatile LONG64  g_inactiveCalls             = 0;
@@ -1744,12 +2425,26 @@ void InitLogPath() {
             std::swprintf(g_leavingFlagPath, MAX_PATH, L"%ls\\leaving_match.flag", dllPath);
             std::swprintf(g_clearTanksFlagPath, MAX_PATH, L"%ls\\clear_tanks.flag", dllPath);
             DeleteFileW(g_clearTanksFlagPath);
+            std::swprintf(g_obsToggleFlagPath, MAX_PATH, L"%ls\\obs_toggle.flag", dllPath);
+            DeleteFileW(g_obsToggleFlagPath);
             std::swprintf(g_autotestSpeedPath, MAX_PATH, L"%ls\\autotest_speed.txt", dllPath);
             std::swprintf(g_autotestLayoutPath, MAX_PATH, L"%ls\\autotest_layout.txt", dllPath);
             std::swprintf(g_autotestAdvancePath, MAX_PATH, L"%ls\\autotest_advance.txt", dllPath);
+            std::swprintf(g_autotestFastRepairPath, MAX_PATH, L"%ls\\autotest_fast_repair.txt", dllPath);
+            std::swprintf(g_waterVolumesPath, MAX_PATH, L"%ls\\water_volumes.txt", dllPath);
+            std::swprintf(g_waterVolumesTmpPath, MAX_PATH, L"%ls\\water_volumes.txt.tmp", dllPath);
+            std::swprintf(g_grSiteReqPath, MAX_PATH, L"%ls\\gr_site_req.txt", dllPath);
+            std::swprintf(g_grSiteResPath, MAX_PATH, L"%ls\\gr_site_res.txt", dllPath);
+            std::swprintf(g_grSiteResTmpPath, MAX_PATH, L"%ls\\gr_site_res.txt.tmp", dllPath);
+            DeleteFileW(g_waterVolumesPath);
+            DeleteFileW(g_waterVolumesTmpPath);
+            DeleteFileW(g_grSiteReqPath);
+            DeleteFileW(g_grSiteResPath);
+            DeleteFileW(g_grSiteResTmpPath);
             std::swprintf(g_packagesPath, MAX_PATH, L"%ls\\packages.tsv", dllPath);
             std::swprintf(g_logPath, MAX_PATH, L"%ls\\HLLBotFix.log", dllPath);
             HLLTank::SetModDir(dllPath);
+            HLLFaction::SetModDir(dllPath);
             {
                 char modDirUtf8[MAX_PATH * 3] = {};
                 const int n = WideCharToMultiByte(CP_UTF8, 0, dllPath, -1, modDirUtf8, sizeof(modDirUtf8), nullptr, nullptr);
@@ -1827,19 +2522,602 @@ void LogMsg(const char* fmt, ...) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-bool CheckBytes(uintptr_t rva, const uint8_t* sig, size_t len) {
-    if (rva + len > g_gameImageSize) return false;
-    return std::memcmp(reinterpret_cast<const void*>(g_gameBase + rva), sig, len) == 0;
+// Verified Steam -> Epic RVA & signature tables (binary-audited against HLLEpicGamesStore-Win64-Shipping.exe)
+struct RvaPair { uintptr_t steam; uintptr_t epic; };
+constexpr RvaPair kEpicRvaMap[] = {
+    { 0x005BC410u, 0x005BC410u },
+    { 0x005CC7F0u, 0x005CC7F0u },
+    { 0x005CC880u, 0x005CC880u },
+    { 0x005CDCC0u, 0x005CDCC0u },
+    { 0x00601970u, 0x00601970u },
+    { 0x00603490u, 0x00603490u },
+    { 0x009240F0u, 0x00924100u },
+    { 0x00998670u, 0x00998680u },
+    { 0x00998730u, 0x00998740u },
+    { 0x009D6800u, 0x009D6810u },
+    { 0x009D6F40u, 0x009D6F50u },
+    { 0x009ED820u, 0x009ED830u },
+    { 0x009FADFDu, 0x009FAE0Du },
+    { 0x009FB3F8u, 0x009FB408u },
+    { 0x009FB50Du, 0x009FB51Du },
+    { 0x009FB73Au, 0x009FB74Au },
+    { 0x00A0D080u, 0x00A0D090u },
+    { 0x00A0E950u, 0x00A0E960u },
+    { 0x00A0F320u, 0x00A0F330u },
+    { 0x00A0F560u, 0x00A0F570u },
+    { 0x00A14470u, 0x00A14480u },
+    { 0x00A17F60u, 0x00A17F70u },
+    { 0x00A18360u, 0x00A18370u },
+    { 0x00A185E0u, 0x00A185F0u },
+    { 0x00A18650u, 0x00A18660u },
+    { 0x00A62290u, 0x00A622A0u },
+    { 0x00A7CFD0u, 0x00A7CFE0u },
+    { 0x00A7E230u, 0x00A7E240u },
+    { 0x00A8D1E0u, 0x00A8D1F0u },
+    { 0x00A8E810u, 0x00A8E820u },
+    { 0x00A8FEA0u, 0x00A8FEB0u },
+    { 0x00A8FF30u, 0x00A8FF40u },
+    { 0x00A91B60u, 0x00A91B70u },
+    { 0x00A96BE6u, 0x00A96BF6u },
+    { 0x00A97E50u, 0x00A97E60u },
+    { 0x00A994B0u, 0x00A994C0u },
+    { 0x00B08090u, 0x00B080A0u },
+    { 0x00B2F450u, 0x00B2FF40u },
+    { 0x00B30050u, 0x00B30B40u },
+    { 0x00B31090u, 0x00B31B80u },
+    { 0x00B31145u, 0x00B31C35u },
+    { 0x00B33D00u, 0x00B347F0u },
+    { 0x00B346C0u, 0x00B351B0u },
+    { 0x00B3B7E0u, 0x00B3C2D0u },
+    { 0x00B3FA80u, 0x00B40570u },
+    { 0x00B40440u, 0x00B40F30u },
+    { 0x00B55180u, 0x00B55E00u },
+    { 0x00B56160u, 0x00B56DE0u },
+    { 0x00B561B0u, 0x00B56E30u },
+    { 0x00B562C0u, 0x00B56F40u },
+    { 0x00B569F0u, 0x00B57670u },
+    { 0x00B56A60u, 0x00B576E0u },
+    { 0x00B58B50u, 0x00B597D0u },
+    { 0x00B597E0u, 0x00B5A460u },
+    { 0x00B5AD80u, 0x00B5BA00u },
+    { 0x00B5E970u, 0x00B5F5F0u },
+    { 0x00B6A380u, 0x00B6B000u },
+    { 0x00B6CD30u, 0x00B6D9B0u },
+    { 0x00B7C730u, 0x00B7D3B0u },
+    { 0x00B7CAB0u, 0x00B7D730u },
+    { 0x00B841D0u, 0x00B84E50u },
+    { 0x00B854E0u, 0x00B86160u },
+    { 0x00B8B730u, 0x00B8C3B0u },
+    { 0x00B8C870u, 0x00B8D4F0u },
+    { 0x00B8DF70u, 0x00B8EBF0u },
+    { 0x00B8E300u, 0x00B8EF80u },
+    { 0x00B8EAB0u, 0x00B8F730u },
+    { 0x00B8F0C0u, 0x00B8FD40u },
+    { 0x00B9467Eu, 0x00B952FEu },
+    { 0x00B94BC0u, 0x00B95840u },
+    { 0x00B94D25u, 0x00B959A5u },
+    { 0x00B956A0u, 0x00B96320u },
+    { 0x00B95A30u, 0x00B966B0u },
+    { 0x00BA70A0u, 0x00BA7D20u },
+    { 0x00BA71C0u, 0x00BA7E40u },
+    { 0x00BA75E0u, 0x00BA8260u },
+    { 0x00BA7C21u, 0x00BA88A1u },
+    { 0x00BA7E56u, 0x00BA8AD6u },
+    { 0x00BC8DF0u, 0x00BC9A70u },
+    { 0x00BC9590u, 0x00BCA210u },
+    { 0x00BC96C0u, 0x00BCA340u },
+    { 0x00BC97A6u, 0x00BCA426u },
+    { 0x00BC9820u, 0x00BCA4A0u },
+    { 0x00BD912Eu, 0x00BD9DAEu },
+    { 0x00BDC010u, 0x00BDCC90u },
+    { 0x00BDDA60u, 0x00BDE6E0u },
+    { 0x00BE6DBEu, 0x00BE7A3Eu },
+    { 0x00BEC4E0u, 0x00BED160u },
+    { 0x00BED030u, 0x00BEDCB0u },
+    { 0x00BED118u, 0x00BEDD98u },
+    { 0x00BED11Eu, 0x00BEDD9Eu },
+    { 0x00BEDAB5u, 0x00BEE735u },
+    { 0x00BEDABBu, 0x00BEE73Bu },
+    { 0x00BEDE80u, 0x00BEEB00u },
+    { 0x00BEDE86u, 0x00BEEB06u },
+    { 0x00BEDEB9u, 0x00BEEB39u },
+    { 0x00BEDEBFu, 0x00BEEB3Fu },
+    { 0x00BEE071u, 0x00BEECF1u },
+    { 0x00BEE077u, 0x00BEECF7u },
+    { 0x00BEE6FDu, 0x00BEF37Du },
+    { 0x00BEE703u, 0x00BEF383u },
+    { 0x00BF6120u, 0x00BF6DA0u },
+    { 0x00BF6180u, 0x00BF6E00u },
+    { 0x00BFD6B0u, 0x00BFE330u },
+    { 0x00BFE1A0u, 0x00BFEE20u },
+    { 0x00C091D0u, 0x00C09E50u },
+    { 0x00C09F50u, 0x00C0ABD0u },
+    { 0x00C0A830u, 0x00C0B4B0u },
+    { 0x00C0C6F0u, 0x00C0D370u },
+    { 0x00C0CCA0u, 0x00C0D920u },
+    { 0x00C0FAD0u, 0x00C10750u },
+    { 0x00C0FBB0u, 0x00C10830u },
+    { 0x00C0FF60u, 0x00C10BE0u },
+    { 0x00C15E20u, 0x00C16AA0u },
+    { 0x00C1F950u, 0x00C205D0u },
+    { 0x00C21B00u, 0x00C22780u },
+    { 0x00C24C30u, 0x00C258B0u },
+    { 0x00C26860u, 0x00C274E0u },
+    { 0x00C27550u, 0x00C281D0u },
+    { 0x00C27E3Du, 0x00C28ABDu },
+    { 0x00C286F0u, 0x00C29370u },
+    { 0x00C2A8E0u, 0x00C2B560u },
+    { 0x00C2B680u, 0x00C2C300u },
+    { 0x00C84710u, 0x00C85390u },
+    { 0x00CC0FC0u, 0x00CC0CC0u },
+    { 0x00CC1600u, 0x00CC1300u },
+    { 0x00CC1C30u, 0x00CC1930u },
+    { 0x00CC3630u, 0x00CC3330u },
+    { 0x00CC45C0u, 0x00CC42C0u },
+    { 0x00CC5690u, 0x00CC5390u },
+    { 0x00CC5EC0u, 0x00CC5BC0u },
+    { 0x00D1CAF0u, 0x00D1C7F0u },
+    { 0x00D26D40u, 0x00D26A40u },
+    { 0x00D4A590u, 0x00D4A290u },
+    { 0x00D87EE0u, 0x00D87580u },
+    { 0x00D8AD10u, 0x00D8A3B0u },
+    { 0x00D97971u, 0x00D97011u },
+    { 0x00D98681u, 0x00D97D21u },
+    { 0x00D995D0u, 0x00D98C80u },
+    { 0x00D99E50u, 0x00D994E0u },
+    { 0x00DBB580u, 0x00DBAC10u },
+    { 0x00DD72E0u, 0x00DD6970u },
+    { 0x00DDA8C0u, 0x00DD9F50u },
+    { 0x00DDDF20u, 0x00DDD5B0u },
+    { 0x00DDF690u, 0x00DDED20u },
+    { 0x00DE2910u, 0x00DE1FA0u },
+    { 0x00DE30C0u, 0x00DE2750u },
+    { 0x00DE3F60u, 0x00DE35F0u },
+    { 0x00DE4520u, 0x00DE3BB0u },
+    { 0x00DE6120u, 0x00DE57B0u },
+    { 0x00DE8330u, 0x00DE79C0u },
+    { 0x00DEA780u, 0x00DE9E10u },
+    { 0x00DEAB00u, 0x00DEA190u },
+    { 0x00DEC110u, 0x00DEB7A0u },
+    { 0x00DEC7E0u, 0x00DEBE70u },
+    { 0x00DED680u, 0x00DECD10u },
+    { 0x00DEDCF0u, 0x00DED380u },
+    { 0x00DEF7C0u, 0x00DEEE50u },
+    { 0x00DEF850u, 0x00DEEEE0u },
+    { 0x00DF7890u, 0x00DF6F20u },
+    { 0x00E19EA0u, 0x00E19530u },
+    { 0x00E1A360u, 0x00E199F0u },
+    { 0x00E1DAC0u, 0x00E1D150u },
+    { 0x00E1FE10u, 0x00E1F4A0u },
+    { 0x00E21050u, 0x00E206E0u },
+    { 0x00E23170u, 0x00E22800u },
+    { 0x00E23230u, 0x00E228C0u },
+    { 0x00E495A0u, 0x00E48C30u },
+    { 0x00E4F8A7u, 0x00E4EF37u },
+    { 0x00E4F8ADu, 0x00E4EF3Du },
+    { 0x00E58D50u, 0x00E583E0u },
+    { 0x00E986E0u, 0x00E97C20u },
+    { 0x00E98AD0u, 0x00E98010u },
+    { 0x00EAA9A0u, 0x00EA9EE0u },
+    { 0x00EB3050u, 0x00EB2590u },
+    { 0x00EB5000u, 0x00EB4540u },
+    { 0x00EB5BB0u, 0x00EB50F0u },
+    { 0x00EB6770u, 0x00EB5CB0u },
+    { 0x00EB70F0u, 0x00EB6630u },
+    { 0x00EBCA70u, 0x00EBBFB0u },
+    { 0x00EC1DE0u, 0x00EC1320u },
+    { 0x00EC2300u, 0x00EC1840u },
+    { 0x00EC68A0u, 0x00EC5DE0u },
+    { 0x00EC74C0u, 0x00EC6A00u },
+    { 0x00EC7B60u, 0x00EC70A0u },
+    { 0x00EC7C20u, 0x00EC7160u },
+    { 0x00EC8760u, 0x00EC7CA0u },
+    { 0x00EDB980u, 0x00EDAEC0u },
+    { 0x00EDEBF0u, 0x00EDE130u },
+    { 0x00EE18D0u, 0x00EE0E10u },
+    { 0x00EE4840u, 0x00EE3D80u },
+    { 0x00EE4C30u, 0x00EE4170u },
+    { 0x00EF7950u, 0x00EF6E90u },
+    { 0x00EFB8E0u, 0x00EFAE20u },
+    { 0x00F16540u, 0x00F15A40u },
+    { 0x00F1F9A0u, 0x00F1EEA0u },
+    { 0x00F2EFD0u, 0x00F2E4D0u },
+    { 0x00F4BE20u, 0x00F4B1D0u },
+    { 0x00F4F830u, 0x00F4EBE0u },
+    { 0x00F51CF0u, 0x00F510A0u },
+    { 0x00F58FA0u, 0x00F58350u },
+    { 0x00F5B290u, 0x00F5A640u },
+    { 0x00F5C760u, 0x00F5BB10u },
+    { 0x00F69230u, 0x00F685E0u },
+    { 0x00F6C370u, 0x00F6B720u },
+    { 0x00F746B0u, 0x00F73A60u },
+    { 0x00F7AD00u, 0x00F7A0B0u },
+    { 0x00F7DE30u, 0x00F7D1E0u },
+    { 0x00F7F880u, 0x00F7EC30u },
+    { 0x00F82CF0u, 0x00F820A0u },
+    { 0x00F8A200u, 0x00F895B0u },
+    { 0x00F8A420u, 0x00F897D0u },
+    { 0x00F8A780u, 0x00F89B30u },
+    { 0x00F8A980u, 0x00F89D30u },
+    { 0x00F8ABD0u, 0x00F89F80u },
+    { 0x00FA7FF0u, 0x00FA73A0u },
+    { 0x00FD4E10u, 0x00FD41C0u },
+    { 0x01042730u, 0x01041AE0u },
+    { 0x010E3BE4u, 0x010E2FE4u },
+    { 0x012D4130u, 0x012D3530u },
+    { 0x012D413Fu, 0x012D353Fu },
+    { 0x012D416Eu, 0x012D356Eu },
+    { 0x020EE440u, 0x020ED7E0u },
+    { 0x020EE530u, 0x020ED8D0u },
+    { 0x020F8590u, 0x020F7930u },
+    { 0x0212B8E0u, 0x0212AC80u },
+    { 0x02217FC0u, 0x02217330u },
+    { 0x022EECC0u, 0x022EE030u },
+    { 0x022F1F70u, 0x022F12E0u },
+    { 0x02301F10u, 0x02301280u },
+    { 0x0230D070u, 0x0230C3E0u },
+    { 0x0230F870u, 0x0230EBE0u },
+    { 0x024096B0u, 0x02408A20u },
+    { 0x02439830u, 0x02438BA0u },
+    { 0x02466A30u, 0x02465DA0u },
+    { 0x024733C0u, 0x02472730u },
+    { 0x024786B0u, 0x02477A20u },
+    { 0x0248B770u, 0x0248AAE0u },
+    { 0x0248BF40u, 0x0248B2B0u },
+    { 0x024E17C0u, 0x024E0B00u },
+    { 0x0256B330u, 0x0256A670u },
+    { 0x02574090u, 0x025733D0u },
+    { 0x0257BFA0u, 0x0257B2E0u },
+    { 0x02580F00u, 0x02580240u },
+    { 0x0267F430u, 0x0267E770u },
+    { 0x02760F20u, 0x02760260u },
+    { 0x02767E20u, 0x02767160u },
+    { 0x027C4370u, 0x027C36B0u },
+    { 0x027C65A0u, 0x027C58E0u },
+    { 0x027C6F00u, 0x027C6240u },
+    { 0x029A1E40u, 0x029A1180u },
+    { 0x02ACE410u, 0x02ACD750u },
+    { 0x02AD2C10u, 0x02AD1F50u },
+    { 0x032560C8u, 0x032550E8u },
+    { 0x032560D0u, 0x032550F0u },
+    { 0x033442C8u, 0x033432E8u },
+    { 0x033442D0u, 0x033432F0u },
+    { 0x0334FBA0u, 0x0334EBC0u },
+    { 0x0334FC08u, 0x0334EC28u },
+    { 0x03355F70u, 0x03354F90u },
+    { 0x033561B8u, 0x033551D8u },
+    { 0x03356548u, 0x03355568u },
+    { 0x03356608u, 0x03355628u },
+    { 0x033566E8u, 0x03355708u },
+    { 0x03356740u, 0x03355760u },
+    { 0x03356868u, 0x03355888u },
+    { 0x033569E0u, 0x03355A00u },
+    { 0x0335D588u, 0x0335C5A8u },
+    { 0x0335E738u, 0x0335D758u },
+    { 0x0335E998u, 0x0335D9B8u },
+    { 0x0335F178u, 0x0335E198u },
+    { 0x0335F3D8u, 0x0335E3F8u },
+    { 0x03361038u, 0x03360058u },
+    { 0x03361298u, 0x033602B8u },
+    { 0x03361AB0u, 0x03360AD0u },
+    { 0x033627C0u, 0x033617E0u },
+    { 0x03377368u, 0x03376388u },
+    { 0x03377410u, 0x03376430u },
+    { 0x03377550u, 0x03376570u },
+    { 0x033775B0u, 0x033765D0u },
+    { 0x03377D50u, 0x03376D70u },
+    { 0x03377DF8u, 0x03376E18u },
+    { 0x03377F38u, 0x03376F58u },
+    { 0x03377F98u, 0x03376FB8u },
+    { 0x03378738u, 0x03377758u },
+    { 0x033787E0u, 0x03377800u },
+    { 0x03378920u, 0x03377940u },
+    { 0x03378980u, 0x033779A0u },
+    { 0x03379AB8u, 0x03378AD8u },
+    { 0x03379B60u, 0x03378B80u },
+    { 0x03379CA0u, 0x03378CC0u },
+    { 0x03379D00u, 0x03378D20u },
+    { 0x03379D08u, 0x03378D28u },
+    { 0x0337A4A0u, 0x033794C0u },
+    { 0x0337A548u, 0x03379568u },
+    { 0x0337A688u, 0x033796A8u },
+    { 0x0337A6E8u, 0x03379708u },
+    { 0x0337A6F0u, 0x03379710u },
+    { 0x0337B2D0u, 0x0337A2F0u },
+    { 0x0337B378u, 0x0337A398u },
+    { 0x0337B4B8u, 0x0337A4D8u },
+    { 0x0337B518u, 0x0337A538u },
+    { 0x0337B9D0u, 0x0337A9F0u },
+    { 0x03381AA0u, 0x03380AC0u },
+    { 0x03392948u, 0x03391968u },
+    { 0x033929F0u, 0x03391A10u },
+    { 0x03392B30u, 0x03391B50u },
+    { 0x03392B90u, 0x03391BB0u },
+    { 0x033947A0u, 0x033937C0u },
+    { 0x03397F00u, 0x03396F20u },
+    { 0x03397FA8u, 0x03396FC8u },
+    { 0x03398148u, 0x03397168u },
+    { 0x0339CF30u, 0x0339BF50u },
+    { 0x0339D058u, 0x0339C078u },
+    { 0x0339E540u, 0x0339D560u },
+    { 0x033A1128u, 0x033A0148u },
+    { 0x033A1250u, 0x033A0270u },
+    { 0x033A45E8u, 0x033A3608u },
+    { 0x033A4E90u, 0x033A3EB0u },
+    { 0x033A5738u, 0x033A4758u },
+    { 0x033A57B0u, 0x033A47D0u },
+    { 0x033A5860u, 0x033A4880u },
+    { 0x033A7930u, 0x033A6950u },
+    { 0x033A7CC8u, 0x033A6CE8u },
+    { 0x033A9578u, 0x033A8598u },
+    { 0x033B18B0u, 0x033B08D0u },
+    { 0x033B1990u, 0x033B09B0u },
+    { 0x033B3EC0u, 0x033B2EE0u },
+    { 0x033B3EC8u, 0x033B2EE8u },
+    { 0x033B4068u, 0x033B3088u },
+    { 0x033B5EC8u, 0x033B4EE8u },
+    { 0x033B6C40u, 0x033B5C60u },
+    { 0x033B6C48u, 0x033B5C68u },
+    { 0x033B6C50u, 0x033B5C70u },
+    { 0x033BB0C0u, 0x033BA0E0u },
+    { 0x033BB0D8u, 0x033BA0F8u },
+    { 0x033BB748u, 0x033BA768u },
+    { 0x033BB760u, 0x033BA780u },
+    { 0x033BC068u, 0x033BB088u },
+    { 0x033BC080u, 0x033BB0A0u },
+    { 0x033BC7C0u, 0x033BB7E0u },
+    { 0x033BC7D8u, 0x033BB7F8u },
+    { 0x033BCFA0u, 0x033BBFC0u },
+    { 0x033BCFB8u, 0x033BBFD8u },
+    { 0x033BD6F0u, 0x033BC710u },
+    { 0x033BD708u, 0x033BC728u },
+    { 0x033BDE80u, 0x033BCEA0u },
+    { 0x033BDE98u, 0x033BCEB8u },
+    { 0x033BE668u, 0x033BD688u },
+    { 0x033BE680u, 0x033BD6A0u },
+    { 0x033BED00u, 0x033BDD20u },
+    { 0x033BED18u, 0x033BDD38u },
+    { 0x033BF410u, 0x033BE430u },
+    { 0x033BF428u, 0x033BE448u },
+    { 0x033BFC10u, 0x033BEC30u },
+    { 0x033BFC28u, 0x033BEC48u },
+    { 0x033C02B8u, 0x033BF2D8u },
+    { 0x033C02D0u, 0x033BF2F0u },
+    { 0x033C0978u, 0x033BF998u },
+    { 0x033C0990u, 0x033BF9B0u },
+    { 0x033C10E8u, 0x033C0108u },
+    { 0x033C48D8u, 0x033C38F8u },
+    { 0x033C5990u, 0x033C49B0u },
+    { 0x033C5998u, 0x033C49B8u },
+    { 0x033E4338u, 0x033E3058u },
+    { 0x033E5BC8u, 0x033E48E8u },
+    { 0x033E65F8u, 0x033E5318u },
+    { 0x033E6AC0u, 0x033E57E0u },
+    { 0x033E74A0u, 0x033E61C0u },
+    { 0x033E8348u, 0x033E7068u },
+    { 0x033E91C8u, 0x033E7EE8u },
+    { 0x033E9C00u, 0x033E8920u },
+    { 0x033FFFF0u, 0x033FED10u },
+    { 0x034001F0u, 0x033FEF10u },
+    { 0x03403888u, 0x034025A8u },
+    { 0x03420F98u, 0x0341FAF8u },
+    { 0x03421D50u, 0x034208B0u },
+    { 0x03422FB8u, 0x03421B18u },
+    { 0x034230E0u, 0x03421C40u },
+    { 0x03423218u, 0x03421D78u },
+    { 0x034239B0u, 0x03422510u },
+    { 0x03423AD8u, 0x03422638u },
+    { 0x03423C10u, 0x03422770u },
+    { 0x034244A8u, 0x03423008u },
+    { 0x034245D0u, 0x03423130u },
+    { 0x03424708u, 0x03423268u },
+    { 0x03425090u, 0x03423BF0u },
+    { 0x034251B8u, 0x03423D18u },
+    { 0x034252F0u, 0x03423E50u },
+    { 0x03425FE0u, 0x03424B40u },
+    { 0x03426108u, 0x03424C68u },
+    { 0x03426240u, 0x03424DA0u },
+    { 0x03427EF8u, 0x03426A58u },
+    { 0x03428020u, 0x03426B80u },
+    { 0x03428158u, 0x03426CB8u },
+    { 0x034288D0u, 0x03427430u },
+    { 0x034289F8u, 0x03427558u },
+    { 0x03428B30u, 0x03427690u },
+    { 0x034292D8u, 0x03427E38u },
+    { 0x03429400u, 0x03427F60u },
+    { 0x03429538u, 0x03428098u },
+    { 0x03429D38u, 0x03428898u },
+    { 0x03429E60u, 0x034289C0u },
+    { 0x03429F98u, 0x03428AF8u },
+    { 0x0342A718u, 0x03429278u },
+    { 0x0342A840u, 0x034293A0u },
+    { 0x0342A978u, 0x034294D8u },
+    { 0x0342F328u, 0x0342DE88u },
+    { 0x0342FF30u, 0x0342EA90u },
+    { 0x03430240u, 0x0342EDA0u },
+    { 0x034305F0u, 0x0342F150u },
+    { 0x03430900u, 0x0342F460u },
+    { 0x03430F58u, 0x0342FAB8u },
+    { 0x03431268u, 0x0342FDC8u },
+    { 0x03431688u, 0x034301E8u },
+    { 0x03431998u, 0x034304F8u },
+    { 0x03431A08u, 0x03430568u },
+    { 0x03431D30u, 0x03430890u },
+    { 0x03432040u, 0x03430BA0u },
+    { 0x03432508u, 0x03431068u },
+    { 0x03432818u, 0x03431378u },
+    { 0x03432BB0u, 0x03431710u },
+    { 0x03432EC0u, 0x03431A20u },
+    { 0x03433648u, 0x034321A8u },
+    { 0x03433650u, 0x034321B0u },
+    { 0x03433AE0u, 0x03432640u },
+    { 0x03433DF0u, 0x03432950u },
+    { 0x03434178u, 0x03432CD8u },
+    { 0x03434488u, 0x03432FE8u },
+    { 0x0343E428u, 0x0343CF88u },
+    { 0x03443CE0u, 0x03442840u },
+    { 0x03444578u, 0x034430D8u },
+    { 0x03482518u, 0x03481078u },
+    { 0x03482DC0u, 0x03481920u },
+    { 0x03482E38u, 0x03481998u },
+    { 0x03482EE8u, 0x03481A48u },
+    { 0x034B96E8u, 0x034B8248u },
+    { 0x034B99F8u, 0x034B8558u },
+    { 0x034D5D18u, 0x034D4878u },
+    { 0x03545728u, 0x03544288u },
+    { 0x035457D0u, 0x03544330u },
+    { 0x03545910u, 0x03544470u },
+    { 0x03545970u, 0x035444D0u },
+    { 0x03546118u, 0x03544C78u },
+    { 0x035461C0u, 0x03544D20u },
+    { 0x03546300u, 0x03544E60u },
+    { 0x03546360u, 0x03544EC0u },
+    { 0x03573750u, 0x03572280u },
+    { 0x035BF848u, 0x035BE378u },
+    { 0x035C00F0u, 0x035BEC20u },
+    { 0x035C0168u, 0x035BEC98u },
+    { 0x035C0218u, 0x035BED48u },
+    { 0x035C9E70u, 0x035C89A0u },
+    { 0x03A45C38u, 0x03A44768u },
+    { 0x03A464E0u, 0x03A45010u },
+    { 0x03A46558u, 0x03A45088u },
+    { 0x03A46608u, 0x03A45138u },
+    { 0x044C6C30u, 0x044C5A70u },
+    { 0x044C6C38u, 0x044C5A78u },
+    { 0x044C6C40u, 0x044C5A80u },
+    { 0x0456A800u, 0x04569640u },
+    { 0x045AC258u, 0x045AB098u },
+    { 0x045AC260u, 0x045AB0A0u },
+    { 0x045E3730u, 0x045E2570u },
+    { 0x045E3740u, 0x045E2580u },
+    { 0x0460F740u, 0x0460E580u },
+    { 0x0460F754u, 0x0460E594u },
+    { 0x0472C160u, 0x0472AFA0u },
+    { 0x047320A0u, 0x04730EE0u },
+    { 0x047320A8u, 0x04730EE8u },
+    { 0x047320B0u, 0x04730EF0u },
+};
+
+struct EpicSigOverride { uintptr_t epicRva; uint8_t len; uint8_t bytes[40]; };
+constexpr EpicSigOverride kEpicSigOverrides[] = {
+    { 0x005CC7F0u, 40, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x63, 0xDA, 0x41, 0x8B, 0xF0, 0x48, 0x8B, 0xF9, 0x85, 0xD2, 0x74, 0x1E, 0x48, 0x8B, 0xCB, 0x33, 0xD2, 0x48, 0xC1, 0xE1, 0x04, 0xE8, 0xB6, 0x34 } },
+    { 0x005CC880u, 40, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x63, 0xDA, 0x41, 0x8B, 0xF0, 0x48, 0x8B, 0xF9, 0x85, 0xD2, 0x74, 0x1C, 0x48, 0x8B, 0xCB, 0x33, 0xD2, 0x48, 0x03, 0xC9, 0xE8, 0x27, 0x34, 0xA3 } },
+    { 0x009D6F50u, 24, { 0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xA0, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x5E, 0xB7 } },
+    { 0x00A8FEB0u, 24, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0x32, 0xF8, 0xFF, 0xFF, 0x48, 0x8B, 0xCB, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xE9, 0xB5 } },
+    { 0x00A97E60u, 24, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x8B, 0xD9, 0xE8, 0x82, 0x26, 0x98, 0x01, 0x48, 0x8B, 0x83, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0 } },
+    { 0x00B2FF40u, 24, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0xDA, 0xFF, 0x90, 0x50, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xC8, 0xE8, 0x26, 0xA0 } },
+    { 0x00B31C35u, 17, { 0x48, 0x8B, 0xCB, 0xE8, 0x43, 0xF6, 0x7C, 0x01, 0x83, 0xF8, 0x02, 0x0F, 0x84, 0xC0, 0x01, 0x00, 0x00 } },
+    { 0x00B351B0u, 24, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xF9, 0xE8, 0xAE, 0x54, 0xA3, 0x01, 0x8B, 0x8F, 0xE8, 0x00, 0x00, 0x00 } },
+    { 0x00B40F30u, 24, { 0x40, 0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x81, 0xC0, 0x02, 0x00, 0x00, 0x48, 0x8B, 0xF1, 0x48, 0x3B, 0x05, 0xA6, 0xFF } },
+    { 0x00B55E00u, 24, { 0x4C, 0x8B, 0x81, 0x60, 0x03, 0x00, 0x00, 0x4D, 0x85, 0xC0, 0x74, 0x5F, 0x41, 0x8B, 0x48, 0x0C, 0x3B, 0x0D, 0x7E, 0x87, 0xAB, 0x03, 0x7D, 0x38 } },
+    { 0x00B5A460u, 24, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0x72, 0x47, 0x7B, 0x01, 0x48, 0x8B, 0xCB, 0xE8, 0xFA, 0x64, 0xFF, 0xFF, 0x48, 0x8B } },
+    { 0x00B5BA00u, 24, { 0x4C, 0x8B, 0xDC, 0x55, 0x49, 0x8D, 0x6B, 0xA1, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xB2, 0x6C, 0x93, 0x03, 0x48, 0x33 } },
+    { 0x00B8FD40u, 24, { 0x40, 0x55, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB1, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x72, 0x29, 0x90, 0x03, 0x48, 0x33 } },
+    { 0x00BA7E40u, 16, { 0xE8, 0xCB, 0xEC, 0xE9, 0xFF, 0x41, 0x0F, 0xB6, 0x8E, 0xA1, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74 } },
+    { 0x00BA88A1u, 16, { 0xE8, 0x6A, 0xE2, 0xE9, 0xFF, 0x84, 0xC0, 0x74, 0x0A, 0x33, 0xFF, 0x48, 0x89, 0x3B, 0xE9, 0xCB } },
+    { 0x00BA8AD6u, 16, { 0xE8, 0x35, 0xE0, 0xE9, 0xFF, 0x84, 0xC0, 0x74, 0x0A, 0x33, 0xFF, 0x48, 0x89, 0x3B, 0xE9, 0x0B } },
+    { 0x00BCA426u, 32, { 0x48, 0x8B, 0xCF, 0xE8, 0x52, 0x6E, 0x73, 0x01, 0x83, 0xF8, 0x02, 0x75, 0x48, 0x48, 0x8B, 0x07, 0x48, 0x8B, 0xCF, 0xFF, 0x90, 0x50, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xC8, 0x33, 0xD2, 0xE8, 0xB7 } },
+    { 0x00BF6E00u, 16, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0xA2, 0x06, 0x83, 0x01, 0x48, 0x8B } },
+    { 0x00DECD10u, 16, { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0xE8, 0xBE, 0xDD } },
+    { 0x00E97C20u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xF7, 0x10, 0x63 } },
+    { 0x00E98010u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x1F, 0x0E, 0x63 } },
+    { 0x00EA9EE0u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xA7, 0x03, 0x62, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EB2590u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xBF, 0x87, 0x61 } },
+    { 0x00EB4540u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x47, 0x6B, 0x61 } },
+    { 0x00EB50F0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xA7, 0x60, 0x61 } },
+    { 0x00EB5CB0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x6F, 0x55, 0x61 } },
+    { 0x00EB6630u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x6F, 0x4C, 0x61, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EC1320u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x8F, 0xAE, 0x60 } },
+    { 0x00EC1840u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0xAA, 0x60 } },
+    { 0x00EC5DE0u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x47, 0x6C, 0x60, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EC6A00u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xB7, 0x60, 0x60, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EC70A0u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x7F, 0x5A, 0x60, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EC7160u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xA7, 0x59, 0x60, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EC7CA0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0x4F, 0x60 } },
+    { 0x00EDAEC0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0x2F, 0x5F } },
+    { 0x00EDE130u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xD7, 0x01, 0x5F } },
+    { 0x00EE0E10u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0xD8, 0x5E, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EE3D80u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x67, 0xA9, 0x5E, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00EE4170u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xCF, 0xA5, 0x5E } },
+    { 0x00EFAE20u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x07, 0x5E, 0x5D } },
+    { 0x00F15A40u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x37, 0xCD, 0x5B } },
+    { 0x00F1EEA0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xC7, 0x46, 0x5B } },
+    { 0x00F2E4D0u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x2F, 0x61, 0x5A, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00F4B1D0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x67, 0xD4, 0x58 } },
+    { 0x00F4EBE0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDF, 0x9E, 0x58 } },
+    { 0x00F510A0u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0x80, 0x58, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00F58350u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x9F, 0x12, 0x58 } },
+    { 0x00F5A640u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x17, 0xF4, 0x57, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00F5BB10u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xF7, 0xE1, 0x57, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00F685E0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xBF, 0x24, 0x57 } },
+    { 0x00F73A60u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x37, 0x7F, 0x56, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00F7A0B0u, 24, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x5F, 0x21, 0x56, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x90, 0x00 } },
+    { 0x00F7D1E0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x87, 0xF3, 0x55 } },
+    { 0x00F7EC30u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x6F, 0xDC, 0x55 } },
+    { 0x00F895B0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x5F, 0x47, 0x55 } },
+    { 0x00F897D0u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xEF, 0x45, 0x55 } },
+    { 0x00F89B30u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xFF, 0x42, 0x55 } },
+    { 0x00F89D30u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x47, 0x41, 0x55 } },
+    { 0x00F89F80u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x1F, 0x3F, 0x55 } },
+    { 0x00FA73A0u, 8, { 0x48, 0x8B, 0x05, 0xC9, 0x1F, 0x54, 0x03, 0xC3 } },
+    { 0x00FD41C0u, 16, { 0x48, 0x83, 0xEC, 0x38, 0x48, 0x83, 0x3D, 0x74, 0x54, 0x59, 0x03, 0x00, 0x0F, 0x85, 0x42, 0x01 } },
+    { 0x010E2FE4u, 16, { 0x80, 0x3D, 0x85, 0xF5, 0x4F, 0x03, 0x00, 0x74, 0x09, 0x48, 0x8D, 0x05, 0x8C, 0xF5, 0x4F, 0x03 } },
+    { 0x012D353Fu, 8, { 0x3B, 0x0D, 0x4F, 0xB0, 0x33, 0x03, 0x7D, 0x4E } },
+    { 0x012D356Eu, 8, { 0x48, 0x8B, 0x05, 0x0B, 0xB0, 0x33, 0x03, 0x4A } },
+    { 0x0230C3E0u, 24, { 0x40, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xB4, 0x24, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xD0, 0x62, 0x18, 0x02 } },
+    { 0x025733D0u, 16, { 0x48, 0x8B, 0x81, 0x70, 0x02, 0x00, 0x00, 0x48, 0x3B, 0x05, 0x12, 0xDB, 0x1B, 0x02, 0x74, 0x0B } },
+    { 0x02ACD750u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0xEA, 0xC8 } },
+    { 0x02AD1F50u, 16, { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x3F, 0xA7, 0xC8 } },
+};
+
+HLLBuild::Target g_buildTarget = HLLBuild::Target::Unknown;
+
+uintptr_t ResolveRva(uintptr_t steamRva) {
+    if (g_buildTarget == HLLBuild::Target::Steam) return steamRva;
+    if (g_buildTarget != HLLBuild::Target::Epic)  return 0;
+    size_t lo = 0;
+    size_t hi = sizeof(kEpicRvaMap) / sizeof(kEpicRvaMap[0]);
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (kEpicRvaMap[mid].steam < steamRva) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < sizeof(kEpicRvaMap) / sizeof(kEpicRvaMap[0]) && kEpicRvaMap[lo].steam == steamRva) {
+        return kEpicRvaMap[lo].epic;
+    }
+    return 0; // Fail-closed: never silently apply a Steam RVA on Epic
 }
 
-bool PatchVTableSlot(uintptr_t slotRva, uintptr_t expectedTargetRva, void* replacement, const char* label) {
+const uint8_t* LookupEpicSigBytes(uintptr_t epicRva, size_t len) {
+    for (size_t i = 0; i < sizeof(kEpicSigOverrides) / sizeof(kEpicSigOverrides[0]); ++i) {
+        if (kEpicSigOverrides[i].epicRva == epicRva && kEpicSigOverrides[i].len == len) {
+            return kEpicSigOverrides[i].bytes;
+        }
+    }
+    return nullptr;
+}
+
+bool CheckBytes(uintptr_t steamRva, const uint8_t* sig, size_t len) {
+    const uintptr_t rva = ResolveRva(steamRva);
+    if (rva == 0 || rva + len > g_gameImageSize) return false;
+    const uint8_t* expected = (g_buildTarget == HLLBuild::Target::Epic)
+        ? LookupEpicSigBytes(rva, len) : nullptr;
+    if (!expected) expected = sig;
+    return std::memcmp(reinterpret_cast<const void*>(g_gameBase + rva), expected, len) == 0;
+}
+
+bool PatchVTableSlot(uintptr_t slotSteamRva, uintptr_t expectedTargetSteamRva, void* replacement, const char* label) {
     if (g_patchCount >= kMaxPatches) {
         LogMsg("ERROR: patch table full for %s", label);
         return false;
     }
-    if (slotRva + sizeof(void*) > g_gameImageSize) {
-        LogMsg("ERROR: slot RVA 0x%llX out of image bounds for %s",
-            static_cast<unsigned long long>(slotRva), label);
+    const uintptr_t slotRva = ResolveRva(slotSteamRva);
+    const uintptr_t expectedTargetRva = ResolveRva(expectedTargetSteamRva);
+    if (slotRva == 0 || expectedTargetRva == 0 || slotRva + sizeof(void*) > g_gameImageSize) {
+        LogMsg("ERROR: slot RVA 0x%llX (resolved 0x%llX -> 0x%llX) invalid for %s",
+            static_cast<unsigned long long>(slotSteamRva),
+            static_cast<unsigned long long>(slotRva),
+            static_cast<unsigned long long>(expectedTargetRva), label);
         return false;
     }
     void** slot = reinterpret_cast<void**>(g_gameBase + slotRva);
@@ -1861,6 +3139,46 @@ bool PatchVTableSlot(uintptr_t slotRva, uintptr_t expectedTargetRva, void* repla
     VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
 
     g_patches[g_patchCount++] = PatchRecord{ slot, expected, replacement };
+    return true;
+}
+
+struct CodePatchRecord {
+    uint8_t* addr;
+    size_t   len;
+    uint8_t  orig[24];
+};
+constexpr size_t kMaxCodePatches = 32;
+CodePatchRecord g_codePatches[kMaxCodePatches]{};
+size_t          g_codePatchCount = 0;
+
+bool PatchCodeBytes(uintptr_t steamRva, size_t offsetInSite, const uint8_t* newBytes, size_t len, const char* label) {
+    if (!newBytes || len == 0 || len > 24 || g_codePatchCount >= kMaxCodePatches) {
+        LogMsg("ERROR: code patch invalid/full for %s", label);
+        return false;
+    }
+    const uintptr_t rva = ResolveRva(steamRva);
+    if (rva == 0 || rva + offsetInSite + len > g_gameImageSize) {
+        LogMsg("ERROR: code patch RVA 0x%llX invalid for %s", static_cast<unsigned long long>(steamRva), label);
+        return false;
+    }
+    uint8_t* dst = reinterpret_cast<uint8_t*>(g_gameBase + rva + offsetInSite);
+    CodePatchRecord rec{};
+    rec.addr = dst;
+    rec.len  = len;
+    std::memcpy(rec.orig, dst, len);
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        LogMsg("ERROR: VirtualProtect(RWX) failed for %s (err=%lu)", label, GetLastError());
+        return false;
+    }
+    std::memcpy(dst, newBytes, len);
+    DWORD dummy = 0;
+    VirtualProtect(dst, len, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), dst, len);
+    FlushInstructionCache(GetCurrentProcess(), dst, len);
+
+    g_codePatches[g_codePatchCount++] = rec;
     return true;
 }
 
@@ -1943,9 +3261,31 @@ void ResetAiCommanderState(bool clearVanillaCd) {
 
 void UnpinAllMatchAssets(const char* reason);
 bool IsSafeUObjectLive(void* obj);
+bool IsSafeCachedPtrLive(void* obj);
+void ResetWaterAndGrSiteState(bool deleteFiles);
+void PruneDeadOrigCaches(bool clearWorldActors = false);
+void RestoreAllCachedBuildAndTeamState();
+void RefreshFactionOverridesFromIni();
+void ApplyTeamSwitchSandbox(void* thisGS, bool enabled);
+void ApplyHumanHammerBuildPolicy(void* pawn, bool enabled);
+void ApplyHumanBlowtorchRepairPolicy(void* pawn, bool enabled, bool hasAuthority, float worldTime);
+void TickFastRepairStations(void* world, void* gs, bool enabled, ULONGLONG nowMs);
+void TickTankBattleSectorCapture(void* world, void* thisGS, float deltaSeconds, ULONGLONG nowMs);
+void PollAutoTestFastRepair(void* world, void* thisGS, ULONGLONG nowMs);
+void SyncUpgradeDataSupplies(void* world, bool enabled, bool forceScan);
+void ReapplyAllTrackedDispensers(bool enabled);
 
 void ResetPerMapState(void* newGS, void* newWorld, float worldTime, bool resetEngines) {
     UnpinAllMatchAssets("ResetPerMapState");
+    PruneDeadOrigCaches(true);
+    if (newGS == nullptr || newGS != g_origTeamSwitchGs.gs) {
+        g_origTeamSwitchGs = OrigTeamSwitchGsState{};
+    }
+    g_lastUpgradeDataScanWorld = nullptr;
+    g_lastUpgradeDataObjCount  = 0;
+    g_lastUpgradeDataScanMs    = 0;
+    g_lastUpgradeDataMode      = -1;
+    HLLFaction::OnListenServerTick(newWorld, newGS, newGS != nullptr);
     g_activeMapGS              = newGS;
     g_activeMapWorld           = newWorld;
     g_activeMapLastWorldTime   = worldTime;
@@ -2007,16 +3347,14 @@ void ResetPerMapState(void* newGS, void* newWorld, float worldTime, bool resetEn
     g_lastHumanHitPawn         = nullptr;
     g_lastHumanHitCounter      = 0;
     g_lastHumanHitHP           = 100.0f;
+    g_localHumanPawn           = nullptr;
+    g_playerTankAmmoMaxSeen.clear();
 
-    g_humanDeployPending       = false;
-    g_humanDeployPC            = nullptr;
-    g_humanDeploySpawn         = nullptr;
-    g_humanDeployStartTime     = 0.0f;
-    g_humanDeployAttempts      = 0;
-    g_humanDeployDue           = 0.0f;
-    g_humanDeployHasLoc        = false;
-    g_pinPawn                  = nullptr;
-    g_pinUntil                 = 0.0f;
+    g_deployWatchdogs.clear();
+    g_clientBotSyncWorld       = nullptr;
+    g_clientPlayerIndCls       = nullptr;
+    g_clientMedicIndCls        = nullptr;
+    g_clientCritIndCls         = nullptr;
     g_foliageOrig.clear();
     g_lastFoliageScanMs        = 0;
     g_worldPerfApplied         = false;
@@ -2029,6 +3367,7 @@ void ResetPerMapState(void* newGS, void* newWorld, float worldTime, bool resetEn
     g_lastMountUiBlockLogMs    = 0;
     g_mountWidgetOrigVis       = 0xFFu;
     g_bombRunTemplateCache.clear();
+    ResetWaterAndGrSiteState(true);
 
     if (resetEngines) {
         HLLNav::FlushDiskCache();
@@ -2037,6 +3376,7 @@ void ResetPerMapState(void* newGS, void* newWorld, float worldTime, bool resetEn
         char mapName[128] = {};
         if (DetectWorldMapName(newWorld, mapName, sizeof(mapName))) {
             HLLNav::SetMapName(mapName);
+            HLLFaction::SetMapContext(mapName);
         }
         LogMsg("MapTransition: per-map state reset (gs=0x%p, world=0x%p, map=%s, worldTime=%.2f)",
             newGS, newWorld, mapName[0] ? mapName : "?", worldTime);
@@ -2047,7 +3387,37 @@ void RestoreAllWorldPerfCVars();
 
 void RestoreAllPatches() {
     UnpinAllMatchAssets("RestoreAllPatches");
+    RestoreAllCachedBuildAndTeamState();
+    HLLFaction::Shutdown();
+    HLLNav::SetWaterCheckCallback(nullptr);
+    HLLTank::SetWaterDepthCallback(nullptr);
+    ResetWaterAndGrSiteState(true);
     RestoreAllWorldPerfCVars();
+    for (size_t i = g_codePatchCount; i > 0; --i) {
+        const CodePatchRecord& rec = g_codePatches[i - 1];
+        DWORD oldProt = 0;
+        if (rec.addr && rec.len > 0 && VirtualProtect(rec.addr, rec.len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            std::memcpy(rec.addr, rec.orig, rec.len);
+            DWORD dummy = 0;
+            VirtualProtect(rec.addr, rec.len, oldProt, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), rec.addr, rec.len);
+        }
+    }
+    if (g_codePatchCount > 0) {
+        LogMsg("Restored %u code patch(es).", static_cast<unsigned>(g_codePatchCount));
+    }
+    g_codePatchCount = 0;
+    if (g_trampSetBloodTrail) {
+        VirtualFree(g_trampSetBloodTrail, 0, MEM_RELEASE);
+        g_trampSetBloodTrail = nullptr;
+    }
+    g_fnOrigSetBloodTrailState = nullptr;
+    g_hasPublishedHostSync     = false;
+    g_hostSyncPublishedGS      = nullptr;
+    g_clientHostSyncValid      = false;
+    g_clientHostSyncGS         = nullptr;
+    g_lastClientWorldTime      = -1.0f;
+    g_lastServerAiWorldTime    = -1.0f;
     for (size_t i = g_patchCount; i > 0; --i) {
         const PatchRecord& rec = g_patches[i - 1];
         DWORD oldProt = 0;
@@ -2111,52 +3481,158 @@ void* GetClassCDO(void* cls) {
     return cdo;
 }
 
-// ---------------------------------------------------------------------------
-// VTable Hook #1: AShooterBot::Destroyed (replaces AShooterCharacter::Destroyed)
-// ---------------------------------------------------------------------------
-void Hook_AShooterBot_Destroyed(void* thisBot) {
-    if (!thisBot) return;
+inline bool IsValidAlignedPtr(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= 0x10000ULL && a < 0x00007FFFFFFFFFFFULL && (a & 0x7ULL) == 0ULL;
+}
 
-    const LONG64 n = InterlockedIncrement64(&g_destroyedCalls);
-    if (n <= 5 || (n % 25) == 0) {
-        LogMsg("AShooterBot::Destroyed intercepted safely (count=%lld, bot=0x%p)",
-            static_cast<long long>(n), thisBot);
+// Helper: check APlayerController::IsLocalPlayerController (vtable +0x6A8) safely
+bool IsLocalPlayerControllerSafe(void* pc) {
+    if (!pc || !IsSafeUObjectLive(pc)) return false;
+    void** pcVtbl = *reinterpret_cast<void***>(pc);
+    if (!IsValidAlignedPtr(pcVtbl)) return false;
+    auto fnIsLocalPC = reinterpret_cast<FnBool1>(pcVtbl[0x6A8 / sizeof(void*)]);
+    return fnIsLocalPC && (fnIsLocalPC(pc) != 0);
+}
+
+// Periodic zero-overhead in-game SettingsGuard (snapshots valid GameUserSettings.ini / Input.ini
+// immediately after EULA acceptance or Options Apply, and restores automatically if corrupted/wiped!)
+void TickInGameSettingsGuard() {
+    const ULONGLONG nowMs = GetTickCount64();
+    if (g_settingsGuardLastPollMs != 0 && (nowMs - g_settingsGuardLastPollMs) < 3000ULL) return;
+    g_settingsGuardLastPollMs = nowMs;
+
+    const std::wstring savedDir = HLLSettingsGuard::GetDefaultHllSavedDir();
+    if (savedDir.empty()) return;
+    const std::wstring gusPath = savedDir + L"\\Config\\WindowsNoEditor\\GameUserSettings.ini";
+    const std::wstring inpPath = savedDir + L"\\Config\\WindowsNoEditor\\Input.ini";
+
+    bool needGuard = !g_settingsGuardHaveGusMeta || !g_settingsGuardHaveInpMeta;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(gusPath.c_str(), GetFileExInfoStandard, &fad)) {
+        const uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        if (!g_settingsGuardHaveGusMeta ||
+            fad.ftLastWriteTime.dwLowDateTime  != g_settingsGuardGusMtime.dwLowDateTime ||
+            fad.ftLastWriteTime.dwHighDateTime != g_settingsGuardGusMtime.dwHighDateTime ||
+            sz != g_settingsGuardGusSize) {
+            needGuard = true;
+        }
+    } else {
+        needGuard = true; // GameUserSettings.ini missing!
+    }
+    if (!needGuard) {
+        if (GetFileAttributesExW(inpPath.c_str(), GetFileExInfoStandard, &fad)) {
+            const uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            if (!g_settingsGuardHaveInpMeta ||
+                fad.ftLastWriteTime.dwLowDateTime  != g_settingsGuardInpMtime.dwLowDateTime ||
+                fad.ftLastWriteTime.dwHighDateTime != g_settingsGuardInpMtime.dwHighDateTime ||
+                sz != g_settingsGuardInpSize) {
+                needGuard = true;
+            }
+        } else {
+            needGuard = true;
+        }
+    }
+    if (!needGuard) return;
+
+    const HLLSettingsGuard::GuardReport rep = HLLSettingsGuard::RunGuardOnSavedDir(savedDir, true);
+    if (GetFileAttributesExW(gusPath.c_str(), GetFileExInfoStandard, &fad)) {
+        g_settingsGuardGusMtime    = fad.ftLastWriteTime;
+        g_settingsGuardGusSize     = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        g_settingsGuardHaveGusMeta = true;
+    }
+    if (GetFileAttributesExW(inpPath.c_str(), GetFileExInfoStandard, &fad)) {
+        g_settingsGuardInpMtime    = fad.ftLastWriteTime;
+        g_settingsGuardInpSize     = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        g_settingsGuardHaveInpMeta = true;
+    }
+    if (rep.gusBackedUp || rep.gusRestored || rep.inputBackedUp || rep.inputRestored || rep.saveBackedUp || rep.saveRestored) {
+        LogMsg("[SettingsGuard] LiveSync: gus(valid=%d bak=%d rest=%d) input(valid=%d bak=%d rest=%d) save(valid=%d bak=%d rest=%d)",
+            rep.gusValid ? 1 : 0, rep.gusBackedUp ? 1 : 0, rep.gusRestored ? 1 : 0,
+            rep.inputValid ? 1 : 0, rep.inputBackedUp ? 1 : 0, rep.inputRestored ? 1 : 0,
+            rep.saveValid ? 1 : 0, rep.saveBackedUp ? 1 : 0, rep.saveRestored ? 1 : 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VTable Hook #1: AShooterCharacter::Destroyed (ALL 3 VTable slots: AShooterBot, AShooterCharacter, subclass)
+//   Vanilla AShooterCharacter::Destroyed (0x00BC97A6..0x00BC97FB) has a ListenServer bug:
+//   whenever ANY pawn is destroyed on NM_ListenServer (2), it unconditionally calls
+//   UGameplayStatics::GetPlayerController(World, 0)->ChangeState(NAME_Inactive), which detaches
+//   and freezes the HOST player whenever a bot dies OR a remote LAN/PvE client redeploys!
+//   Fix: delegate to vanilla Destroyed ONLY when thisChar is genuinely the Host's own currently
+//   possessed local human pawn; for all bots, remote clients, and unpossessed corpses, run the
+//   complete safe cleanup WITHOUT touching GetPlayerController(0)!
+// ---------------------------------------------------------------------------
+void Hook_AShooterBot_Destroyed(void* thisChar) {
+    if (!thisChar) return;
+
+    void* botCls = g_fnBotStaticClass ? g_fnBotStaticClass() : nullptr;
+    const bool isBot = (botCls != nullptr && IsA_Fast(thisChar, botCls));
+    const int32_t netMode = g_fnGetNetMode ? g_fnGetNetMode(thisChar) : 0;
+
+    // Non-ListenServer (Client/Standalone) or genuinely the Host's currently possessed local pawn:
+    // run vanilla AShooterCharacter::Destroyed verbatim!
+    if (!isBot) {
+        if (netMode != 2) {
+            if (g_fnOrigShooterCharDestroyed) g_fnOrigShooterCharDestroyed(thisChar);
+            return;
+        }
+        void* ctrl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(thisChar) + 0x258);
+        if (ctrl && IsLocalPlayerControllerSafe(ctrl)) {
+            void* ctrlPawn = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(ctrl) + 0x250);
+            if (ctrlPawn == thisChar && g_fnOrigShooterCharDestroyed) {
+                g_fnOrigShooterCharDestroyed(thisChar);
+                return;
+            }
+        }
+        const LONG64 rGuard = InterlockedIncrement64(&g_remoteCharDestroyGuards);
+        if (rGuard <= 10 || (rGuard % 10) == 0) {
+            LogMsg("[LAN-GUARD] Remote/unowned AShooterCharacter::Destroyed intercepted safely (count=%lld, char=0x%p, ctrl=0x%p) -> Host ChangeState(NAME_Inactive) blocked!",
+                static_cast<long long>(rGuard), thisChar, ctrl);
+        }
+    } else {
+        const LONG64 n = InterlockedIncrement64(&g_destroyedCalls);
+        if (n <= 5 || (n % 25) == 0) {
+            LogMsg("AShooterBot::Destroyed intercepted safely (count=%lld, bot=0x%p)",
+                static_cast<long long>(n), thisChar);
+        }
     }
 
-    auto* obj = reinterpret_cast<uint8_t*>(thisBot);
+    auto* obj = reinterpret_cast<uint8_t*>(thisChar);
     void** vtbl = *reinterpret_cast<void***>(obj);
 
     // 1. Original 0x00BC96CA..0x00BC970F: if (!IsLocallyControlled()) unregister from world manager
     auto fnIsLocallyControlled = reinterpret_cast<FnBool1>(vtbl[0x6B0 / sizeof(void*)]);
-    if (fnIsLocallyControlled && !fnIsLocallyControlled(thisBot)) {
+    if (fnIsLocallyControlled && !fnIsLocallyControlled(thisChar)) {
         auto fnGetWorld = reinterpret_cast<FnPtr1>(vtbl[0x150 / sizeof(void*)]);
-        void* world = fnGetWorld ? fnGetWorld(thisBot) : nullptr;
+        void* world = fnGetWorld ? fnGetWorld(thisChar) : nullptr;
         if (world) {
             void* mgr = g_fnGetWorldMgr(world);
             if (mgr) {
                 void** mgrVtbl = *reinterpret_cast<void***>(mgr);
                 auto fnUnreg = reinterpret_cast<FnVoid2>(mgrVtbl[0x280 / sizeof(void*)]);
-                if (fnUnreg) fnUnreg(mgr, thisBot);
+                if (fnUnreg) fnUnreg(mgr, thisChar);
                 *(obj + 0xA68) = 0xFF;
             }
         }
     }
 
     // 2. Original 0x00BC9746..0x00BC976F: on NM_ListenServer (2), clear seat occupant if still seated
-    if (g_fnGetNetMode(thisBot) == 2) {
+    if (netMode == 2) {
         void* seat = *reinterpret_cast<void**>(obj + 0x1058);
-        if (seat && *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(seat) + 0x7B8) == thisBot) {
+        if (seat && *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(seat) + 0x7B8) == thisChar) {
             g_fnClearSeat(seat, nullptr);
         }
     }
 
-    // 3. Buggy block 0x00BC97A6..0x00BC97FB intentionally omitted for AShooterBot:
-    //    NEVER call GetPlayerController(0)->ChangeState(NAME_Inactive) on bot destruction!
+    // 3. Buggy block 0x00BC97A6..0x00BC97FB intentionally omitted:
+    //    NEVER call GetPlayerController(0)->ChangeState(NAME_Inactive) on bot or remote client destruction!
 
     // 4. Original 0x00BC97FB..0x00BC981D: DisablePostProcess, APawn::Destroyed, DestroyInventory
-    g_fnDisablePostProcess(thisBot);
-    g_fnPawnDestroyed(thisBot);
-    g_fnDestroyInventory(thisBot);
+    g_fnDisablePostProcess(thisChar);
+    g_fnPawnDestroyed(thisChar);
+    g_fnDestroyInventory(thisChar);
 }
 
 // ---------------------------------------------------------------------------
@@ -2174,6 +3650,85 @@ void Hook_AShooterAIController_BeginInactiveState(void* thisAI) {
 }
 
 // ---------------------------------------------------------------------------
+// VTable Hook #3b: AShooterGameMode::PreLogin (+0x738 across all 10 GameModes)
+// Strictly local ListenServer (NM_ListenServer == 2) when LanEnabled=1 or PvEServerMode=1:
+// Approves LAN/VPN/PvE client connections without hitting HLL's online RCON/EOS/Ban web APIs,
+// while enforcing optional room password and LanMaxPlayers cap.
+bool LanOptionsMatchPassword(const RawFStringLan* options, const wchar_t* expectedPw) {
+    if (!expectedPw || expectedPw[0] == L'\0') return true;
+    if (!options || !options->Data || options->ArrayNum <= 0 || options->ArrayNum > 4096) return false;
+    const wchar_t* s = options->Data;
+    const size_t pwLen = std::wcslen(expectedPw);
+    const wchar_t* p = s;
+    while (p && *p) {
+        if ((p == s || *(p - 1) == L'?') && _wcsnicmp(p, L"Password=", 9) == 0) {
+            const wchar_t* val = p + 9;
+            const wchar_t* end = val;
+            while (*end && *end != L'?') ++end;
+            const size_t valLen = static_cast<size_t>(end - val);
+            return (valLen == pwLen) && (std::wcsncmp(val, expectedPw, pwLen) == 0);
+        }
+        ++p;
+    }
+    return false;
+}
+
+void Hook_GameMode_PreLogin(void* thisGM, const RawFStringLan* options, const RawFStringLan* address,
+                            const void* uniqueId, RawFStringLan* errorMessage) {
+    const bool isListen = thisGM && g_fnGetNetMode && (g_fnGetNetMode(thisGM) == 2);
+    if (isListen && (g_cfgLanEnabled != 0 || g_cfgPvEServerMode != 0)) {
+        char addrUtf8[128] = "unknown";
+        if (address && address->Data && address->ArrayNum > 0 && address->ArrayNum < 128) {
+            WideCharToMultiByte(CP_UTF8, 0, address->Data, -1, addrUtf8, sizeof(addrUtf8) - 1, nullptr, nullptr);
+            addrUtf8[sizeof(addrUtf8) - 1] = '\0';
+        }
+        const int maxCap = std::clamp(g_cfgLanMaxPlayers, 2, 32);
+        if (g_lastLiveHumans >= maxCap) {
+            LogMsg("[LAN] PreLogin REJECTED (room full %d/%d) addr=%s", g_lastLiveHumans, maxCap, addrUtf8);
+            if (g_fnOrigGMPreLogin) g_fnOrigGMPreLogin(thisGM, options, address, uniqueId, errorMessage);
+            return;
+        }
+        if (!LanOptionsMatchPassword(options, g_cfgLanPassword)) {
+            LogMsg("[LAN] PreLogin REJECTED (password mismatch) addr=%s", addrUtf8);
+            if (g_fnOrigGMPreLogin) g_fnOrigGMPreLogin(thisGM, options, address, uniqueId, errorMessage);
+            return;
+        }
+        LogMsg("[LAN] PreLogin APPROVED client addr=%s (humans=%d/%d, pve=%d, forceSameTeam=%d)",
+            addrUtf8, g_lastLiveHumans, maxCap, g_cfgPvEServerMode, g_cfgLanForceSameTeam);
+        return; // Leave ErrorMessage empty -> UE4 immediately calls UWorld::WelcomePlayer!
+    }
+    if (g_fnOrigGMPreLogin) {
+        g_fnOrigGMPreLogin(thisGM, options, address, uniqueId, errorMessage);
+    }
+}
+
+// VTable Hook #3c: Offline LAN/PvE PacketHandler Auth Bypass
+// Disables online-only CrossplayAuth / SteamAuth PacketHandler components on local LAN/PvE
+// ListenServer & LAN Client so StatelessConnect -> NMT_Hello -> PreLogin completes offline
+// across Steam <-> Steam, Epic <-> Epic, and Steam <-> Epic!
+void BypassAuthHandlerComponent(void* comp, size_t enabledOff, size_t stateOff, const char* tag) {
+    if (!comp) return;
+    auto* bytes = reinterpret_cast<uint8_t*>(comp);
+    bytes[enabledOff] = 0; // bEnabled = false (IsValid() -> false)
+    if (stateOff != 0) bytes[stateOff] = 3; // EState::Initialized
+    bytes[0x1A] = 0;       // HandlerComponent::bActive = false (zero bit-wrapping in Incoming/Outgoing)
+    void* handler = *reinterpret_cast<void**>(bytes + 0x08);
+    const bool alreadyInit = (bytes[0x1B] != 0);
+    if (handler && !alreadyInit && g_fnHandlerCompInitialized) {
+        g_fnHandlerCompInitialized(comp); // sets bInitialized=1 (+0x1B) and notifies PacketHandler
+    } else if (!handler) {
+        bytes[0x1B] = 1;
+    }
+    const LONG n = InterlockedIncrement(&g_authBypassLogCount);
+    if (n <= 12) {
+        LogMsg("[LAN] Bypassed %s (comp=0x%p handler=0x%p wasInit=%d)", tag, comp, handler, alreadyInit ? 1 : 0);
+    }
+}
+void Hook_CrossplayAuth_Init(void* comp)  { BypassAuthHandlerComponent(comp, 0x28, 0, "CrossplayAuth::Initialize"); }
+void Hook_CrossplayAuth_Begin(void* comp) { BypassAuthHandlerComponent(comp, 0x28, 0, "CrossplayAuth::NotifyHandshakeBegin"); }
+void Hook_SteamAuth_Init(void* comp)      { BypassAuthHandlerComponent(comp, 0x41, 0x40, "SteamAuth::Initialize"); }
+void Hook_SteamAuth_Begin(void* comp)     { BypassAuthHandlerComponent(comp, 0x41, 0x40, "SteamAuth::NotifyHandshakeBegin"); }
+
 // VTable Hook #3: AShooterGameMode::FinishRestartPlayer
 // ---------------------------------------------------------------------------
 void Hook_FinishRestartPlayer(void* thisGM, void* newPlayer, const void* startRotation) {
@@ -2185,17 +3740,24 @@ void Hook_FinishRestartPlayer(void* thisGM, void* newPlayer, const void* startRo
             void* pawn = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(newPlayer) + 0x250);
             if (pawn) {
                 void* charClass = g_fnShooterCharStaticClass ? g_fnShooterCharStaticClass() : nullptr;
-                if (newPlayer == g_humanDeployPC && charClass && IsA_Fast(pawn, charClass)) {
-                    g_humanDeployPending = false;
-                    g_humanDeploySpawn = nullptr;
-                    g_humanDeployAttempts = 0;
+                if (charClass && IsA_Fast(pawn, charClass)) {
+                    auto wit = g_deployWatchdogs.find(newPlayer);
+                    if (wit != g_deployWatchdogs.end()) {
+                        wit->second.pending  = false;
+                        wit->second.spawn    = nullptr;
+                        wit->second.attempts = 0;
+                    }
                 }
-                const LONG64 n = InterlockedIncrement64(&g_restartCalls);
-                if (n <= 5 || (n % 25) == 0) {
-                    LogMsg("AShooterGameMode::FinishRestartPlayer targeted OnRep_Pawn (count=%lld, pc=0x%p)",
-                        static_cast<long long>(n), newPlayer);
+                // ONLY invoke local OnRep_Pawn on the Host's own local PlayerController!
+                // Remote LAN/PvE clients receive OnRep_Pawn via replication on their own machine.
+                if (IsLocalPlayerControllerSafe(newPlayer)) {
+                    const LONG64 n = InterlockedIncrement64(&g_restartCalls);
+                    if (n <= 5 || (n % 25) == 0) {
+                        LogMsg("AShooterGameMode::FinishRestartPlayer targeted local OnRep_Pawn (count=%lld, pc=0x%p)",
+                            static_cast<long long>(n), newPlayer);
+                    }
+                    g_fnSPCOnRepPawn(newPlayer);
                 }
-                g_fnSPCOnRepPawn(newPlayer);
             }
         }
     }
@@ -2242,8 +3804,8 @@ void ApplyCmdMaxStrikesLive(void* ab, int desiredLimit) {
     const int32_t eff    = std::clamp<int32_t>(desiredLimit, 1, maxCap);
     if (*(p + 0x373) == static_cast<uint8_t>(eff) && placeNum == eff) return;
 
-    const auto* inv2D = reinterpret_cast<const float*>(g_gameBase + kRva_InvalidPlacementPos2D);
-    const auto* inv3D = reinterpret_cast<const float*>(g_gameBase + kRva_InvalidWorldPos3D);
+    const auto* inv2D = reinterpret_cast<const float*>(g_gameBase + ResolveRva(kRva_InvalidPlacementPos2D));
+    const auto* inv3D = reinterpret_cast<const float*>(g_gameBase + ResolveRva(kRva_InvalidWorldPos3D));
     const uint8_t defaultRot = (placeNum > 0) ? *(placeData + 0x08) : 0u;
 
     auto clearSlotAndHideIcon = [&](int32_t idx, uint8_t rotIdx) {
@@ -2295,13 +3857,27 @@ void ApplyCmdMaxStrikesLive(void* ab, int desiredLimit) {
 // Offline ListenServer Sandbox Rules Helper (called throttled from GameState::Tick)
 // ---------------------------------------------------------------------------
 void ApplyCommanderAbilitySandbox(void* arrData, int32_t arrNum,
-    void* abilityClass, void* placeClass, void* planeClass, void* planeDropClass, void* spawnVehClass) {
+    void* abilityClass, void* placeClass, void* planeClass, void* planeDropClass, void* spawnVehClass,
+    bool isZombieTeam = false) {
     if (!arrData || arrNum <= 0 || arrNum > 128) return;
     auto** list = reinterpret_cast<void**>(arrData);
     for (int32_t i = 0; i < arrNum; ++i) {
         void* ab = list[i];
         if (!ab || !IsA_Fast(ab, abilityClass)) continue;
         auto* p = reinterpret_cast<uint8_t*>(ab);
+
+        // Zombie Mod: completely lock out ALL commander abilities (bombing, precision, strafe, arty, vehicles, etc.)
+        if (isZombieTeam) {
+            *reinterpret_cast<int32_t*>(p + 0x23C) = 999999; // Cost = impossible
+            *reinterpret_cast<int32_t*>(p + 0x334) = 0;      // SpawnLimit = 0
+            *(p + 0x234) = 1;                                // bHasLimitedUses = true (0 remaining uses)
+            *reinterpret_cast<float*>(p + 0x240)   = 999999.0f;
+            if (spawnVehClass && IsA_Fast(ab, spawnVehClass)) {
+                *(p + 0x3A0) |= 1u;
+                *(p + 0x3A1) = 0;
+            }
+            continue;
+        }
 
         // Cost <= 10, unlimited uses (SpawnLimit = 0, bHasLimitedUses = false)
         int32_t& cost = *reinterpret_cast<int32_t*>(p + 0x23C);
@@ -2415,7 +3991,7 @@ void ApplyRegisteredSpawnsSandbox(void* thisGS, float worldTime) {
     int32_t spNum = *reinterpret_cast<int32_t*>(gs + 0x418);
     void* dynClass = g_fnDynSpawnStaticClass ? g_fnDynSpawnStaticClass() : nullptr;
     void* spClass  = g_fnSpawnPointStaticClass ? g_fnSpawnPointStaticClass() : nullptr;
-    if (spData && spNum > 0 && spNum <= 512) {
+    if (spData && spNum > 0 && spNum <= 4096) {
         auto** spawns = reinterpret_cast<void**>(spData);
         for (int32_t i = 0; i < spNum; ++i) {
             void* sp = spawns[i];
@@ -2439,12 +4015,7 @@ void ApplyOfflineSandboxRules(void* thisGS, void* activePC) {
 
     const bool firstForGS = (g_lastSandboxGS != thisGS);
     if (firstForGS) {
-        g_humanDeployPending = false;
-        g_humanDeployPC = nullptr;
-        g_humanDeploySpawn = nullptr;
-        g_humanDeployAttempts = 0;
-        g_humanDeployHasLoc = false;
-        g_pinPawn = nullptr;
+        g_deployWatchdogs.clear();
         ResetAiCommanderState(true);
     }
     const bool forceCmdStrikes = g_cmdMaxStrikesDirty;
@@ -2464,18 +4035,26 @@ void ApplyOfflineSandboxRules(void* thisGS, void* activePC) {
     }
     static constexpr uintptr_t kTeamOffsets[2] = { 0x378, 0x390 };
     static constexpr uintptr_t kResOffsets[3]  = { 0x0, 0x2, 0x4 };
-    for (uintptr_t teamOff : kTeamOffsets) {
+    for (int ti = 0; ti < 2; ++ti) {
+        const uintptr_t teamOff = kTeamOffsets[ti];
+        const bool teamIsZombie = (g_cfgZombieTeam == (ti + 1));
         for (uintptr_t resOff : kResOffsets) {
             if (isOffensiveOvertime && resOff == 0x0) continue;
             uint16_t& val = *reinterpret_cast<uint16_t*>(gs + teamOff + resOff);
-            if (val < 25000u) val = 30000u;
+            if (teamIsZombie && resOff != 0x0) {
+                // Zero Fuel (+2) & Munitions (+4) on zombie team while preserving Manpower (+0) for Offensive Overtime!
+                val = 0u;
+            } else if (val < 25000u) {
+                val = 30000u;
+            }
         }
     }
 
-    // 2. GameState 5s HQ wave interval & unlimited commander vehicle/heavy tank slots
+    // 2. GameState 5s HQ wave interval, unlimited commander vehicle/heavy tank slots & Req 2 FreeTeamSwitch
     *reinterpret_cast<float*>(gs + 0x324) = 5.0f; // BaseWaveIntervalSeconds
     *(gs + 0x691) = 250;                          // AbilityVehicleSlots.MaxSlots
     *(gs + 0x6B8) = 250;                          // AbilityVehicleSlots.MaxHeavyTanks
+    ApplyTeamSwitchSandbox(thisGS, g_cfgFreeTeamSwitch != 0);
 
     // 3. GameMode 5s KIA screen, 0s TK punish, unlimited vehicles & heavy tanks
     void** gsVtbl = *reinterpret_cast<void***>(thisGS);
@@ -2542,6 +4121,11 @@ void ApplyOfflineSandboxRules(void* thisGS, void* activePC) {
                 }
                 SuppressHumanNonMgMountable(pc, pawn, weapon, psClass);
             }
+            ApplyHumanHammerBuildPolicy(pawn, g_cfgInstantFreeBuild != 0);
+            const bool fastRepOn = (g_cfgFastVehicleRepair != 0 || g_cfgTankBattleMode != 0);
+            const float wtNow = (world && IsSafeUObjectLive(world))
+                ? *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(world) + 0x520) : 0.0f;
+            ApplyHumanBlowtorchRepairPolicy(pawn, fastRepOn, true, wtNow);
         }
     };
     if (activePC) applyPC(activePC);
@@ -2549,7 +4133,7 @@ void ApplyOfflineSandboxRules(void* thisGS, void* activePC) {
     // 4. All players Level 50 (unlocks Commander >= Lv30), 0 TK punish, human infinite reserve ammo & 0 breath sway
     void* psData = *reinterpret_cast<void**>(gs + 0x238);
     int32_t psNum = *reinterpret_cast<int32_t*>(gs + 0x240);
-    if (psData && psNum > 0 && psNum <= 512 && psClass) {
+    if (psData && psNum > 0 && psNum <= 16384 && psClass) {
         auto** players = reinterpret_cast<void**>(psData);
         for (int32_t i = 0; i < psNum; ++i) {
             void* ps = players[i];
@@ -2559,6 +4143,9 @@ void ApplyOfflineSandboxRules(void* thisGS, void* activePC) {
             if (lvl < 50u) lvl = 50u;
             *reinterpret_cast<float*>(psBytes + 0x834) = 0.0f; // AccruedPunishTime
             *(psBytes + 0x831) = 0;                            // NumPunishments
+            if ((psBytes[0x22A] & 8u) == 0u && g_cfgFreeTeamSwitch != 0) {
+                *reinterpret_cast<float*>(psBytes + 0x4A8) = 0.0f; // LastTeamSwitchTime
+            }
 
             // Sync native Tab Scoreboard CombatEffectiveness (+0x3A4 TotalScoreData, +0x3B4 CurrentLifeScoreData)
             // with confirmed NumKills (+0x378) so pressing Tab in-game displays live kills, deaths, and combat points.
@@ -2591,10 +4178,14 @@ void ApplyOfflineSandboxRules(void* thisGS, void* activePC) {
     if (abClass) {
         ApplyCommanderAbilitySandbox(
             *reinterpret_cast<void**>(gs + 0x670), axisAbNum,
-            abClass, plClass, pnClass, pdClass, svClass);
+            abClass, plClass, pnClass, pdClass, svClass, g_cfgZombieTeam == 1);
         ApplyCommanderAbilitySandbox(
             *reinterpret_cast<void**>(gs + 0x680), alliesAbNum,
-            abClass, plClass, pnClass, pdClass, svClass);
+            abClass, plClass, pnClass, pdClass, svClass, g_cfgZombieTeam == 2);
+    }
+
+    if (world && IsSafeUObjectLive(world)) {
+        SyncUpgradeDataSupplies(world, g_cfgInstantFreeBuild != 0, false);
     }
 
     if (firstForGS) {
@@ -2640,10 +4231,10 @@ enum class AiStrikeKind : uint8_t {
 bool ReadFNameIndexSafe(uint32_t nameIdx, char* out, size_t outSz) {
     if (!out || outSz < 2 || g_gameBase == 0) return false;
     out[0] = '\0';
-    if (*reinterpret_cast<const uint8_t*>(g_gameBase + kRva_bNamePoolInitialized) == 0) return false;
+    if (*reinterpret_cast<const uint8_t*>(g_gameBase + ResolveRva(kRva_bNamePoolInitialized)) == 0) return false;
     const uint32_t blockIdx = nameIdx >> 16;
     const uint32_t wordOff  = (nameIdx & 0xFFFFu) * 2u;
-    const auto* pool = reinterpret_cast<const uint8_t*>(g_gameBase + kRva_NamePoolData);
+    const auto* pool = reinterpret_cast<const uint8_t*>(g_gameBase + ResolveRva(kRva_NamePoolData));
     const uint32_t curBlock = *reinterpret_cast<const uint32_t*>(pool + 0x08);
     if (blockIdx > curBlock || blockIdx >= 8192u) return false;
     const uint8_t* blk = *reinterpret_cast<const uint8_t* const*>(pool + 0x10 + blockIdx * sizeof(void*));
@@ -2677,7 +4268,7 @@ bool StrContainsCI_Local(const char* hay, const char* needle);
 // ---------------------------------------------------------------------------
 void* FindConsoleVar(const wchar_t* name) {
     if (!g_gameBase || !name || !name[0]) return nullptr;
-    void* mgr = *reinterpret_cast<void* const*>(g_gameBase + kRva_ConsoleManager_Singleton);
+    void* mgr = *reinterpret_cast<void* const*>(g_gameBase + ResolveRva(kRva_ConsoleManager_Singleton));
     if (!mgr) return nullptr;
     auto** vt = *reinterpret_cast<void***>(mgr);
     if (!vt) return nullptr;
@@ -2785,9 +4376,9 @@ bool IsSafeUObjectLive(void* obj) {
 // ---------------------------------------------------------------------------
 RawUObjectItem* GetUObjectItemSafe(int32_t internalIdx) {
     if (!g_guobjectArrayVerified || g_gameBase == 0 || internalIdx < 0) return nullptr;
-    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + kRva_GUObjectArray_NumElements);
+    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + ResolveRva(kRva_GUObjectArray_NumElements));
     if (internalIdx >= numElements) return nullptr;
-    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + kRva_GUObjectArray_Objects);
+    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + ResolveRva(kRva_GUObjectArray_Objects));
     if (!objects) return nullptr;
     const int32_t chunkIdx    = internalIdx >> 16;
     const int32_t withinChunk = internalIdx & 0xFFFF;
@@ -2795,6 +4386,30 @@ RawUObjectItem* GetUObjectItemSafe(int32_t internalIdx) {
     RawUObjectItem* chunk = objects[chunkIdx];
     if (!chunk) return nullptr;
     return &chunk[withinChunk];
+}
+
+// Memory-safe liveness probe for cached raw UObject* pointers that may have survived a GC / map transition.
+// Uses VirtualQuery + GUObjectArray identity verification before reading UObject headers so freed/unmapped pages never AV.
+bool IsSafeCachedPtrLive(void* obj) {
+    if (!obj) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(obj);
+    if (addr < 0x10000ULL || (addr & 0x7ULL) != 0ULL) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(obj, &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect & 0xFFu;
+    const bool readable = (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                           prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+    if (!readable || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) return false;
+    const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (addr + 0x20ULL > regionEnd) return false;
+    if (!IsSafeUObjectLive(obj)) return false;
+    if (g_guobjectArrayVerified) {
+        const int32_t internalIdx = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(obj) + 0x0C);
+        RawUObjectItem* item = GetUObjectItemSafe(internalIdx);
+        if (!item || item->Object != obj) return false;
+    }
+    return true;
 }
 
 void PinMatchAssetAgainstGC(void* asset) {
@@ -2858,7 +4473,7 @@ void UnpinAllMatchAssets(const char* reason) {
 }
 
 void ObserveBotAssetsForGCPin(void* botPawn) {
-    if (!g_guobjectArrayVerified || g_matchLeavingFreeze || !g_soloSingleHumanActive) return;
+    if (!g_guobjectArrayVerified || g_matchLeavingFreeze || (!g_soloSingleHumanActive && !g_clientHostSyncValid)) return;
     if (g_pinnedMatchAssets.size() >= kMaxPinnedMatchAssets || !IsSafeUObjectLive(botPawn)) return;
 
     const auto* pb = reinterpret_cast<const uint8_t*>(botPawn);
@@ -3042,6 +4657,653 @@ void ApplyWorldFoliageComponents(void* world, int foliageMode, bool logStats) {
     if (logStats) {
         LogMsg("WorldPerf foliage: mode=%d levels=%d comps=%d noColl=%d hidden=%d shadowOff=%d",
                foliageMode, levelCount, totalComps, noCollComps, hiddenComps, shadowOffComps);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native HLL Water Volume Scanner, NavMesh Exclusion & GR Site IPC
+//   - Scans live AHLLWaterVolume & APhysicsVolume(bWaterVolume) across all
+//     UWorld::Levels (+0x148) -> ULevel::Actors (+0x98), extracting exact
+//     rotated OBBs from WaterVolume (UBoxComponent +0x270) / BrushComponent
+//     (+0x238) / RootComponent (+0x130) and exact surface Z from SurfacePlane
+//     (+0x280 -> GetWaterPlaneHeightWS).
+//   - Exports atomically to <modDir>\water_volumes.txt whenever map or volume
+//     geometry changes (picks up streamed sublevels reliably).
+//   - Feeds HLLNav::SetWaterCheckCallback so Recast marks deep submerged
+//     riverbeds/canals (>85cm below surface) as RC_NULL_AREA while keeping
+//     dry bridges & shallow puddles walkable.
+//   - Polls <modDir>\gr_site_req.txt (zero cost when absent) and writes
+//     <modDir>\gr_site_res.txt atomically with native water + halo + Recast
+//     connectivity + straight-segment river-block evaluation.
+// ---------------------------------------------------------------------------
+struct CachedWaterVol {
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+    float ux = 1.0f, uy = 0.0f;
+    float vx = 0.0f, vy = 1.0f;
+    float topZ = 0.0f;
+    float bottomZ = 0.0f;
+    float aabbMinX = 0.0f, aabbMaxX = 0.0f;
+    float aabbMinY = 0.0f, aabbMaxY = 0.0f;
+    bool  isHllWater = false;
+    char  name[96]{};
+};
+
+std::vector<CachedWaterVol> g_waterVolumes;
+void*    g_waterScanWorld        = nullptr;
+int32_t  g_waterScanLevelCount   = -1;
+uint64_t g_waterScanLevelHash    = 0;
+DWORD    g_waterLastScanMs       = 0;
+int32_t  g_waterExportRev        = 0;
+int32_t  g_waterExportedCount    = -1;
+uint64_t g_waterExportedGeomHash = 0;
+bool     g_waterExportedForWorld = false;
+char     g_waterExportedMap[128] = {};
+
+int64_t  g_grSiteLastReqSeq      = -1;
+FILETIME g_grSiteLastWriteTime   = {};
+DWORD    g_grSiteLastFileSize    = 0;
+
+void ResetWaterAndGrSiteState(bool deleteFiles) {
+    g_waterVolumes.clear();
+    g_waterScanWorld        = nullptr;
+    g_waterScanLevelCount   = -1;
+    g_waterScanLevelHash    = 0;
+    g_waterLastScanMs       = 0;
+    g_waterExportedCount    = -1;
+    g_waterExportedGeomHash = 0;
+    g_waterExportedForWorld = false;
+    g_waterExportedMap[0]   = '\0';
+    g_grSiteLastReqSeq      = -1;
+    g_grSiteLastWriteTime   = {};
+    g_grSiteLastFileSize    = 0;
+    if (deleteFiles) {
+        if (g_waterVolumesPath[0]    != L'\0') DeleteFileW(g_waterVolumesPath);
+        if (g_waterVolumesTmpPath[0] != L'\0') DeleteFileW(g_waterVolumesTmpPath);
+        if (g_grSiteReqPath[0]       != L'\0') DeleteFileW(g_grSiteReqPath);
+        if (g_grSiteResPath[0]       != L'\0') DeleteFileW(g_grSiteResPath);
+        if (g_grSiteResTmpPath[0]    != L'\0') DeleteFileW(g_grSiteResTmpPath);
+    }
+}
+
+bool WriteTextFileAtomic(const wchar_t* tmpPath, const wchar_t* finalPath, const char* data, size_t len) {
+    if (!tmpPath || tmpPath[0] == L'\0' || !finalPath || finalPath[0] == L'\0' || !data) return false;
+    HANDLE hFile = CreateFileW(tmpPath, GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    size_t writtenTotal = 0;
+    bool ok = true;
+    while (writtenTotal < len) {
+        DWORD chunk = 0;
+        const DWORD toWrite = static_cast<DWORD>(std::min<size_t>(len - writtenTotal, 65536u));
+        if (!WriteFile(hFile, data + writtenTotal, toWrite, &chunk, nullptr) || chunk == 0) {
+            ok = false;
+            break;
+        }
+        writtenTotal += chunk;
+    }
+    CloseHandle(hFile);
+    if (!ok) {
+        DeleteFileW(tmpPath);
+        return false;
+    }
+    if (!MoveFileExW(tmpPath, finalPath, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath);
+        return false;
+    }
+    return true;
+}
+
+bool ReadSceneCompWorldBounds(void* comp, float& cx, float& cy, float& cz,
+                              float& ex, float& ey, float& ez) {
+    if (!IsSafeUObjectLive(comp)) return false;
+    const auto* cb = reinterpret_cast<const uint8_t*>(comp);
+    // USceneComponent::Bounds (FBoxSphereBounds at +0x100: Origin +0x100, BoxExtent +0x10C)
+    const float ox  = *reinterpret_cast<const float*>(cb + 0x100);
+    const float oy  = *reinterpret_cast<const float*>(cb + 0x104);
+    const float oz  = *reinterpret_cast<const float*>(cb + 0x108);
+    const float bex = std::fabs(*reinterpret_cast<const float*>(cb + 0x10C));
+    const float bey = std::fabs(*reinterpret_cast<const float*>(cb + 0x110));
+    const float bez = std::fabs(*reinterpret_cast<const float*>(cb + 0x114));
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+        !std::isfinite(bex) || !std::isfinite(bey) || !std::isfinite(bez)) {
+        return false;
+    }
+    if (bex < 50.0f || bey < 50.0f || bex > 500000.0f || bey > 500000.0f) return false;
+    cx = ox; cy = oy; cz = oz;
+    ex = bex; ey = bey; ez = bez;
+    return true;
+}
+
+bool ExtractWaterVolumeOBB(void* act, bool isHllWater, CachedWaterVol& out) {
+    if (!IsSafeUObjectLive(act)) return false;
+    const auto* ab = reinterpret_cast<const uint8_t*>(act);
+    out = CachedWaterVol{};
+    out.isHllWater = isHllWater;
+
+    char rawName[96] = {};
+    if (!ReadUObjectNameSafe(act, rawName, sizeof(rawName)) || rawName[0] == '\0') {
+        std::snprintf(rawName, sizeof(rawName), "WaterVol");
+    }
+    // Skip CDOs / archetypes
+    if (std::strncmp(rawName, "Default__", 9) == 0) return false;
+    size_t ni = 0;
+    for (size_t i = 0; rawName[i] != '\0' && ni + 1 < sizeof(out.name); ++i) {
+        const char ch = rawName[i];
+        out.name[ni++] = (ch == '|' || ch == '\r' || ch == '\n') ? '_' : ch;
+    }
+    out.name[ni] = '\0';
+
+    bool gotGeom = false;
+    if (isHllWater) {
+        // Primary: AHLLWaterVolume::WaterVolume (UBoxComponent* at +0x270)
+        //   ComponentToWorld FTransform at +0x1C0 (Quat +0x1C0, Trans +0x1D0, Scale +0x1E0)
+        //   UBoxComponent::BoxExtent at +0x410 (X, Y, Z)
+        void* waterBox = *reinterpret_cast<void* const*>(ab + 0x270);
+        if (IsSafeUObjectLive(waterBox)) {
+            const auto* wb = reinterpret_cast<const uint8_t*>(waterBox);
+            const float qx = *reinterpret_cast<const float*>(wb + 0x1C0);
+            const float qy = *reinterpret_cast<const float*>(wb + 0x1C4);
+            const float qz = *reinterpret_cast<const float*>(wb + 0x1C8);
+            const float qw = *reinterpret_cast<const float*>(wb + 0x1CC);
+            const float tx = *reinterpret_cast<const float*>(wb + 0x1D0);
+            const float ty = *reinterpret_cast<const float*>(wb + 0x1D4);
+            const float tz = *reinterpret_cast<const float*>(wb + 0x1D8);
+            const float sx = std::fabs(*reinterpret_cast<const float*>(wb + 0x1E0));
+            const float sy = std::fabs(*reinterpret_cast<const float*>(wb + 0x1E4));
+            const float sz = std::fabs(*reinterpret_cast<const float*>(wb + 0x1E8));
+            const float bx = std::fabs(*reinterpret_cast<const float*>(wb + 0x410));
+            const float by = std::fabs(*reinterpret_cast<const float*>(wb + 0x414));
+            const float bz = std::fabs(*reinterpret_cast<const float*>(wb + 0x418));
+            const float ex = bx * sx;
+            const float ey = by * sy;
+            const float ez = bz * sz;
+            if (std::isfinite(tx) && std::isfinite(ty) && std::isfinite(tz) &&
+                std::isfinite(ex) && std::isfinite(ey) && std::isfinite(ez) &&
+                ex >= 50.0f && ey >= 50.0f && ex <= 500000.0f && ey <= 500000.0f) {
+                out.cx = tx; out.cy = ty; out.cz = tz;
+                out.ex = ex; out.ey = ey; out.ez = std::max(ez, 10.0f);
+
+                // Normalize quaternion and extract exact horizontal local X (u) & Y (v) unit axes
+                float qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+                float nqx = 0.0f, nqy = 0.0f, nqz = 0.0f, nqw = 1.0f;
+                if (std::isfinite(qn) && qn > 1e-4f) {
+                    const float invQ = 1.0f / qn;
+                    nqx = qx * invQ; nqy = qy * invQ; nqz = qz * invQ; nqw = qw * invQ;
+                }
+                const float rx = 1.0f - 2.0f * (nqy * nqy + nqz * nqz);
+                const float ry = 2.0f * (nqx * nqy + nqz * nqw);
+                const float rLen = std::hypot(rx, ry);
+                if (std::isfinite(rLen) && rLen > 1e-4f) {
+                    out.ux = rx / rLen;
+                    out.uy = ry / rLen;
+                } else {
+                    out.ux = 1.0f;
+                    out.uy = 0.0f;
+                }
+                const float yx = 2.0f * (nqx * nqy - nqz * nqw);
+                const float yy = 1.0f - 2.0f * (nqx * nqx + nqz * nqz);
+                const float yLen = std::hypot(yx, yy);
+                if (std::isfinite(yLen) && yLen > 1e-4f) {
+                    out.vx = yx / yLen;
+                    out.vy = yy / yLen;
+                } else {
+                    out.vx = -out.uy;
+                    out.vy =  out.ux;
+                }
+                gotGeom = true;
+            } else if (ReadSceneCompWorldBounds(waterBox, out.cx, out.cy, out.cz, out.ex, out.ey, out.ez)) {
+                out.ux = 1.0f; out.uy = 0.0f;
+                out.vx = 0.0f; out.vy = 1.0f;
+                gotGeom = true;
+            }
+        }
+        // Fallback for AHLLWaterVolume if WaterVolume box was null/degenerate: SurfacePlane / BrushComponent / RootComponent
+        if (!gotGeom) {
+            void* fallbacks[3] = {
+                *reinterpret_cast<void* const*>(ab + 0x280),
+                *reinterpret_cast<void* const*>(ab + 0x238),
+                *reinterpret_cast<void* const*>(ab + 0x130),
+            };
+            for (void* comp : fallbacks) {
+                if (ReadSceneCompWorldBounds(comp, out.cx, out.cy, out.cz, out.ex, out.ey, out.ez)) {
+                    out.ux = 1.0f; out.uy = 0.0f;
+                    out.vx = 0.0f; out.vy = 1.0f;
+                    gotGeom = true;
+                    break;
+                }
+            }
+        }
+        if (!gotGeom) return false;
+
+        // Exact water surface Z from AHLLWaterVolume::GetWaterPlaneHeightWS (SurfacePlane +0x280 -> +0x1D8)
+        float surfZ = out.cz + out.ez;
+        void* surfPlane = *reinterpret_cast<void* const*>(ab + 0x280);
+        if (IsSafeUObjectLive(surfPlane) && g_fnWaterGetPlaneHeightWS) {
+            const float wsZ = g_fnWaterGetPlaneHeightWS(act);
+            if (std::isfinite(wsZ)) surfZ = wsZ;
+        }
+        out.topZ    = surfZ;
+        out.bottomZ = std::min(out.cz - out.ez, surfZ - 2.0f * std::max(out.ez, 100.0f));
+    } else {
+        // Plain APhysicsVolume with bWaterVolume (+0x264 bit 0)
+        void* brushComp = *reinterpret_cast<void* const*>(ab + 0x238);
+        void* rootComp  = *reinterpret_cast<void* const*>(ab + 0x130);
+        if (!ReadSceneCompWorldBounds(brushComp, out.cx, out.cy, out.cz, out.ex, out.ey, out.ez)) {
+            if (!ReadSceneCompWorldBounds(rootComp, out.cx, out.cy, out.cz, out.ex, out.ey, out.ez)) {
+                return false;
+            }
+        }
+        out.ux = 1.0f; out.uy = 0.0f;
+        out.vx = 0.0f; out.vy = 1.0f;
+        out.topZ    = out.cz + out.ez;
+        out.bottomZ = out.cz - out.ez;
+    }
+
+    const float aabbEx = std::fabs(out.ux) * out.ex + std::fabs(out.vx) * out.ey;
+    const float aabbEy = std::fabs(out.uy) * out.ex + std::fabs(out.vy) * out.ey;
+    out.aabbMinX = out.cx - aabbEx;
+    out.aabbMaxX = out.cx + aabbEx;
+    out.aabbMinY = out.cy - aabbEy;
+    out.aabbMaxY = out.cy + aabbEy;
+    return true;
+}
+
+void InvalidateNavTilesForWaterVolume(const CachedWaterVol& w) {
+    // Only touches already-built tiles (O(1) map lookup in HLLNav::InvalidateTileAt);
+    // stride 3200cm = 32m Recast tile width, capped so huge ocean planes stay bounded.
+    constexpr float kTileStepCm = 3200.0f;
+    const float minX = w.aabbMinX;
+    const float maxX = w.aabbMaxX;
+    const float minY = w.aabbMinY;
+    const float maxY = w.aabbMaxY;
+    const int stepsX = std::min(24, std::max(1, static_cast<int>(std::ceil((maxX - minX) / kTileStepCm)) + 1));
+    const int stepsY = std::min(24, std::max(1, static_cast<int>(std::ceil((maxY - minY) / kTileStepCm)) + 1));
+    const float dx = (stepsX > 1) ? ((maxX - minX) / static_cast<float>(stepsX - 1)) : 0.0f;
+    const float dy = (stepsY > 1) ? ((maxY - minY) / static_cast<float>(stepsY - 1)) : 0.0f;
+    for (int iy = 0; iy < stepsY; ++iy) {
+        const float py = minY + static_cast<float>(iy) * dy;
+        for (int ix = 0; ix < stepsX; ++ix) {
+            const float px = minX + static_cast<float>(ix) * dx;
+            HLLNav::InvalidateTileAt({ px, py, w.topZ });
+        }
+    }
+}
+
+void TickWaterVolumeScanner(void* world, DWORD nowMs) {
+    if (!g_waterApiVerified || !IsSafeUObjectLive(world)) return;
+
+    struct RawTArrayPtr { void** Data; int32_t Num; int32_t Max; };
+    const auto& levelsArr = *reinterpret_cast<const RawTArrayPtr*>(reinterpret_cast<const uint8_t*>(world) + 0x148);
+    void* fallbackLevel = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x30);
+    const int32_t levelCount = (levelsArr.Data && levelsArr.Num > 0 && levelsArr.Num <= 256) ? levelsArr.Num : 1;
+    void** levelPtrs = (levelsArr.Data && levelsArr.Num > 0 && levelsArr.Num <= 256) ? levelsArr.Data : &fallbackLevel;
+
+    uint64_t levelHash = static_cast<uint64_t>(levelCount) * 0x9E3779B97F4A7C15ULL;
+    for (int32_t li = 0; li < levelCount; ++li) {
+        void* lvl = levelPtrs[li];
+        if (!IsSafeUObjectLive(lvl)) continue;
+        const auto& aArr = *reinterpret_cast<const RawTArrayPtr*>(reinterpret_cast<const uint8_t*>(lvl) + 0x98);
+        const uint64_t item = reinterpret_cast<uintptr_t>(lvl) ^
+                              (static_cast<uint64_t>(static_cast<uint32_t>(aArr.Num)) << 33);
+        levelHash ^= item + 0x9E3779B97F4A7C15ULL + (levelHash << 6) + (levelHash >> 2);
+    }
+
+    const bool worldChanged = (world != g_waterScanWorld);
+    const bool levelsChanged = (levelCount != g_waterScanLevelCount) || (levelHash != g_waterScanLevelHash);
+    const bool periodicDue = (g_waterLastScanMs == 0u) || ((nowMs - g_waterLastScanMs) >= 4000u);
+    if (!worldChanged && !levelsChanged && !periodicDue) {
+        return;
+    }
+
+    g_waterScanWorld      = world;
+    g_waterScanLevelCount = levelCount;
+    g_waterScanLevelHash  = levelHash;
+    g_waterLastScanMs     = nowMs;
+
+    void* hllWaterCls = g_fnWaterVolumeStaticClass ? g_fnWaterVolumeStaticClass() : nullptr;
+    void* physVolCls  = g_fnPhysicsVolumeStaticClass ? g_fnPhysicsVolumeStaticClass() : nullptr;
+    if (!hllWaterCls && !physVolCls) return;
+
+    std::vector<void*> seenActors;
+    seenActors.reserve(128);
+    std::vector<CachedWaterVol> scanned;
+    scanned.reserve(128);
+
+    for (int32_t li = 0; li < levelCount; ++li) {
+        void* lvl = levelPtrs[li];
+        if (!IsSafeUObjectLive(lvl)) continue;
+        const auto& actorsArr = *reinterpret_cast<const RawTArrayPtr*>(reinterpret_cast<const uint8_t*>(lvl) + 0x98);
+        if (!actorsArr.Data || actorsArr.Num <= 0 || actorsArr.Num > 65536) continue;
+
+        for (int32_t ai = 0; ai < actorsArr.Num; ++ai) {
+            void* act = actorsArr.Data[ai];
+            if (!IsSafeUObjectLive(act)) continue;
+
+            const bool isHllWater = (hllWaterCls != nullptr) && IsA_Fast(act, hllWaterCls);
+            bool isPhysWater = false;
+            if (!isHllWater && physVolCls != nullptr && IsA_Fast(act, physVolCls)) {
+                const uint32_t physFlags = *reinterpret_cast<const uint32_t*>(
+                    reinterpret_cast<const uint8_t*>(act) + 0x264);
+                isPhysWater = (physFlags & 0x1u) != 0u;
+            }
+            if (!isHllWater && !isPhysWater) continue;
+
+            bool dup = false;
+            for (void* s : seenActors) {
+                if (s == act) { dup = true; break; }
+            }
+            if (dup) continue;
+            seenActors.push_back(act);
+
+            CachedWaterVol vol{};
+            if (ExtractWaterVolumeOBB(act, isHllWater, vol)) {
+                scanned.push_back(vol);
+            }
+        }
+    }
+
+    char mapName[128] = {};
+    if (!DetectWorldMapName(world, mapName, sizeof(mapName)) || mapName[0] == '\0') {
+        std::snprintf(mapName, sizeof(mapName), "unknown");
+    }
+    for (char* p = mapName; *p != '\0'; ++p) {
+        if (*p >= 'A' && *p <= 'Z') *p = static_cast<char>(*p - 'A' + 'a');
+        else if (*p == '|' || *p == '\r' || *p == '\n') *p = '_';
+    }
+
+    uint64_t geomHash = static_cast<uint64_t>(scanned.size()) * 0x9E3779B97F4A7C15ULL;
+    float maxSpanCm = 0.0f;
+    for (const auto& v : scanned) {
+        const float span = std::max(v.ex, v.ey) * 2.0f;
+        if (span > maxSpanCm) maxSpanCm = span;
+        const int64_t qx = static_cast<int64_t>(std::llround(v.cx * 0.1f));
+        const int64_t qy = static_cast<int64_t>(std::llround(v.cy * 0.1f));
+        const int64_t qz = static_cast<int64_t>(std::llround(v.topZ * 0.1f));
+        const int64_t qe = static_cast<int64_t>(std::llround((v.ex + v.ey) * 0.1f));
+        uint64_t h = static_cast<uint64_t>(qx * 73856093LL ^ qy * 19349663LL ^ qz * 83492791LL ^ qe * 2654435761LL);
+        geomHash ^= h + 0x9E3779B97F4A7C15ULL + (geomHash << 6) + (geomHash >> 2);
+    }
+
+    const int32_t prevCount = g_waterExportedCount;
+    const bool grew = (!worldChanged) && (prevCount >= 0) && (static_cast<int32_t>(scanned.size()) > prevCount);
+    g_waterVolumes = std::move(scanned);
+
+    // If a streamed sublevel just added new water volumes after NavMesh tiles started baking,
+    // invalidate already-built tiles overlapped by water so underwater polygons get stripped cleanly!
+    if (grew) {
+        for (const auto& v : g_waterVolumes) {
+            InvalidateNavTilesForWaterVolume(v);
+        }
+    }
+
+    const bool mapChanged   = (std::strcmp(mapName, g_waterExportedMap) != 0);
+    const bool countChanged = (static_cast<int32_t>(g_waterVolumes.size()) != g_waterExportedCount);
+    const bool geomChanged  = (geomHash != g_waterExportedGeomHash);
+    if (!g_waterExportedForWorld || worldChanged || mapChanged || countChanged || geomChanged) {
+        ++g_waterExportRev;
+        g_waterExportedCount    = static_cast<int32_t>(g_waterVolumes.size());
+        g_waterExportedGeomHash = geomHash;
+        g_waterExportedForWorld = true;
+        std::snprintf(g_waterExportedMap, sizeof(g_waterExportedMap), "%s", mapName);
+
+        std::string payload;
+        payload.reserve(128u + g_waterVolumes.size() * 112u);
+        char line[256];
+        int hdrLen = std::snprintf(line, sizeof(line), "MAP=%s|COUNT=%d|REV=%d\n",
+                                   mapName, g_waterExportedCount, g_waterExportRev);
+        if (hdrLen > 0) payload.append(line, static_cast<size_t>(hdrLen));
+
+        for (const auto& v : g_waterVolumes) {
+            int rowLen = std::snprintf(line, sizeof(line),
+                "%.1f|%.1f|%.1f|%.1f|%.1f|%.1f|%.5f|%.5f|%.5f|%.5f|%.1f|%s\n",
+                v.cx, v.cy, v.cz, v.ex, v.ey, v.ez,
+                v.ux, v.uy, v.vx, v.vy, v.topZ, v.name);
+            if (rowLen > 0) payload.append(line, static_cast<size_t>(rowLen));
+        }
+
+        WriteTextFileAtomic(g_waterVolumesTmpPath, g_waterVolumesPath, payload.data(), payload.size());
+        LogMsg("[Water] Exported %d live water volumes (maxSpan=%.0fm) rev=%d map=%s",
+               g_waterExportedCount, maxSpanCm * 0.01f, g_waterExportRev, mapName);
+    }
+}
+
+// Fast O(N) NavMesh underwater predicate registered via HLLNav::SetWaterCheckCallback.
+// Returns true for submerged riverbed/canal ground (>85cm below live water surface),
+// leaving bridges above water and shallow puddles (<=85cm) walkable!
+bool NavWaterCheckCallback(float x, float y, float z) {
+    if (g_waterVolumes.empty()) return false;
+    for (const auto& w : g_waterVolumes) {
+        if (x < w.aabbMinX || x > w.aabbMaxX || y < w.aabbMinY || y > w.aabbMaxY) continue;
+        if (z >= w.topZ - 85.0f) continue;
+        const float minZ = (w.ez < 90.0f) ? (w.topZ - 1800.0f) : (w.bottomZ - 350.0f);
+        if (z < minZ) continue;
+        const float dx = x - w.cx;
+        const float dy = y - w.cy;
+        const float du = dx * w.ux + dy * w.uy;
+        const float dv = dx * w.vx + dy * w.vy;
+        if (std::fabs(du) <= w.ex && std::fabs(dv) <= w.ey) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TraceWorldGroundZ(void* world, float x, float y, float refZ, float& outGroundZ) {
+    outGroundZ = refZ;
+    if (!world || !g_fnWorldLineTrace || !g_pDefaultRespParam) return false;
+    struct alignas(16) { WaterTraceQueryParams p; uint8_t tail[32]; } qbuf{};
+    WaterTraceHitResult hit{};
+    // Start 5m above refZ to stay beneath tall tree canopies/roofs while catching uphill banks & bridge decks
+    const UEVec3 startLow{ x, y, refZ + 500.0f };
+    const UEVec3 endPt{ x, y, refZ - 2500.0f };
+    if (g_fnWorldLineTrace(world, &hit, &startLow, &endPt, 0 /*ECC_WorldStatic*/, &qbuf.p, g_pDefaultRespParam) &&
+        (hit.flags & 1u) != 0u && (hit.flags & 2u) == 0u && std::isfinite(hit.impactPoint.z)) {
+        outGroundZ = hit.impactPoint.z;
+        return true;
+    }
+    // Retry higher if refZ+500 started inside a tall hill/embankment
+    hit = WaterTraceHitResult{};
+    const UEVec3 startHigh{ x, y, refZ + 2200.0f };
+    if (g_fnWorldLineTrace(world, &hit, &startHigh, &endPt, 0 /*ECC_WorldStatic*/, &qbuf.p, g_pDefaultRespParam) &&
+        (hit.flags & 1u) != 0u && (hit.flags & 2u) == 0u && std::isfinite(hit.impactPoint.z)) {
+        outGroundZ = hit.impactPoint.z;
+        return true;
+    }
+    return false;
+}
+
+struct WaterPointEval {
+    bool  inWater = false;
+    float depthCm = 0.0f;
+    float topZ    = -99999.0f;
+};
+
+WaterPointEval EvaluateWaterAtPointNative(void* world, float x, float y, float z) {
+    WaterPointEval res{};
+
+    // 1. Native engine AHLLWaterVolume::FindWaterVolume (UWorld::OverlapMultiByObjectType)
+    if (world && g_fnFindWaterVolume) {
+        static constexpr UEQuat kIdentQuat = { 0.0f, 0.0f, 0.0f, 1.0f };
+        const UECollisionShape sphereShape = { 2 /*Sphere*/, { 25.0f, 0.0f, 0.0f } };
+        const UEVec3 probes[2] = {
+            { x, y, z },
+            { x, y, z - 55.0f }, // Catches waterline edges within +55cm above water surface
+        };
+        for (int pi = 0; pi < 2; ++pi) {
+            void* vol = g_fnFindWaterVolume(world, &probes[pi], &kIdentQuat, &sphereShape);
+            if (!IsSafeUObjectLive(vol)) continue;
+            const auto* vb = reinterpret_cast<const uint8_t*>(vol);
+            void* surfPlane = *reinterpret_cast<void* const*>(vb + 0x280);
+            void* waterBox  = *reinterpret_cast<void* const*>(vb + 0x270);
+            float surfZ = -99999.0f;
+            float depth = 0.0f;
+            if (IsSafeUObjectLive(surfPlane) && g_fnWaterGetPlaneHeightWS) {
+                const float wsZ = g_fnWaterGetPlaneHeightWS(vol);
+                if (std::isfinite(wsZ)) surfZ = wsZ;
+            }
+            if (IsSafeUObjectLive(surfPlane) && IsSafeUObjectLive(waterBox) && g_fnWaterGetDepth) {
+                const float d = g_fnWaterGetDepth(vol, z);
+                if (std::isfinite(d) && d > 0.0f) depth = d;
+            }
+            if (surfZ > -90000.0f) {
+                if (pi == 0 && z < surfZ && (surfZ - z) > depth) {
+                    // Direct overlap deeper than BoxExtent.Z still reports true submergence depth
+                    depth = surfZ - z;
+                }
+                if (depth > 15.0f || z <= surfZ + 55.0f) {
+                    res.inWater = true;
+                    if (depth > res.depthCm) res.depthCm = depth;
+                    if (surfZ > res.topZ)    res.topZ    = surfZ;
+                }
+            } else if (pi == 0) {
+                res.inWater = true;
+                if (res.depthCm < 20.0f) res.depthCm = 20.0f;
+                if (z > res.topZ)        res.topZ    = z;
+            }
+            if (res.inWater) break;
+        }
+    }
+
+    // 2. Exact OBB check against all scanned live water volumes (covers APhysicsVolume(bWaterVolume) + margin)
+    for (const auto& w : g_waterVolumes) {
+        if (x < w.aabbMinX - 80.0f || x > w.aabbMaxX + 80.0f ||
+            y < w.aabbMinY - 80.0f || y > w.aabbMaxY + 80.0f) {
+            continue;
+        }
+        const float minZ = (w.ez < 90.0f) ? (w.topZ - 1800.0f) : (w.bottomZ - 450.0f);
+        if (z < minZ || z > w.topZ + 55.0f) continue;
+
+        const float dx = x - w.cx;
+        const float dy = y - w.cy;
+        const float du = dx * w.ux + dy * w.uy;
+        const float dv = dx * w.vx + dy * w.vy;
+        if (std::fabs(du) <= w.ex + 40.0f && std::fabs(dv) <= w.ey + 40.0f) {
+            const float d = std::max(0.0f, w.topZ - z);
+            if (d > 15.0f || z <= w.topZ + 55.0f) {
+                res.inWater = true;
+                if (d > res.depthCm)   res.depthCm = d;
+                if (w.topZ > res.topZ) res.topZ    = w.topZ;
+            }
+        }
+    }
+
+    return res;
+}
+
+void PollGrSiteRequest(void* world) {
+    if (!g_waterApiVerified || g_grSiteReqPath[0] == L'\0' || !IsSafeUObjectLive(world)) return;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(g_grSiteReqPath, GetFileExInfoStandard, &fad)) {
+        return; // Zero cost when absent
+    }
+    if (fad.ftLastWriteTime.dwLowDateTime  == g_grSiteLastWriteTime.dwLowDateTime &&
+        fad.ftLastWriteTime.dwHighDateTime == g_grSiteLastWriteTime.dwHighDateTime &&
+        fad.nFileSizeLow == g_grSiteLastFileSize) {
+        return;
+    }
+
+    HANDLE hFile = CreateFileW(g_grSiteReqPath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    char buf[256] = {};
+    DWORD bytesRead = 0;
+    const BOOL okRead = ReadFile(hFile, buf, sizeof(buf) - 1, &bytesRead, nullptr);
+    CloseHandle(hFile);
+    if (!okRead || bytesRead == 0) return;
+    buf[bytesRead] = '\0';
+
+    long long reqSeq = -1;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+    if (std::sscanf(buf, "%lld|%f|%f|%f|%f|%f|%f", &reqSeq, &x, &y, &z, &gx, &gy, &gz) != 7) {
+        return; // Possibly mid-write; retry next frame
+    }
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {
+        return;
+    }
+
+    g_grSiteLastWriteTime = fad.ftLastWriteTime;
+    g_grSiteLastFileSize  = fad.nFileSizeLow;
+    if (reqSeq == g_grSiteLastReqSeq) return;
+    g_grSiteLastReqSeq = reqSeq;
+
+    // a) Evaluate center + 4-way 450cm halo (ground-probed to catch canal drops right off banks!)
+    WaterPointEval combined = EvaluateWaterAtPointNative(world, x, y, z);
+    static constexpr float kHaloOffsets[4][2] = {
+        {  450.0f,    0.0f },
+        { -450.0f,    0.0f },
+        {    0.0f,  450.0f },
+        {    0.0f, -450.0f },
+    };
+    for (int hi = 0; hi < 4; ++hi) {
+        const float hx = x + kHaloOffsets[hi][0];
+        const float hy = y + kHaloOffsets[hi][1];
+        float hz = z;
+        TraceWorldGroundZ(world, hx, hy, z, hz);
+        const WaterPointEval hw = EvaluateWaterAtPointNative(world, hx, hy, hz);
+        if (hw.inWater) {
+            combined.inWater = true;
+            if (hw.depthCm > combined.depthCm) combined.depthCm = hw.depthCm;
+            if (hw.topZ > combined.topZ)       combined.topZ    = hw.topZ;
+        }
+    }
+
+    // b) Recast NavMesh connectivity check (projecting endpoints onto walkable NavMesh first)
+    HLLNav::Vec3 navStart{ x, y, z };
+    HLLNav::Vec3 navGoal{ gx, gy, gz };
+    HLLNav::Vec3 proj{};
+    if (HLLNav::ProjectToNavMesh(navStart, 1200.0f, 1600.0f, proj)) navStart = proj;
+    if (HLLNav::ProjectToNavMesh(navGoal,  1200.0f, 1600.0f, proj)) navGoal  = proj;
+    const bool navConnected = HLLNav::HasConnectedPath(navStart, navGoal, false);
+
+    // c) Straight-line cross-river/canal water blocker check (15m sampling across 15%..85% of segment)
+    bool straightWaterBlocked = false;
+    const float segDx = gx - x;
+    const float segDy = gy - y;
+    const float segDist = std::hypot(segDx, segDy);
+    if (segDist >= 1500.0f) {
+        const float spanDist = segDist * 0.70f;
+        const int steps = std::clamp(static_cast<int>(std::ceil(spanDist / 1500.0f)), 3, 48);
+        int consecWater = 0;
+        for (int si = 0; si <= steps; ++si) {
+            const float t = 0.15f + 0.70f * (static_cast<float>(si) / static_cast<float>(steps));
+            const float sx = x + segDx * t;
+            const float sy = y + segDy * t;
+            const float szRef = z + (gz - z) * t;
+            float sgz = szRef;
+            TraceWorldGroundZ(world, sx, sy, szRef, sgz);
+            const WaterPointEval sw = EvaluateWaterAtPointNative(world, sx, sy, sgz);
+            if (sw.inWater) {
+                if (sw.depthCm > 95.0f) {
+                    straightWaterBlocked = true;
+                    break;
+                }
+                ++consecWater;
+                if (consecWater >= 2) {
+                    straightWaterBlocked = true;
+                    break;
+                }
+            } else {
+                consecWater = 0;
+            }
+        }
+    }
+
+    char outLine[160];
+    const int outLen = std::snprintf(outLine, sizeof(outLine), "%lld|%d|%.1f|%.1f|%d|%d\n",
+        reqSeq,
+        combined.inWater ? 1 : 0,
+        combined.inWater ? combined.depthCm : 0.0f,
+        combined.inWater ? combined.topZ : -99999.0f,
+        navConnected ? 1 : 0,
+        straightWaterBlocked ? 1 : 0);
+    if (outLen > 0) {
+        WriteTextFileAtomic(g_grSiteResTmpPath, g_grSiteResPath, outLine, static_cast<size_t>(outLen));
     }
 }
 
@@ -3439,11 +5701,6 @@ bool StrEqualsCI_Local(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
-inline bool IsValidAlignedPtr(const void* p) {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    return a >= 0x10000ULL && a < 0x00007FFFFFFFFFFFULL && (a & 0x7ULL) == 0ULL;
-}
-
 // ---------------------------------------------------------------------------
 // Item 7: Leave-Game / World-Teardown Freeze Safety Guard
 //   Polls leaving_match.flag at most every ~100ms via GetTickCount64() and checks
@@ -3498,13 +5755,14 @@ void ClearAllCachedRawPointersForLeave(bool resetSubEngines) {
     g_lastHumanHitPawn          = nullptr;
     g_lastHumanHitCounter       = 0;
     g_lastHumanHitHP            = 100.0f;
-    g_humanDeployPending        = false;
-    g_humanDeployPC             = nullptr;
-    g_humanDeploySpawn          = nullptr;
-    g_humanDeployAttempts       = 0;
-    g_humanDeployHasLoc         = false;
-    g_pinPawn                   = nullptr;
-    g_pinUntil                  = 0.0f;
+    g_deployWatchdogs.clear();
+    g_clientBotSyncWorld        = nullptr;
+    g_clientPlayerIndCls        = nullptr;
+    g_clientMedicIndCls         = nullptr;
+    g_clientCritIndCls          = nullptr;
+    g_obsF7PrevDown             = false;
+    g_obsHidDeployScreen        = false;
+    g_obsPatchedActive          = false;
     g_foliageOrig.clear();
     g_lastFoliageWorld          = nullptr;
     g_lastFoliageMode           = -1;
@@ -3528,6 +5786,7 @@ void ClearAllCachedRawPointersForLeave(bool resetSubEngines) {
     g_tankOpticCvarBoostActive  = false;
     g_lastTankOpticClearLogMs   = 0;
     g_bombRunTemplateCache.clear();
+    ResetWaterAndGrSiteState(true);
     ResetAiCommanderState(true);
     if (resetSubEngines) {
         HLLNav::FlushDiskCache(true);
@@ -4127,20 +6386,20 @@ void SuppressLocalHumanNonMgMount(void* thisGS, void* activePC) {
     if (!spcCls || !chrCls) return;
 
     void* pc = nullptr;
-    if (activePC && IsSafeUObjectLive(activePC) && IsA_Fast(activePC, spcCls)) {
+    if (activePC && IsSafeUObjectLive(activePC) && IsA_Fast(activePC, spcCls) && IsLocalPlayerControllerSafe(activePC)) {
         pc = activePC;
     } else if (thisGS && IsSafeUObjectLive(thisGS) && psCls) {
         auto* gs = reinterpret_cast<const uint8_t*>(thisGS);
         void* const* roster = *reinterpret_cast<void* const* const*>(gs + 0x238);
         const int32_t count = *reinterpret_cast<const int32_t*>(gs + 0x240);
-        if (IsValidAlignedPtr(roster) && count > 0 && count <= 512) {
+        if (IsValidAlignedPtr(roster) && count > 0 && count <= 16384) {
             for (int32_t i = 0; i < count; ++i) {
                 void* ps = roster[i];
                 if (!ps || !IsSafeUObjectLive(ps) || !IsA_Fast(ps, psCls)) continue;
                 auto* psb = reinterpret_cast<const uint8_t*>(ps);
                 if ((*(psb + 0x22A) & 0x08u) != 0u) continue; // skip bots
                 void* own = *reinterpret_cast<void* const*>(psb + 0xE0);
-                if (own && IsSafeUObjectLive(own) && IsA_Fast(own, spcCls)) {
+                if (own && IsSafeUObjectLive(own) && IsA_Fast(own, spcCls) && IsLocalPlayerControllerSafe(own)) {
                     pc = own;
                     break;
                 }
@@ -4176,7 +6435,7 @@ void UnlockAllLoadouts(void* world, bool onDeployScreen, bool forceScan = false)
         return;
     }
 
-    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + kRva_GUObjectArray_NumElements);
+    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + ResolveRva(kRva_GUObjectArray_NumElements));
     if (numElements <= 0 || numElements > 4 * 1024 * 1024) return;
 
     const DWORD nowMs = GetTickCount();
@@ -4184,12 +6443,13 @@ void UnlockAllLoadouts(void* world, bool onDeployScreen, bool forceScan = false)
     const bool noAssetsYet  = (g_lastLoadoutAssetsSeen == 0) && ((nowMs - g_lastLoadoutScanMs) >= 1500u);
     const bool grewEnough   = (numElements >= g_lastLoadoutUnlockObjCount + 256) && ((nowMs - g_lastLoadoutScanMs) >= 2500u);
     const bool deployRescan = onDeployScreen && (numElements != g_lastLoadoutUnlockObjCount) && ((nowMs - g_lastLoadoutScanMs) >= 2000u);
-    if (!forceScan && !isNewWorld && !noAssetsYet && !grewEnough && !deployRescan) return;
+    const bool factionRescan = HLLFaction::HasActiveOverride() && (numElements != g_lastLoadoutUnlockObjCount) && ((nowMs - g_lastLoadoutScanMs) >= 800u);
+    if (!forceScan && !isNewWorld && !noAssetsYet && !grewEnough && !deployRescan && !factionRescan) return;
 
     void* teamLoadoutsCls = g_fnTeamLoadoutsStaticClass();
     if (!teamLoadoutsCls || !IsSafeUObjectLive(teamLoadoutsCls)) return;
 
-    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + kRva_GUObjectArray_Objects);
+    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + ResolveRva(kRva_GUObjectArray_Objects));
     if (!objects || !IsValidAlignedPtr(objects)) return;
 
     int32_t assetsSeen     = 0;
@@ -4245,14 +6505,14 @@ void UnlockAllLoadouts(void* world, bool onDeployScreen, bool forceScan = false)
 
                     if (avail == 1u) {
                         avail     = 0u; // LA_Unlockable -> LA_Always
-                        reqCareer = 1u;
-                        reqRole   = 1u;
+                        reqCareer = 0u;
+                        reqRole   = 0u;
                         ++unlockedNow;
                         if (r == 13) ++cmdUnlockedNow;
                     } else if (avail == 0u) {
-                        if (reqCareer > 1u || reqRole > 1u) {
-                            reqCareer = 1u;
-                            reqRole   = 1u;
+                        if (reqCareer > 0u || reqRole > 0u) {
+                            reqCareer = 0u;
+                            reqRole   = 0u;
                             ++clampedReqs;
                         }
                     } else if (avail == 2u) {
@@ -4298,8 +6558,8 @@ void CountLiveTankScopeWidgets(int32_t& outGunnerUI, int32_t& outGunnerUIVis,
     void* scopeWCls   = g_fnHLLScopeWidgetStaticClass   ? g_fnHLLScopeWidgetStaticClass()   : nullptr;
     if (!gunnerUICls && !scopeWCls) return;
 
-    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + kRva_GUObjectArray_NumElements);
-    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + kRva_GUObjectArray_Objects);
+    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + ResolveRva(kRva_GUObjectArray_NumElements));
+    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + ResolveRva(kRva_GUObjectArray_Objects));
     if (!objects || !IsValidAlignedPtr(objects) || numElements <= 0 || numElements > 4 * 1024 * 1024) return;
 
     const int32_t maxChunks = std::min<int32_t>((numElements + 0xFFFF) >> 16, 1024);
@@ -4340,20 +6600,20 @@ void MaintainLocalHumanTankSeatOptics(void* thisGS, void* activePC, void* world,
     if (!spcCls || !chrCls) return;
 
     void* pc = nullptr;
-    if (activePC && IsSafeUObjectLive(activePC) && IsA_Fast(activePC, spcCls)) {
+    if (activePC && IsSafeUObjectLive(activePC) && IsA_Fast(activePC, spcCls) && IsLocalPlayerControllerSafe(activePC)) {
         pc = activePC;
     } else if (thisGS && IsSafeUObjectLive(thisGS) && psCls) {
         const auto* gs = reinterpret_cast<const uint8_t*>(thisGS);
         void* const* roster = *reinterpret_cast<void* const* const*>(gs + 0x238);
         const int32_t count = *reinterpret_cast<const int32_t*>(gs + 0x240);
-        if (IsValidAlignedPtr(roster) && count > 0 && count <= 512) {
+        if (IsValidAlignedPtr(roster) && count > 0 && count <= 16384) {
             for (int32_t i = 0; i < count; ++i) {
                 void* ps = roster[i];
                 if (!ps || !IsSafeUObjectLive(ps) || !IsA_Fast(ps, psCls)) continue;
                 const auto* psb = reinterpret_cast<const uint8_t*>(ps);
                 if ((*(psb + 0x22A) & 0x08u) != 0u) continue;
                 void* own = *reinterpret_cast<void* const*>(psb + 0xE0);
-                if (own && IsSafeUObjectLive(own) && IsA_Fast(own, spcCls)) {
+                if (own && IsSafeUObjectLive(own) && IsA_Fast(own, spcCls) && IsLocalPlayerControllerSafe(own)) {
                     pc = own;
                     break;
                 }
@@ -5039,7 +7299,7 @@ void TickAiCommander(void* thisGS, float worldTime) {
     void* psCls   = g_fnPSStaticClass ? g_fnPSStaticClass() : nullptr;
     void* charCls = g_fnShooterCharStaticClass ? g_fnShooterCharStaticClass() : nullptr;
     void* spcCls  = g_fnSPCStaticClass ? g_fnSPCStaticClass() : nullptr;
-    if (!psData || psNum <= 0 || psNum > 512 || !psCls || !charCls) return;
+    if (!psData || psNum <= 0 || psNum > 16384 || !psCls || !charCls) return;
 
     struct UnitPt {
         void*   pawn;
@@ -5190,8 +7450,8 @@ void TickAiCommander(void* thisGS, float worldTime) {
         }
     }
 
-    const float* inv2D = reinterpret_cast<const float*>(g_gameBase + kRva_InvalidPlacementPos2D);
-    const float* inv3D = reinterpret_cast<const float*>(g_gameBase + kRva_InvalidWorldPos3D);
+    const float* inv2D = reinterpret_cast<const float*>(g_gameBase + ResolveRva(kRva_InvalidPlacementPos2D));
+    const float* inv3D = reinterpret_cast<const float*>(g_gameBase + ResolveRva(kRva_InvalidWorldPos3D));
 
     // Pre-pass: track ActivationCounter (+0x338) on BOTH teams' offensive abilities so Human Commander
     // strike orders immediately broadcast AirStrikeNotice to friendly AI infantry & update peer pacing!
@@ -5261,6 +7521,8 @@ void TickAiCommander(void* thisGS, float worldTime) {
 
     for (int ti = 0; ti < 2; ++ti) {
         const uint8_t team = teamOrder[ti];
+        // Zombie Mod: zombie team NEVER uses any AI Commander skills (bombing, precision, strafe, artillery)
+        if (g_cfgZombieTeam == static_cast<int>(team)) continue;
         void*   abData = *reinterpret_cast<void**>(gs + (team == 1 ? 0x670 : 0x680));
         int32_t abNum  = *reinterpret_cast<int32_t*>(gs + (team == 1 ? 0x678 : 0x688));
         if (!abData || abNum <= 0 || abNum > 128) continue;
@@ -7058,7 +9320,7 @@ void UpdateMatchTimerOverrides(void* thisGS, void* world, float worldTime) {
     auto* gsBytes = reinterpret_cast<uint8_t*>(thisGS);
 
     const uint64_t curMatchState = *reinterpret_cast<const uint64_t*>(gmBytes + 0x2C0);
-    const uint64_t msInProgress  = *reinterpret_cast<const uint64_t*>(g_gameBase + kRva_MatchState_InProgress);
+    const uint64_t msInProgress  = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_MatchState_InProgress));
     if (curMatchState != msInProgress) return;
 
     int32_t inPlay = 0, axisOwned = 0, alliesOwned = 0;
@@ -7717,6 +9979,15 @@ void PollAutoTestAdvance(void* thisGS, void* world, float worldTime, DWORD nowMs
 //   DefenderSectors (+0x5D0) via 0x00A8FF30 before engine calls UpdateCapturableSectors().
 // ---------------------------------------------------------------------------
 void Hook_Offensive_InitSectors(void* thisGM) {
+    if (thisGM && g_fnGetNetMode && g_fnGetNetMode(thisGM) == 2) {
+        void** gmVtbl = *reinterpret_cast<void***>(thisGM);
+        auto fnGetWorld = IsValidAlignedPtr(gmVtbl)
+            ? reinterpret_cast<FnPtr1>(gmVtbl[0x150 / sizeof(void*)]) : nullptr;
+        void* world = fnGetWorld ? fnGetWorld(thisGM) : nullptr;
+        void* gs = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(thisGM) + 0x280);
+        RefreshFactionOverridesFromIni();
+        HLLFaction::OnListenServerTick(world, gs, true);
+    }
     if (g_fnOrigOffInitSectors) g_fnOrigOffInitSectors(thisGM);
     if (!thisGM || !g_fnGetNetMode || g_fnGetNetMode(thisGM) != 2) return;
     auto* gmBytes = reinterpret_cast<uint8_t*>(thisGM);
@@ -7832,6 +10103,15 @@ void Hook_Offensive_InitSectors(void* thisGM) {
 //   with UE4-allocated FStrings for the chosen 5-row layout.
 // ---------------------------------------------------------------------------
 void Hook_Warfare_InitSectors(void* thisGM) {
+    if (thisGM && g_fnGetNetMode && g_fnGetNetMode(thisGM) == 2) {
+        void** gmVtbl = *reinterpret_cast<void***>(thisGM);
+        auto fnGetWorld = IsValidAlignedPtr(gmVtbl)
+            ? reinterpret_cast<FnPtr1>(gmVtbl[0x150 / sizeof(void*)]) : nullptr;
+        void* world = fnGetWorld ? fnGetWorld(thisGM) : nullptr;
+        void* gs = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(thisGM) + 0x280);
+        RefreshFactionOverridesFromIni();
+        HLLFaction::OnListenServerTick(world, gs, true);
+    }
     if (g_fnOrigWarInitSectors) g_fnOrigWarInitSectors(thisGM);
     if (!thisGM || !g_fnGetNetMode || g_fnGetNetMode(thisGM) != 2) return;
     auto* gmBytes = reinterpret_cast<uint8_t*>(thisGM);
@@ -7971,29 +10251,36 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
                              frameWorldTime < g_activeMapLastWorldTime - 5.0f);
     if (mapChanged) {
         ResetPerMapState(thisGS, frameWorld, std::isfinite(frameWorldTime) ? frameWorldTime : 0.0f, true);
+        RefreshFactionOverridesFromIni();
     } else if (std::isfinite(frameWorldTime)) {
         g_activeMapLastWorldTime = frameWorldTime;
     }
+    HLLFaction::OnListenServerTick(frameWorld, thisGS, true);
 
-    // Only use the panel in a local authority world with at most one human.
+    // Allow multi-human authority when LanEnabled=1 or PvEServerMode=1 (otherwise strict 1-human solo gate).
     auto** roster = *reinterpret_cast<void***>(gs + 0x238);
     const int count = *reinterpret_cast<int*>(gs + 0x240);
-    if (!roster || count < 1 || count > 512) {
+    if (!roster || count < 1 || count > 16384) {
         g_soloSingleHumanActive = false;
+        g_lastLiveHumans = 0;
         return;
     }
+    const int maxAllowedHumans = (g_cfgLanEnabled != 0 || g_cfgPvEServerMode != 0)
+        ? std::clamp(g_cfgLanMaxPlayers, 2, 32) : 1;
     int humans = 0;
-    for (int i=0; i<count; ++i) {
-        if (roster[i] && !(static_cast<uint8_t*>(roster[i])[0x22A] & 8u) && ++humans > 1) {
+    for (int i = 0; i < count; ++i) {
+        if (roster[i] && !(static_cast<uint8_t*>(roster[i])[0x22A] & 8u) && ++humans > maxAllowedHumans) {
             g_soloSingleHumanActive = false;
+            g_lastLiveHumans = humans;
             return;
         }
     }
+    g_lastLiveHumans = humans;
     g_soloSingleHumanActive = true;
     if (!g_packagesDumped && g_packagesPath[0] != L'\0' && g_gameBase != 0 &&
-        *reinterpret_cast<const uint8_t*>(g_gameBase + kRva_bNamePoolInitialized) != 0) {
+        *reinterpret_cast<const uint8_t*>(g_gameBase + ResolveRva(kRva_bNamePoolInitialized)) != 0) {
         g_packagesDumped = true;
-        const auto* pool = reinterpret_cast<const uint8_t*>(g_gameBase + kRva_NamePoolData);
+        const auto* pool = reinterpret_cast<const uint8_t*>(g_gameBase + ResolveRva(kRva_NamePoolData));
         const uint32_t curBlock  = *reinterpret_cast<const uint32_t*>(pool + 0x08);
         const uint32_t curCursor = *reinterpret_cast<const uint32_t*>(pool + 0x0C);
         if (curBlock < 8192u && curCursor <= 0x20000u) {
@@ -8249,6 +10536,102 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
                 LogMsg("TanksEnabled updated: %d -> %d", tcfg.tanksEnabled ? 1 : 0, newTanksEn ? 1 : 0);
             }
             tcfg.tanksEnabled = newTanksEn;
+            const bool newSpgEn = setting("spgenabled", 1, 0, 1) != 0;
+            tcfg.spgEnabled = newSpgEn;
+            const bool newForbidAt = setting("forbidaiatweapons", 0, 0, 1) != 0;
+            config.forbidAiAtWeapons = newForbidAt;
+            const int newPlayerTankGod = setting("playertankgod", 0, 0, 1);
+            g_cfgPlayerTankGod = newPlayerTankGod;
+            const bool newDefSpGrRespawn = setting("defspgrrespawn", 1, 0, 1) != 0;
+            const int  newDefSpGrSec     = setting("defspgrrespawnsec", 120, 30, 900);
+            config.enableDefSpGrRespawn  = newDefSpGrRespawn;
+            config.defSpGrRespawnSec     = newDefSpGrSec;
+            const int newAllowBombTankGr = setting("allowbombtankdestroygr", 1, 0, 1);
+            g_cfgAllowBombTankDestroyGR  = newAllowBombTankGr;
+            const int newTankAmmo        = HLLAI::NormalizeTankAmmoMode(setting("tankammo", 0, 0, 2));
+            g_cfgTankAmmo                = newTankAmmo;
+            if (!g_req25CfgLogged ||
+                newSpgEn != g_lastLoggedSpgEnabled ||
+                newForbidAt != g_lastLoggedForbidAt ||
+                newPlayerTankGod != g_lastLoggedPlayerTankGod ||
+                newDefSpGrRespawn != g_lastLoggedDefSpGrRespawn ||
+                newDefSpGrSec != g_lastLoggedDefSpGrSec ||
+                newAllowBombTankGr != g_lastLoggedAllowBombTankGr ||
+                newTankAmmo != g_lastLoggedTankAmmo) {
+                g_req25CfgLogged            = true;
+                g_lastLoggedSpgEnabled      = newSpgEn;
+                g_lastLoggedForbidAt        = newForbidAt;
+                g_lastLoggedPlayerTankGod   = newPlayerTankGod;
+                g_lastLoggedDefSpGrRespawn  = newDefSpGrRespawn;
+                g_lastLoggedDefSpGrSec      = newDefSpGrSec;
+                g_lastLoggedAllowBombTankGr = newAllowBombTankGr;
+                g_lastLoggedTankAmmo        = newTankAmmo;
+                LogMsg("SoloConfig: SpgEnabled=%d ForbidAiAtWeapons=%d PlayerTankGod=%d DefSpGrRespawn=%d(%ds) AllowBombTankDestroyGR=%d TankAmmo=%d",
+                    newSpgEn ? 1 : 0, newForbidAt ? 1 : 0, newPlayerTankGod,
+                    newDefSpGrRespawn ? 1 : 0, newDefSpGrSec, newAllowBombTankGr, newTankAmmo);
+            }
+            const int prevFreeTeamSwitch   = g_cfgFreeTeamSwitch;
+            const int prevInstantFreeBuild = g_cfgInstantFreeBuild;
+            const int newFreeTeamSwitch    = setting("freeteamswitch", 1, 0, 1);
+            const int newInstantFreeBuild  = setting("instantfreebuild", 1, 0, 1);
+            const int newFreeSatchelPlace  = setting("freesatchelplace", 1, 0, 1);
+            const int newFactionTeam1      = setting("factionteam1", 0, 0, HLLFaction::kOptMax);
+            const int newFactionTeam2      = setting("factionteam2", 0, 0, HLLFaction::kOptMax);
+            g_cfgFreeTeamSwitch   = newFreeTeamSwitch;
+            g_cfgInstantFreeBuild = newInstantFreeBuild;
+            g_cfgFreeSatchelPlace = newFreeSatchelPlace;
+            g_cfgFactionTeam1     = newFactionTeam1;
+            g_cfgFactionTeam2     = newFactionTeam2;
+            HLLFaction::SetOverrides(newFactionTeam1, newFactionTeam2);
+            const int newLanEnabled       = setting("lanenabled", 0, 0, 1);
+            const int newPvEServerMode    = setting("pveservermode", 0, 0, 1);
+            const int newLanMaxPlayers    = setting("lanmaxplayers", 16, 2, 32);
+            const int newLanForceSameTeam = setting("lanforcesameteam", 1, 0, 1);
+            g_cfgLanEnabled       = newLanEnabled;
+            g_cfgPvEServerMode    = newPvEServerMode;
+            g_cfgLanMaxPlayers    = newLanMaxPlayers;
+            g_cfgLanForceSameTeam = newLanForceSameTeam;
+            if (g_soloSettings[0] != L'\0') {
+                GetPrivateProfileStringW(L"Solo", L"LanPassword", L"", g_cfgLanPassword,
+                    static_cast<DWORD>(sizeof(g_cfgLanPassword) / sizeof(wchar_t)), g_soloSettings);
+            }
+            if (!g_lanCfgLogged ||
+                newLanEnabled != g_lastLoggedLanEnabled ||
+                newPvEServerMode != g_lastLoggedPvEServer ||
+                newLanMaxPlayers != g_lastLoggedLanMaxPlayers) {
+                g_lanCfgLogged            = true;
+                g_lastLoggedLanEnabled    = newLanEnabled;
+                g_lastLoggedPvEServer     = newPvEServerMode;
+                g_lastLoggedLanMaxPlayers = newLanMaxPlayers;
+                LogMsg("[LAN] SoloConfig: LanEnabled=%d PvEServerMode=%d LanMaxPlayers=%d ForceSameTeam=%d HasPassword=%d",
+                    newLanEnabled, newPvEServerMode, newLanMaxPlayers, newLanForceSameTeam,
+                    g_cfgLanPassword[0] != L'\0' ? 1 : 0);
+            }
+            if (newFreeTeamSwitch != prevFreeTeamSwitch) {
+                ApplyTeamSwitchSandbox(thisGS, newFreeTeamSwitch != 0);
+            }
+            if (newInstantFreeBuild != prevInstantFreeBuild) {
+                ReapplyAllTrackedDispensers(newInstantFreeBuild != 0);
+                if (frameWorld && IsSafeUObjectLive(frameWorld)) {
+                    SyncUpgradeDataSupplies(frameWorld, newInstantFreeBuild != 0, true);
+                }
+            }
+            if (!g_p2NewCfgLogged ||
+                newFreeTeamSwitch != g_lastLoggedFreeTeamSwitch ||
+                newInstantFreeBuild != g_lastLoggedInstantFreeBuild ||
+                newFreeSatchelPlace != g_lastLoggedFreeSatchelPlace ||
+                newFactionTeam1 != g_lastLoggedFactionTeam1 ||
+                newFactionTeam2 != g_lastLoggedFactionTeam2) {
+                g_p2NewCfgLogged             = true;
+                g_lastLoggedFreeTeamSwitch   = newFreeTeamSwitch;
+                g_lastLoggedInstantFreeBuild = newInstantFreeBuild;
+                g_lastLoggedFreeSatchelPlace = newFreeSatchelPlace;
+                g_lastLoggedFactionTeam1     = newFactionTeam1;
+                g_lastLoggedFactionTeam2     = newFactionTeam2;
+                LogMsg("SoloConfig(P2): FreeTeamSwitch=%d InstantFreeBuild=%d FreeSatchelPlace=%d FactionTeam1=%d FactionTeam2=%d",
+                    newFreeTeamSwitch, newInstantFreeBuild, newFreeSatchelPlace,
+                    newFactionTeam1, newFactionTeam2);
+            }
             tcfg.tankRangeCm = static_cast<float>(setting("tankrange", 300, 30, 800)) * 100.0f;
             const bool newArmorBalance = setting("armorbalance", 1, 0, 1) != 0;
             const int  newBalanceScore = setting("balancescore", 6, 3, 12);
@@ -8398,6 +10781,79 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
             const int newMapInf = setting("mapenemyinfantry", 1, 0, 1);
             const int newMapVeh = setting("mapenemyvehicles", 1, 0, 1);
             const int newMapSpw = setting("mapenemyspawns", 1, 0, 1);
+            g_cfgUniformMode         = setting("uniformmode", 0, 0, 1);
+            g_cfgBotHeadMode         = setting("botheadmode", 0, 0, 6);
+            g_cfgGerUniform          = setting("geruniform", 0, 0, 6);
+            g_cfgUsUniform           = setting("usuniform", 0, 0, 5);
+            g_cfgRusUniform          = setting("rusuniform", 0, 0, 9);
+            g_cfgGerHelmet           = setting("gerhelmet", 0, 0, 8);
+            g_cfgUsHelmet            = setting("ushelmet", 0, 0, 6);
+            g_cfgRusHelmet           = setting("rushelmet", 0, 0, 6);
+            g_cfgGbHelmet            = setting("gbhelmet", 0, 0, 2);
+            g_cfgDakHelmet           = setting("dakhelmet", 0, 0, 3);
+            g_cfgGbDesertHelmet      = setting("gbdeserthelmet", 0, 0, 2);
+            g_cfgLanHumanTeam        = setting("lanhumanteam", 0, 0, 2);
+            g_cfgLanHumanReplacesBot = setting("lanhumanreplacesbot", 1, 0, 1);
+            g_cfgPlayerGod           = setting("playergod", 0, 0, 1);
+            g_cfgForbidAiAtWeapons   = newForbidAt ? 1 : 0;
+            g_cfgAiInfantryOnly      = setting("aiinfantryonly", 0, 0, 1);
+            g_cfgFriendlyFire        = setting("friendlyfire", 0, 0, 2);
+            g_cfgPerfCorpse          = setting("perfcorpse", 0, 0, 3);
+            const int newTankBattle    = setting("tankbattlemode", 0, 0, 1);
+            const int newTbBaseTanks   = setting("tankbattlebasetanks", 5, 1, 999);
+            const int newTbBaseTeam1   = setting("tankbattlebasetanksteam1", newTbBaseTanks, 1, 999);
+            const int newTbBaseTeam2   = setting("tankbattlebasetanksteam2", newTbBaseTanks, 1, 999);
+            const int newTbMaxTanks    = setting("tankbattlemaxtanks", 0, 0, 999);
+            const int newTbDiff        = setting("tankbattledifficulty", 1, 0, 2);
+            const int newFastRepair    = setting("fastvehiclerepair", 0, 0, 1);
+            g_cfgCapture               = setting("capture", 0, 0, 600);
+            // Tank Battle Mode is mutually exclusive with Zombie Mode (TankBattleMode takes precedence if both set)
+            const int newZombieTeam  = (newTankBattle != 0) ? 0 : setting("zombieteam", 0, 0, 2);
+            const int newZombieSpd   = setting("zombiespeedpct", 125, 80, 200);
+            const int newZombieCap   = setting("zombiecapmult", 250, 100, 500);
+            if (!g_tankBattleCfgLogged || newTankBattle != g_cfgTankBattleMode ||
+                newTbBaseTanks != g_cfgTankBattleBaseTanks ||
+                newTbBaseTeam1 != g_cfgTankBattleBaseTanksTeam1 ||
+                newTbBaseTeam2 != g_cfgTankBattleBaseTanksTeam2 ||
+                newTbMaxTanks != g_cfgTankBattleMaxTanks ||
+                newTbDiff != g_cfgTankBattleDifficulty || newFastRepair != g_cfgFastVehicleRepair) {
+                g_tankBattleCfgLogged          = true;
+                g_cfgTankBattleMode            = newTankBattle;
+                g_cfgTankBattleBaseTanks       = newTbBaseTanks;
+                g_cfgTankBattleBaseTanksTeam1  = newTbBaseTeam1;
+                g_cfgTankBattleBaseTanksTeam2  = newTbBaseTeam2;
+                g_cfgTankBattleMaxTanks        = newTbMaxTanks;
+                g_cfgTankBattleDifficulty      = newTbDiff;
+                g_cfgFastVehicleRepair         = newFastRepair;
+                tcfg.tankBattleMode            = (newTankBattle != 0);
+                tcfg.tankBattleBaseTanks       = newTbBaseTanks;
+                tcfg.tankBattleBaseTanksTeam1  = newTbBaseTeam1;
+                tcfg.tankBattleBaseTanksTeam2  = newTbBaseTeam2;
+                tcfg.tankBattleMaxTanks        = newTbMaxTanks;
+                tcfg.tankBattleDifficulty      = static_cast<uint8_t>(newTbDiff);
+                if (tcfg.tankBattleMode) {
+                    tcfg.tanksEnabled    = true;
+                    tcfg.tankIgnoreArmor = false;
+                }
+                LogMsg("TankBattleMod config: TankBattleMode=%d BaseTanks=%d (T1=%d T2=%d) MaxTanks=%d(0=Inf) Diff=%d FastVehicleRepair=%d (effectiveFastRepair=%d)",
+                    g_cfgTankBattleMode, g_cfgTankBattleBaseTanks,
+                    g_cfgTankBattleBaseTanksTeam1, g_cfgTankBattleBaseTanksTeam2,
+                    g_cfgTankBattleMaxTanks, g_cfgTankBattleDifficulty, g_cfgFastVehicleRepair,
+                    (g_cfgFastVehicleRepair != 0 || g_cfgTankBattleMode != 0) ? 1 : 0);
+            }
+            if (!g_zombieCfgLogged || newZombieTeam != g_cfgZombieTeam ||
+                newZombieSpd != g_cfgZombieSpeedPct || newZombieCap != g_cfgZombieCapMult) {
+                g_zombieCfgLogged   = true;
+                g_cfgZombieTeam     = newZombieTeam;
+                g_cfgZombieSpeedPct = newZombieSpd;
+                g_cfgZombieCapMult  = newZombieCap;
+                config.zombieTeam       = HLLAI::NormalizeZombieTeam(newZombieTeam);
+                config.zombieSpeedScale = static_cast<float>(newZombieSpd) * 0.01f;
+                config.zombieCapMult    = static_cast<float>(newZombieCap) * 0.01f;
+                HLLFaction::SetZombieTeam(config.zombieTeam);
+                LogMsg("ZombieMod config: ZombieTeam=%d ZombieSpeedPct=%d%% ZombieCapMult=%d%%",
+                    g_cfgZombieTeam, g_cfgZombieSpeedPct, g_cfgZombieCapMult);
+            }
             if (!g_mapIntelCfgLogged ||
                 newMapInf != g_cfgMapEnemyInfantry ||
                 newMapVeh != g_cfgMapEnemyVehicles ||
@@ -8455,6 +10911,18 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
     }
     g_f8WasDown = f8Down;
 
+    // Track live local human pawn every frame for O(1) PlayerTankGod & TankAmmo checks
+    if (activePC && IsSafeUObjectLive(activePC) && g_fnShooterCharStaticClass) {
+        void* hp = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(activePC) + 0x250);
+        void* charCls = g_fnShooterCharStaticClass();
+        void* botCls  = g_fnBotStaticClass ? g_fnBotStaticClass() : nullptr;
+        if (hp && IsSafeUObjectLive(hp) && charCls && IsA_Fast(hp, charCls) && (!botCls || !IsA_Fast(hp, botCls))) {
+            g_localHumanPawn = hp;
+        } else {
+            g_localHumanPawn = nullptr;
+        }
+    }
+
     // Native Bullet-Hit-on-Player Audio Feedback on ListenServer:
     //   On NM_ListenServer (ROLE_Authority == 3), UE4 does NOT invoke OnRep_LastHealthDeltaInfo (0x00BDDA60)
     //   when the host pawn takes gunfire/shrapnel damage, skipping AShooterCharacter::OnDamageTaken (0x00BDA580)
@@ -8508,6 +10976,73 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
         MaintainLocalHumanTankSeatOptics(thisGS, activePC, frameWorld, frameWorldTime);
     }
 
+    // Publish HostSync settings payload into replicated AShooterGameState::AllowedCheatRoles (+0x3C0)
+    // whenever on a new GameState or any host setting changes so remote LAN/PvE clients stay 100% synced!
+    if (g_fnGSSetAllowedCheatRoles && IsSafeUObjectLive(thisGS)) {
+        HLLHostSync::Payload cur{};
+        cur.factionTeam1           = static_cast<uint8_t>(std::clamp(g_cfgFactionTeam1, 0, 6));
+        cur.factionTeam2           = static_cast<uint8_t>(std::clamp(g_cfgFactionTeam2, 0, 6));
+        cur.uniformMode            = static_cast<uint8_t>(std::clamp(g_cfgUniformMode, 0, 1));
+        cur.botHeadMode            = static_cast<uint8_t>(std::clamp(g_cfgBotHeadMode, 0, 6));
+        cur.gerUniform             = static_cast<uint8_t>(std::clamp(g_cfgGerUniform, 0, 6));
+        cur.usUniform              = static_cast<uint8_t>(std::clamp(g_cfgUsUniform, 0, 5));
+        cur.rusUniform             = static_cast<uint8_t>(std::clamp(g_cfgRusUniform, 0, 9));
+        cur.gerHelmet              = static_cast<uint8_t>(std::clamp(g_cfgGerHelmet, 0, 8));
+        cur.usHelmet               = static_cast<uint8_t>(std::clamp(g_cfgUsHelmet, 0, 6));
+        cur.rusHelmet              = static_cast<uint8_t>(std::clamp(g_cfgRusHelmet, 0, 6));
+        cur.gbHelmet               = static_cast<uint8_t>(std::clamp(g_cfgGbHelmet, 0, 2));
+        cur.dakHelmet              = static_cast<uint8_t>(std::clamp(g_cfgDakHelmet, 0, 3));
+        cur.gbDesertHelmet         = static_cast<uint8_t>(std::clamp(g_cfgGbDesertHelmet, 0, 2));
+        cur.mapEnemyInfantry       = static_cast<uint8_t>(g_cfgMapEnemyInfantry != 0 ? 1 : 0);
+        cur.mapEnemyVehicles       = static_cast<uint8_t>(g_cfgMapEnemyVehicles != 0 ? 1 : 0);
+        cur.mapEnemySpawns         = static_cast<uint8_t>(g_cfgMapEnemySpawns != 0 ? 1 : 0);
+        cur.freeTeamSwitch         = static_cast<uint8_t>(g_cfgFreeTeamSwitch != 0 ? 1 : 0);
+        cur.instantFreeBuild       = static_cast<uint8_t>(g_cfgInstantFreeBuild != 0 ? 1 : 0);
+        cur.freeSatchelPlace       = static_cast<uint8_t>(g_cfgFreeSatchelPlace != 0 ? 1 : 0);
+        cur.freeRoles              = static_cast<uint8_t>(g_cfgFreeRoles != 0 ? 1 : 0);
+        cur.perfCorpse             = static_cast<uint8_t>(std::clamp(g_cfgPerfCorpse, 0, 3));
+        cur.perfMapIconCull        = static_cast<uint8_t>(g_cfgPerfMapIconCull != 0 ? 1 : 0);
+        cur.perfFarMarkerCull      = static_cast<uint8_t>(g_cfgPerfFarMarkerCull != 0 ? 1 : 0);
+        cur.lanForceSameTeam       = static_cast<uint8_t>(g_cfgLanForceSameTeam != 0 ? 1 : 0);
+        cur.lanHumanTeam           = static_cast<uint8_t>(std::clamp(g_cfgLanHumanTeam, 0, 2));
+        cur.lanHumanReplacesBot    = static_cast<uint8_t>(g_cfgLanHumanReplacesBot != 0 ? 1 : 0);
+        cur.playerGod              = static_cast<uint8_t>(g_cfgPlayerGod != 0 ? 1 : 0);
+        cur.playerTankGod          = static_cast<uint8_t>(g_cfgPlayerTankGod != 0 ? 1 : 0);
+        cur.tankAmmo               = static_cast<uint8_t>(std::clamp(g_cfgTankAmmo, 0, 2));
+        cur.allowBombTankDestroyGR = static_cast<uint8_t>(g_cfgAllowBombTankDestroyGR != 0 ? 1 : 0);
+        cur.forbidAiAtWeapons      = static_cast<uint8_t>(g_cfgForbidAiAtWeapons != 0 ? 1 : 0);
+        cur.aiInfantryOnly         = static_cast<uint8_t>(g_cfgAiInfantryOnly != 0 ? 1 : 0);
+        cur.friendlyFire           = static_cast<uint8_t>(std::clamp(g_cfgFriendlyFire, 0, 2));
+        cur.zombieTeam             = static_cast<uint8_t>(std::clamp(g_cfgZombieTeam, 0, 2));
+        cur.tankBattleMode         = static_cast<uint8_t>(g_cfgTankBattleMode != 0 ? 1 : 0);
+        cur.fastVehicleRepair      = static_cast<uint8_t>((g_cfgFastVehicleRepair != 0 || g_cfgTankBattleMode != 0) ? 1 : 0);
+
+        const bool needPublish = (!g_hasPublishedHostSync || g_hostSyncPublishedGS != thisGS ||
+                                  !HLLHostSync::PayloadFieldsEqual(cur, g_lastPublishedHostSync));
+        if (needPublish) {
+            ++g_hostSyncSeq;
+            cur.seq = g_hostSyncSeq;
+            uint8_t syms[HLLHostSync::kSymbolCount];
+            HLLHostSync::EncodeSymbols(cur, syms);
+            HLLHostSync::RawTArrayUint8 srcArr{ syms, HLLHostSync::kSymbolCount, HLLHostSync::kSymbolCount };
+            g_fnGSSetAllowedCheatRoles(thisGS, &srcArr);
+            g_lastPublishedHostSync = cur;
+            g_hasPublishedHostSync  = true;
+            g_hostSyncPublishedGS   = thisGS;
+            LogMsg("[HostSync] Published host config to GameState+0x3C0 (seq=%u f1=%u f2=%u um=%u gu=%u uu=%u ru=%u gh=%u uh=%u rh=%u bh=%u map=%u/%u/%u rules=%u/%u/%u/%u)",
+                static_cast<unsigned>(cur.seq),
+                static_cast<unsigned>(cur.factionTeam1), static_cast<unsigned>(cur.factionTeam2),
+                static_cast<unsigned>(cur.uniformMode), static_cast<unsigned>(cur.gerUniform),
+                static_cast<unsigned>(cur.usUniform), static_cast<unsigned>(cur.rusUniform),
+                static_cast<unsigned>(cur.gerHelmet), static_cast<unsigned>(cur.usHelmet),
+                static_cast<unsigned>(cur.rusHelmet), static_cast<unsigned>(cur.botHeadMode),
+                static_cast<unsigned>(cur.mapEnemyInfantry), static_cast<unsigned>(cur.mapEnemyVehicles),
+                static_cast<unsigned>(cur.mapEnemySpawns), static_cast<unsigned>(cur.freeTeamSwitch),
+                static_cast<unsigned>(cur.instantFreeBuild), static_cast<unsigned>(cur.freeSatchelPlace),
+                static_cast<unsigned>(cur.freeRoles));
+        }
+    }
+
     if (CheckOrUpdateLeaveFreeze(thisGS, frameWorld)) return;
 
     const bool perfNewFrame = !(std::isfinite(frameWorldTime) && frameWorldTime > 0.0f &&
@@ -8517,16 +11052,27 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
         ++g_mapIconCullFrameId;
         HLLPerf::BeginFrame();
     }
+    const bool serverAiNewFrame = !(std::isfinite(frameWorldTime) && frameWorldTime > 0.0f &&
+                                    frameWorldTime == g_lastServerAiWorldTime);
     const bool matchHasEnded = (g_fnGSHasMatchEnded && g_fnGSHasMatchEnded(thisGS) != 0);
-    if (!matchHasEnded) {
+    if (!matchHasEnded && serverAiNewFrame) {
+        g_lastServerAiWorldTime = frameWorldTime;
         ApplyOfflineSandboxRules(thisGS, activePC);
         if (g_matchLeavingFreeze) return;
         UpdateMatchTimerOverrides(thisGS, frameWorld, frameWorldTime);
         if (g_matchLeavingFreeze) return;
+        TickWaterVolumeScanner(frameWorld, nowMs);
+        PollGrSiteRequest(frameWorld);
         HLLAI::Tick(thisGS, deltaSeconds);
         if (g_matchLeavingFreeze) return;
         PollClearTanksFlag();
         HLLTank::Tick(thisGS, deltaSeconds);
+        if (g_matchLeavingFreeze) return;
+        TickTankBattleSectorCapture(frameWorld, thisGS, deltaSeconds, nowMs);
+        if (g_matchLeavingFreeze) return;
+        TickFastRepairStations(frameWorld, thisGS, (g_cfgFastVehicleRepair != 0 || g_cfgTankBattleMode != 0), nowMs);
+        if (g_matchLeavingFreeze) return;
+        PollAutoTestFastRepair(frameWorld, thisGS, nowMs);
         if (g_matchLeavingFreeze) return;
         TickAiCommander(thisGS, frameWorldTime);
         if (g_matchLeavingFreeze) return;
@@ -8742,6 +11288,418 @@ void OnListenServerGameStateFrame(void* thisGS, void* activePC, float deltaSecon
     }
 }
 
+// Client-side (NM_Client == 3) replicated AShooterBot grounding + friendly 3D overhead markers:
+//   1. Fixes AShooterBot CDO Mesh->RelativeLocation.Z (0 -> -88, matching human CDO) AND snaps any
+//      floating replicated bot's Mesh RelativeLocation.Z / BaseTranslationOffset.Z / ComponentToWorld.Z
+//      so bots walk solidly on the ground on LAN/PvE clients instead of floating 88cm in mid-air.
+//   2. Copies non-replicated PlayerIndicator / MedicIndicator / CriticalIndicator IndicatorClass from
+//      human pawn / CDO onto friendly replicated AShooterBots, enables bAutoCreate + bWantsIndicator,
+//      and registers them via native UHLLHUDWidget::AddIndicator (0x00D4A590, duplicate-safe!) so
+//      clients see full friendly teammate overhead markers on all friendly bots!
+void EnsureClientBotCdoGrounded(void* humanPawn) {
+    if (!g_fnBotStaticClass) return;
+    void* bcls = g_fnBotStaticClass();
+    if (!bcls || !IsSafeUObjectLive(bcls)) return;
+    auto* bcdo = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(bcls) + 0x118);
+    if (!bcdo || !IsSafeUObjectLive(bcdo)) return;
+    auto* bmesh = *reinterpret_cast<uint8_t**>(bcdo + 0x280);
+    auto* bcap  = *reinterpret_cast<uint8_t**>(bcdo + 0x290);
+    if (!bmesh || !IsSafeUObjectLive(bmesh) || !bcap || !IsSafeUObjectLive(bcap)) return;
+
+    const float bhh = *reinterpret_cast<const float*>(bcap + 0x410);
+    if (!std::isfinite(bhh) || bhh < 40.0f || bhh > 140.0f) return;
+
+    if (g_clientBotCdoFixStage < 2 && humanPawn && IsSafeUObjectLive(humanPawn)) {
+        void* hcls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(humanPawn) + 0x10);
+        auto* hcdo = (hcls && IsSafeUObjectLive(hcls))
+            ? *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(hcls) + 0x118) : nullptr;
+        auto* hmesh = (hcdo && IsSafeUObjectLive(hcdo)) ? *reinterpret_cast<uint8_t**>(hcdo + 0x280) : nullptr;
+        auto* hcap  = (hcdo && IsSafeUObjectLive(hcdo)) ? *reinterpret_cast<uint8_t**>(hcdo + 0x290) : nullptr;
+        if (hmesh && IsSafeUObjectLive(hmesh) && hcap && IsSafeUObjectLive(hcap)) {
+            const float hz  = *reinterpret_cast<const float*>(hmesh + 0x124);
+            const float hhh = *reinterpret_cast<const float*>(hcap + 0x410);
+            if (std::isfinite(hz) && std::isfinite(hhh) && hz <= -10.0f && hz >= -250.0f) {
+                const float oldZ = *reinterpret_cast<const float*>(bmesh + 0x124);
+                const float newZ = hz + (hhh - bhh);
+                *reinterpret_cast<float*>(bmesh + 0x124) = newZ;
+                *reinterpret_cast<float*>(bcdo + 0x304)  = newZ;
+                g_clientTargetBotMeshZ = newZ;
+                g_clientBotCdoFixStage = 2;
+                LogMsg("[LAN-CLIENT] Grounded AShooterBot CDO mesh Z %.1f -> %.1f (human-calibrated hz=%.1f hh=%.1f/%.1f)",
+                    oldZ, newZ, hz, hhh, bhh);
+                return;
+            }
+        }
+    }
+
+    if (g_clientBotCdoFixStage == 0) {
+        const float oldZ = *reinterpret_cast<const float*>(bmesh + 0x124);
+        const float newZ = -bhh;
+        if (oldZ > -10.0f) {
+            *reinterpret_cast<float*>(bmesh + 0x124) = newZ;
+            *reinterpret_cast<float*>(bcdo + 0x304)  = newZ;
+        }
+        g_clientTargetBotMeshZ = (oldZ <= -10.0f) ? oldZ : newZ;
+        g_clientBotCdoFixStage = 1;
+        LogMsg("[LAN-CLIENT] Grounded AShooterBot CDO mesh Z %.1f -> %.1f (fallback -hh=%.1f)",
+            oldZ, g_clientTargetBotMeshZ, bhh);
+    }
+}
+
+void CaptureIndicatorClassesFromChar(void* ch) {
+    if (!ch || !IsSafeUObjectLive(ch)) return;
+    const auto* cb = reinterpret_cast<const uint8_t*>(ch);
+    auto grab = [&](uintptr_t compOff, void*& dstCls) {
+        if (dstCls && IsSafeUObjectLive(dstCls)) return;
+        void* comp = *reinterpret_cast<void* const*>(cb + compOff);
+        if (!comp || !IsSafeUObjectLive(comp)) return;
+        void* cls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(comp) + 0xB0);
+        if (cls && IsSafeUObjectLive(cls)) dstCls = cls;
+    };
+    grab(0x12C8, g_clientPlayerIndCls);
+    grab(0x12D0, g_clientMedicIndCls);
+    grab(0x12D8, g_clientCritIndCls);
+}
+
+void EnsureClientIndicatorClasses(void* world, void* humanPawn, void* charCls, void* botCls) {
+    if (humanPawn) CaptureIndicatorClassesFromChar(humanPawn);
+    if (g_clientPlayerIndCls && IsSafeUObjectLive(g_clientPlayerIndCls)) return;
+
+    // Fallback: scan GUObjectArray at most once per 1.5s for any human AShooterCharacter CDO (AxisPlayerPawn / AlliesPlayerPawn)
+    const ULONGLONG nowMs = GetTickCount64();
+    if (!g_guobjectArrayVerified || g_gameBase == 0 || !charCls) return;
+    if (g_clientLastIndScanMs != 0 && (nowMs - g_clientLastIndScanMs) < 1500ULL) return;
+    g_clientLastIndScanMs = nowMs;
+
+    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + ResolveRva(kRva_GUObjectArray_NumElements));
+    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + ResolveRva(kRva_GUObjectArray_Objects));
+    if (!objects || !IsValidAlignedPtr(objects) || numElements <= 0 || numElements > 4 * 1024 * 1024) return;
+
+    const int32_t maxChunks = std::min<int32_t>((numElements + 0xFFFF) >> 16, 1024);
+    for (int32_t ci = 0; ci < maxChunks; ++ci) {
+        RawUObjectItem* chunk = objects[ci];
+        if (!chunk || !IsValidAlignedPtr(chunk)) continue;
+        const int32_t baseIdx = ci << 16;
+        const int32_t endIdx  = std::min<int32_t>(0x10000, numElements - baseIdx);
+        for (int32_t wi = 0; wi < endIdx; ++wi) {
+            const RawUObjectItem& item = chunk[wi];
+            if ((item.Flags & 0x30000000L) != 0L) continue;
+            void* obj = item.Object;
+            if (!obj || !IsSafeUObjectLive(obj) || !IsA_Fast(obj, charCls)) continue;
+            if (botCls && IsA_Fast(obj, botCls)) continue;
+            CaptureIndicatorClassesFromChar(obj);
+            if (g_clientPlayerIndCls && IsSafeUObjectLive(g_clientPlayerIndCls)) {
+                char clsNm[96] = {};
+                ReadUObjectNameSafe(g_clientPlayerIndCls, clsNm, sizeof(clsNm));
+                LogMsg("[LAN-CLIENT] Captured friendly overhead IndicatorClass=%s (medic=0x%p crit=0x%p)",
+                    clsNm[0] ? clsNm : "?", g_clientMedicIndCls, g_clientCritIndCls);
+                return;
+            }
+        }
+    }
+    (void)world;
+}
+
+void SyncClientReplicatedBots(void* thisGS, void* world, void* activePC) {
+    if (!world || !IsSafeUObjectLive(world) || !g_fnBotStaticClass || !g_fnShooterCharStaticClass) return;
+    const ULONGLONG nowMs = GetTickCount64();
+    if (world != g_clientBotSyncWorld) {
+        g_clientBotSyncWorld  = world;
+        g_clientPlayerIndCls  = nullptr;
+        g_clientMedicIndCls   = nullptr;
+        g_clientCritIndCls    = nullptr;
+        g_clientLastBotSyncMs = 0;
+        g_clientLastIndScanMs = 0;
+    }
+    if (g_clientLastBotSyncMs != 0 && (nowMs - g_clientLastBotSyncMs) < 250ULL) return;
+    g_clientLastBotSyncMs = nowMs;
+
+    void* botCls  = g_fnBotStaticClass();
+    void* charCls = g_fnShooterCharStaticClass();
+    void* psCls   = g_fnPSStaticClass ? g_fnPSStaticClass() : nullptr;
+    if (!botCls || !charCls) return;
+
+    // Identify local human pawn, local team, and live UHLLHUDWidget
+    void* humanPawn = nullptr;
+    void* hudWidget = nullptr;
+    uint8_t localTeam = 0;
+    if (activePC && IsSafeUObjectLive(activePC)) {
+        const auto* pcb = reinterpret_cast<const uint8_t*>(activePC);
+        void* p = *reinterpret_cast<void* const*>(pcb + 0x250);
+        if (p && IsSafeUObjectLive(p) && IsA_Fast(p, charCls) && !IsA_Fast(p, botCls)) {
+            humanPawn = p;
+        }
+        void* ps = *reinterpret_cast<void* const*>(pcb + 0x228);
+        if (ps && IsSafeUObjectLive(ps) && (!psCls || IsA_Fast(ps, psCls))) {
+            localTeam = *(reinterpret_cast<const uint8_t*>(ps) + 0x4B4);
+        }
+        void* hud = *reinterpret_cast<void* const*>(pcb + 0x2B0);
+        if (hud && IsSafeUObjectLive(hud)) {
+            void* hw = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(hud) + 0x378);
+            if (hw && IsSafeUObjectLive(hw)) hudWidget = hw;
+        }
+    }
+
+    EnsureClientBotCdoGrounded(humanPawn);
+    EnsureClientIndicatorClasses(world, humanPawn, charCls, botCls);
+
+    void* pLvl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x30);
+    if (!pLvl || !IsSafeUObjectLive(pLvl)) return;
+    struct RawActorArr { void** Data; int32_t Num; int32_t Max; };
+    const auto& actors = *reinterpret_cast<const RawActorArr*>(reinterpret_cast<const uint8_t*>(pLvl) + 0x98);
+    if (!actors.Data || !IsValidAlignedPtr(actors.Data) || actors.Num <= 0 || actors.Num > 65536) return;
+
+    int32_t liveBotsSeen = 0;
+    int32_t friendlyBotsSeen = 0;
+    int32_t groundedNow = 0;
+    int32_t floatingAfter = 0;
+    float   minRelZSeen = 999.0f;
+    float   maxRelZSeen = -999.0f;
+    const float wantZ = g_clientTargetBotMeshZ;
+    const int32_t activeIndBefore = hudWidget
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(hudWidget) + 0x328) : -1;
+
+    for (int32_t i = 0; i < actors.Num; ++i) {
+        void* act = actors.Data[i];
+        if (!act || !IsSafeUObjectLive(act)) continue;
+        if (!IsA_Fast(act, botCls)) {
+            if (!humanPawn && IsA_Fast(act, charCls)) {
+                humanPawn = act;
+                EnsureClientBotCdoGrounded(humanPawn);
+                CaptureIndicatorClassesFromChar(humanPawn);
+            }
+            continue;
+        }
+
+        auto* pb = reinterpret_cast<uint8_t*>(act);
+        const bool botAlive = (*(pb + 0xAB4) != 0u);
+        if (botAlive) ++liveBotsSeen;
+
+        // 1. Grounding fix (Item 2b): eliminate 88cm mid-air float on client-replicated AShooterBots!
+        //    Fix BaseTranslationOffset.Z (+0x304) once from 0 -> targetZ (-88) so UE4's native
+        //    SmoothClientPosition_UpdateVisuals() keeps feet solidly on the ground across slopes/stairs/prone,
+        //    and only snap relZ (+0x124) when genuinely floating (> -20cm), NEVER fighting normal
+        //    SmoothClientPosition terrain stepping or crouch/prone offsets!
+        void* mesh = *reinterpret_cast<void**>(pb + 0x280);
+        void* cap  = *reinterpret_cast<void**>(pb + 0x290);
+        if (botAlive && mesh && IsSafeUObjectLive(mesh) && cap && IsSafeUObjectLive(cap)) {
+            auto* mb = reinterpret_cast<uint8_t*>(mesh);
+            const float hh = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(cap) + 0x410);
+            const float targetZ = (wantZ <= -10.0f) ? wantZ : ((std::isfinite(hh) && hh > 40.0f && hh < 140.0f) ? -hh : -88.0f);
+            float& baseOffZ = *reinterpret_cast<float*>(pb + 0x304);
+            const bool baseWasFloating = (!std::isfinite(baseOffZ) || baseOffZ > -10.0f);
+            if (baseWasFloating) {
+                baseOffZ = targetZ;
+            }
+            void* moveComp = *reinterpret_cast<void**>(pb + 0x288);
+            const uint8_t moveMode = (moveComp && IsSafeUObjectLive(moveComp))
+                ? *(reinterpret_cast<const uint8_t*>(moveComp) + 0x168) : 1u;
+            const bool isVaulting = (moveMode == 6u);
+            float& relZ = *reinterpret_cast<float*>(mb + 0x124);
+            if (!isVaulting && (!std::isfinite(relZ) || relZ > -20.0f)) {
+                const float shift = targetZ - (std::isfinite(relZ) ? relZ : 0.0f);
+                relZ = targetZ;
+                *reinterpret_cast<float*>(mb + 0x1D8) += shift; // ComponentToWorld.Z immediate snap
+                ++groundedNow;
+                InterlockedIncrement64(&g_clientBotFeetFixes);
+            }
+            if (std::isfinite(relZ)) {
+                if (relZ < minRelZSeen) minRelZSeen = relZ;
+                if (relZ > maxRelZSeen) maxRelZSeen = relZ;
+                if (!isVaulting && relZ > -20.0f) ++floatingAfter;
+            }
+        }
+
+        // 2. Friendly 3D overhead teammate markers (Item 2a): enable on friendly live infantry bots!
+        uint8_t botTeam = 0;
+        void* ps = *reinterpret_cast<void**>(pb + 0x240);
+        if (ps && IsSafeUObjectLive(ps) && (!psCls || IsA_Fast(ps, psCls))) {
+            botTeam = *(reinterpret_cast<const uint8_t*>(ps) + 0x4B4);
+        }
+        if (botTeam != 1u && botTeam != 2u) {
+            const uint8_t bk = *(pb + 0x12A9); // AShooterCharacter::m_BackupTeam
+            if (bk == 1u || bk == 2u) botTeam = bk;
+        }
+        const bool seated = (*reinterpret_cast<void* const*>(pb + 0x1058) != nullptr);
+        const bool wantMarker = botAlive && !seated && (localTeam == 1u || localTeam == 2u) && (botTeam == localTeam);
+        if (wantMarker) ++friendlyBotsSeen;
+
+        auto syncInd = [&](uintptr_t compOff, void* tmplCls, bool isPrimary) {
+            void* comp = *reinterpret_cast<void**>(pb + compOff);
+            if (!comp || !IsSafeUObjectLive(comp)) return;
+            auto* cb = reinterpret_cast<uint8_t*>(comp);
+            if (wantMarker) {
+                if (tmplCls && IsSafeUObjectLive(tmplCls)) {
+                    void*& clsSlot = *reinterpret_cast<void**>(cb + 0xB0);
+                    if (!clsSlot || !IsSafeUObjectLive(clsSlot)) {
+                        clsSlot = tmplCls;
+                    }
+                }
+                const uint8_t prevFlags = *(cb + 0xB8);
+                *(cb + 0xB8) = static_cast<uint8_t>(prevFlags | 0x03u); // bAutoCreate | bWantsIndicator
+                void* curCls = *reinterpret_cast<void**>(cb + 0xB0);
+                if (hudWidget && curCls && IsSafeUObjectLive(curCls) && g_fnHUDWidgetAddIndicator) {
+                    // Native UHLLHUDWidget::AddIndicator (0x00D4A590) scans ActiveIndicatorWidgets (+0x320)
+                    // first and returns immediately if already present -> 100% duplicate-safe!
+                    g_fnHUDWidgetAddIndicator(hudWidget, comp);
+                }
+            } else {
+                *(cb + 0xB8) &= static_cast<uint8_t>(~0x01u); // clear bAutoCreate
+                if ((*(cb + 0xB8) & 0x02u) != 0u) {
+                    if (g_fnNameplateDisable) {
+                        g_fnNameplateDisable(comp);
+                    } else {
+                        *(cb + 0xB8) &= static_cast<uint8_t>(~0x02u);
+                    }
+                    if (isPrimary) InterlockedIncrement64(&g_clientBotMarkerDisables);
+                }
+            }
+        };
+
+        syncInd(0x12C8, g_clientPlayerIndCls, true);
+        syncInd(0x12D0, g_clientMedicIndCls, false);
+        syncInd(0x12D8, g_clientCritIndCls, false);
+    }
+
+    const int32_t activeIndAfter = hudWidget
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(hudWidget) + 0x328) : -1;
+    const int32_t addedIndWidgets = (activeIndBefore >= 0 && activeIndAfter > activeIndBefore)
+        ? (activeIndAfter - activeIndBefore) : 0;
+    if (addedIndWidgets > 0) InterlockedAdd64(&g_clientBotMarkerEnables, addedIndWidgets);
+
+    static ULONGLONG s_lastClientBotDiagMs = 0;
+    if ((groundedNow > 0 || addedIndWidgets > 0) ||
+        (liveBotsSeen > 0 && (s_lastClientBotDiagMs == 0 || (nowMs - s_lastClientBotDiagMs) >= 15000ULL))) {
+        s_lastClientBotDiagMs = nowMs;
+        LogMsg("[LAN-CLIENT] BotSync: liveBots=%d friendly=%d localTeam=%u hudWidget=0x%p indCls=0x%p activeInd=%d(+%d) groundedNow=%d(tot=%lld) floating=%d relZ=[%.1f..%.1f] targetZ=%.1f",
+            liveBotsSeen, friendlyBotsSeen, static_cast<unsigned>(localTeam), hudWidget, g_clientPlayerIndCls,
+            activeIndAfter, addedIndWidgets,
+            groundedNow, static_cast<long long>(g_clientBotFeetFixes), floatingAfter,
+            minRelZSeen < 500.0f ? minRelZSeen : 0.0f,
+            maxRelZSeen > -500.0f ? maxRelZSeen : 0.0f, wantZ);
+    }
+    (void)thisGS;
+}
+
+// Client-side HostSync receiver (NM_Client == 3):
+// Decodes Host's replicated settings from AShooterGameState::AllowedCheatRoles (+0x3C0),
+// syncs HLLFaction custom factions, MapIntel, sandbox rules, UnlockAllLoadouts, PerfMapIconCull
+// frame counter, and F8 overlay shortcut without touching server-only AI/Tank/Commander loops.
+void OnClientGameStateFrame(void* thisGS, void* world, void* activePC) {
+    if (!thisGS || !IsSafeUObjectLive(thisGS) || !g_fnGetNetMode || g_fnGetNetMode(thisGS) != 3) return;
+    if (g_matchLeavingFreeze) return;
+
+    const float worldTime = (world && IsSafeUObjectLive(world))
+        ? *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(world) + 0x520) : 0.0f;
+    const bool newFrame = !(std::isfinite(worldTime) && worldTime > 0.0f && worldTime == g_lastClientWorldTime);
+    if (newFrame) {
+        g_lastClientWorldTime = worldTime;
+        ++g_mapIconCullFrameId;
+    }
+
+    if (activePC && IsSafeUObjectLive(activePC)) {
+        SyncClientReplicatedBots(thisGS, world, activePC);
+    }
+
+    const DWORD nowMs = GetTickCount();
+    const bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+    if (f8Down && !g_f8WasDown && g_panelExePath[0] != L'\0' && (nowMs - g_lastPanelSpawnMs) > 1500u) {
+        HANDLE hPanelMutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\HLL_SoloFieldPanel_Mutex");
+        const bool panelRunning = (hPanelMutex != nullptr);
+        if (hPanelMutex) CloseHandle(hPanelMutex);
+        if (!panelRunning) {
+            g_lastPanelSpawnMs = nowMs;
+            wchar_t cmdLine[MAX_PATH + 32] = {};
+            std::swprintf(cmdLine, MAX_PATH + 32, L"\"%ls\" --overlay", g_panelExePath);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(g_panelExePath, cmdLine, nullptr, nullptr, FALSE, 0, nullptr,
+                               g_rootDirPath[0] ? g_rootDirPath : nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                LogMsg("Launched in-game F8 control panel overlay on NM_Client (%ls)", g_panelExePath);
+            }
+        }
+    }
+    g_f8WasDown = f8Down;
+
+    HLLHostSync::Payload payload{};
+    if (HLLHostSync::TryDecodeFromGameState(thisGS, payload)) {
+        if (g_clientHostSyncGS != nullptr && g_clientHostSyncGS != thisGS) {
+            UnpinAllMatchAssets("client_map_change");
+        }
+        const bool firstOrChanged = !g_clientHostSyncValid || g_clientHostSyncGS != thisGS ||
+                                    payload.seq != g_clientHostSync.seq ||
+                                    !HLLHostSync::PayloadFieldsEqual(payload, g_clientHostSync);
+        const int prevFreeBuild = g_cfgInstantFreeBuild;
+        g_clientHostSyncValid  = true;
+        g_clientHostSync       = payload;
+        g_clientHostSyncGS     = thisGS;
+        g_cfgFactionTeam1      = payload.factionTeam1;
+        g_cfgFactionTeam2      = payload.factionTeam2;
+        g_cfgMapEnemyInfantry  = payload.mapEnemyInfantry;
+        g_cfgMapEnemyVehicles  = payload.mapEnemyVehicles;
+        g_cfgMapEnemySpawns    = payload.mapEnemySpawns;
+        g_cfgFreeTeamSwitch    = payload.freeTeamSwitch;
+        g_cfgInstantFreeBuild  = payload.instantFreeBuild;
+        g_cfgFreeSatchelPlace  = payload.freeSatchelPlace;
+        g_cfgFreeRoles         = payload.freeRoles;
+        g_cfgPerfMapIconCull   = payload.perfMapIconCull;
+        g_cfgPerfFarMarkerCull = payload.perfFarMarkerCull;
+        g_cfgTankAmmo          = payload.tankAmmo;
+        g_cfgPlayerTankGod     = payload.playerTankGod;
+        g_cfgZombieTeam        = payload.zombieTeam;
+        g_cfgTankBattleMode    = payload.tankBattleMode;
+        g_cfgFastVehicleRepair = payload.fastVehicleRepair;
+        HLLAI::GetConfig().zombieTeam = HLLAI::NormalizeZombieTeam(payload.zombieTeam);
+        HLLFaction::SetZombieTeam(HLLAI::GetConfig().zombieTeam);
+
+        HLLFaction::OnClientTick(world, thisGS, true, payload.factionTeam1, payload.factionTeam2);
+        if (firstOrChanged) {
+            LogMsg("[HostSync] [NM_Client] Synced host config (seq=%u f1=%u f2=%u um=%u gu=%u uu=%u ru=%u gh=%u uh=%u rh=%u bh=%u map=%u/%u/%u rules=%u/%u/%u/%u)",
+                static_cast<unsigned>(payload.seq),
+                static_cast<unsigned>(payload.factionTeam1), static_cast<unsigned>(payload.factionTeam2),
+                static_cast<unsigned>(payload.uniformMode), static_cast<unsigned>(payload.gerUniform),
+                static_cast<unsigned>(payload.usUniform), static_cast<unsigned>(payload.rusUniform),
+                static_cast<unsigned>(payload.gerHelmet), static_cast<unsigned>(payload.usHelmet),
+                static_cast<unsigned>(payload.rusHelmet), static_cast<unsigned>(payload.botHeadMode),
+                static_cast<unsigned>(payload.mapEnemyInfantry), static_cast<unsigned>(payload.mapEnemyVehicles),
+                static_cast<unsigned>(payload.mapEnemySpawns), static_cast<unsigned>(payload.freeTeamSwitch),
+                static_cast<unsigned>(payload.instantFreeBuild), static_cast<unsigned>(payload.freeSatchelPlace),
+                static_cast<unsigned>(payload.freeRoles));
+            ApplyTeamSwitchSandbox(thisGS, g_cfgFreeTeamSwitch != 0);
+            if (world && IsSafeUObjectLive(world)) {
+                SyncUpgradeDataSupplies(world, g_cfgInstantFreeBuild != 0, prevFreeBuild != g_cfgInstantFreeBuild);
+            }
+        }
+        if (newFrame && activePC && IsSafeUObjectLive(activePC)) {
+            void* hp = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(activePC) + 0x250);
+            if (hp && IsSafeUObjectLive(hp) && g_fnShooterCharStaticClass &&
+                IsA_Fast(hp, g_fnShooterCharStaticClass())) {
+                ApplyHumanHammerBuildPolicy(hp, g_cfgInstantFreeBuild != 0);
+                ApplyHumanBlowtorchRepairPolicy(hp, (g_cfgFastVehicleRepair != 0 || g_cfgTankBattleMode != 0), false, 0.0f);
+            }
+        }
+    } else {
+        if (g_clientHostSyncGS != thisGS) {
+            g_clientHostSyncValid = false;
+            g_clientHostSyncGS    = thisGS;
+        }
+        HLLFaction::OnClientTick(world, thisGS, false, 0, 0);
+    }
+
+    if (newFrame && world && IsSafeUObjectLive(world)) {
+        bool humanOnDeployScreen = false;
+        if (activePC && IsSafeUObjectLive(activePC) && g_fnShooterCharStaticClass) {
+            void* hp = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(activePC) + 0x250);
+            void* chrCls = g_fnShooterCharStaticClass();
+            humanOnDeployScreen = (!hp || !IsSafeUObjectLive(hp) || !chrCls || !IsA_Fast(hp, chrCls));
+        }
+        UnlockAllLoadouts(world, humanOnDeployScreen);
+    }
+}
+
 // VTable Hook #4a: AShooterGameState::Tick (fires on modes with bCanEverTick=true)
 void Hook_GameState_Tick(void* thisGS, float deltaSeconds) {
     g_fnOrigGameStateTick(thisGS, deltaSeconds);
@@ -8756,49 +11714,60 @@ void Hook_GameState_Tick(void* thisGS, float deltaSeconds) {
         if (fnGetWorld) world = fnGetWorld(thisGS);
     }
     if (CheckOrUpdateLeaveFreeze(thisGS, world)) return;
+    const int32_t nm = g_fnGetNetMode ? g_fnGetNetMode(thisGS) : 0;
+    if (nm == 3) {
+        OnClientGameStateFrame(thisGS, world, nullptr);
+        return;
+    }
     OnListenServerGameStateFrame(thisGS, nullptr, deltaSeconds);
-    if (!g_matchLeavingFreeze && g_fnGetNetMode && g_fnGetNetMode(thisGS) == 2) {
+    if (!g_matchLeavingFreeze && nm == 2) {
         SuppressLocalHumanNonMgMount(thisGS, nullptr);
     }
 }
 
 // VTable Hook #4b: AShooterPlayerController::Tick (ALWAYS ticks every frame on Warfare/Offensive/Skirmish)
-// Deploy guarantee: when the deployment countdown ends and the native pipeline has not produced a pawn
-// (silent refusals, e.g. a Garrison blocked by nearby enemies), restart the player and place the pawn
-// exactly at the spawn the player selected (HLL's RestartPlayerAtTransform ignores the transform -> HQ).
+// Deploy guarantee (per-PlayerController isolated!): when the deployment countdown ends and the native
+// pipeline has not produced a pawn (silent refusals, e.g. a Garrison blocked by nearby enemies), restart
+// ONLY that specific PlayerController and place the pawn at its chosen spawn without ever affecting the Host
+// or other connected LAN/PvE players!
 void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
-    if (!world || !gs) return;
+    if (!world || !gs || !thisPC) return;
+    auto wit = g_deployWatchdogs.find(thisPC);
+    if (wit == g_deployWatchdogs.end()) return;
+    HumanDeployWatchdogState& wd = wit->second;
+
     auto* pcBytes = reinterpret_cast<uint8_t*>(thisPC);
+    if (*reinterpret_cast<void**>(pcBytes + 0xA38) != nullptr) return; // Player is in OBS AdminCam
     void* pawn = *reinterpret_cast<void**>(pcBytes + 0x250);
     void* charClass = g_fnShooterCharStaticClass ? g_fnShooterCharStaticClass() : nullptr;
     const float worldTime = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(world) + 0x520);
 
     // Keep a rescued pawn pinned at the chosen spawn for a moment (late HQ relocation guard)
-    if (g_pinPawn && pawn == g_pinPawn && worldTime < g_pinUntil) {
+    if (wd.pinPawn && pawn == wd.pinPawn && worldTime < wd.pinUntil) {
         void* root = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pawn) + 0x130);
         if (root) {
             const float* p = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(root) + 0x1D0);
-            const float dx = p[0] - g_pinLoc[0], dy = p[1] - g_pinLoc[1];
-            if (dx * dx + dy * dy > 1500.0f * 1500.0f) HLLAI::PlaceActorNear(pawn, g_pinLoc, 1);
+            const float dx = p[0] - wd.pinLoc[0], dy = p[1] - wd.pinLoc[1];
+            if (dx * dx + dy * dy > 1500.0f * 1500.0f) HLLAI::PlaceActorNear(pawn, wd.pinLoc, 1);
         }
-    } else if (g_pinPawn && (pawn != g_pinPawn || worldTime >= g_pinUntil)) {
-        g_pinPawn = nullptr;
+    } else if (wd.pinPawn && (pawn != wd.pinPawn || worldTime >= wd.pinUntil)) {
+        wd.pinPawn = nullptr;
     }
 
-    if (!g_humanDeployPending || thisPC != g_humanDeployPC) return;
+    if (!wd.pending) return;
     if (pawn && charClass && IsA_Fast(pawn, charClass)) {
-        g_humanDeployPending = false;   // native deploy succeeded
-        g_humanDeploySpawn = nullptr;
-        g_humanDeployAttempts = 0;
+        wd.pending  = false;   // native deploy succeeded
+        wd.spawn    = nullptr;
+        wd.attempts = 0;
         return;
     }
-    if (worldTime < g_humanDeployDue + 0.45f) return;
-    if (g_humanDeployAttempts >= 6) {
-        g_humanDeployPending = false;
+    if (worldTime < wd.due + 0.45f) return;
+    if (wd.attempts >= 6) {
+        wd.pending = false;
         return;
     }
-    ++g_humanDeployAttempts;
-    g_humanDeployDue = worldTime + 0.8f; // retry cadence if still no pawn
+    ++wd.attempts;
+    wd.due = worldTime + 0.8f; // retry cadence if still no pawn
 
     void* gm = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(world) + 0x128);
     void* gmClass = g_fnGMStaticClass ? g_fnGMStaticClass() : nullptr;
@@ -8811,25 +11780,25 @@ void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
 
     // Refresh target location from chosen spawn (preferring native SpawnLocations +0x340 ring!)
     bool chosenRegistered = false;
-    float spawnPt[3] = { g_humanDeployLoc[0], g_humanDeployLoc[1], g_humanDeployLoc[2] };
-    bool hasSpawnPt = g_humanDeployHasLoc;
+    float spawnPt[3] = { wd.loc[0], wd.loc[1], wd.loc[2] };
+    bool hasSpawnPt = wd.hasLoc;
     int32_t chosenLocCount = 0;
     void* dynClass = g_fnDynSpawnStaticClass ? g_fnDynSpawnStaticClass() : nullptr;
 
     auto* gsBytes = reinterpret_cast<uint8_t*>(gs);
     void* spData = *reinterpret_cast<void**>(gsBytes + 0x410);
     int32_t spNum = *reinterpret_cast<int32_t*>(gsBytes + 0x418);
-    if (spData && spNum > 0 && spNum <= 512) {
+    if (spData && spNum > 0 && spNum <= 4096) {
         auto** spawns = reinterpret_cast<void**>(spData);
         for (int32_t i = 0; i < spNum; ++i) {
-            if (!g_humanDeploySpawn || spawns[i] != g_humanDeploySpawn) continue;
+            if (!wd.spawn || spawns[i] != wd.spawn) continue;
             chosenRegistered = true;
-            auto* spBytes = reinterpret_cast<uint8_t*>(g_humanDeploySpawn);
-            if (dynClass && IsA_Fast(g_humanDeploySpawn, dynClass)) {
-                chosenLocCount = EnsureDynamicSpawnLocations(g_humanDeploySpawn);
+            auto* spBytes = reinterpret_cast<uint8_t*>(wd.spawn);
+            if (dynClass && IsA_Fast(wd.spawn, dynClass)) {
+                chosenLocCount = EnsureDynamicSpawnLocations(wd.spawn);
                 auto* locData = *reinterpret_cast<const UEVec3* const*>(spBytes + 0x340);
                 if (locData && chosenLocCount > 0 && chosenLocCount <= 512) {
-                    const int32_t idx = (g_humanDeployAttempts - 1) % chosenLocCount;
+                    const int32_t idx = (wd.attempts - 1) % chosenLocCount;
                     if (std::isfinite(locData[idx].x) && std::isfinite(locData[idx].y) && std::isfinite(locData[idx].z)) {
                         spawnPt[0] = locData[idx].x;
                         spawnPt[1] = locData[idx].y;
@@ -8843,10 +11812,10 @@ void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
                 const auto* pos = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(rootComp) + 0x1D0);
                 if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]) &&
                     std::fabs(pos[0]) < 5e6f && std::fabs(pos[1]) < 5e6f && std::fabs(pos[2]) < 5e6f) {
-                    g_humanDeployLoc[0] = pos[0]; g_humanDeployLoc[1] = pos[1]; g_humanDeployLoc[2] = pos[2];
-                    g_humanDeployHasLoc = true;
+                    wd.loc[0] = pos[0]; wd.loc[1] = pos[1]; wd.loc[2] = pos[2];
+                    wd.hasLoc = true;
                     if (!hasSpawnPt) {
-                        const float ang = static_cast<float>(g_humanDeployAttempts) * 1.0471975f;
+                        const float ang = static_cast<float>(wd.attempts) * 1.0471975f;
                         spawnPt[0] = pos[0] + std::cos(ang) * 200.0f;
                         spawnPt[1] = pos[1] + std::sin(ang) * 200.0f;
                         spawnPt[2] = pos[2] + 95.0f;
@@ -8866,8 +11835,8 @@ void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
                 const auto* pos = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(rootComp) + 0x1D0);
                 if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]) &&
                     std::fabs(pos[0]) < 5e6f && std::fabs(pos[1]) < 5e6f && std::fabs(pos[2]) < 5e6f) {
-                    g_humanDeployLoc[0] = pos[0]; g_humanDeployLoc[1] = pos[1]; g_humanDeployLoc[2] = pos[2];
-                    g_humanDeployHasLoc = true;
+                    wd.loc[0] = pos[0]; wd.loc[1] = pos[1]; wd.loc[2] = pos[2];
+                    wd.hasLoc = true;
                     spawnPt[0] = pos[0] + 200.0f; spawnPt[1] = pos[1]; spawnPt[2] = pos[2] + 95.0f;
                     hasSpawnPt = true;
                     break;
@@ -8875,10 +11844,10 @@ void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
             }
         }
     }
-    const bool hasLoc = g_humanDeployHasLoc;
-    float loc[3] = { g_humanDeployLoc[0], g_humanDeployLoc[1], g_humanDeployLoc[2] };
-    void* chosen = g_humanDeploySpawn;
-    const int attempt = g_humanDeployAttempts;
+    const bool hasLoc = wd.hasLoc;
+    float loc[3] = { wd.loc[0], wd.loc[1], wd.loc[2] };
+    void* chosen = wd.spawn;
+    const int attempt = wd.attempts;
 
     // 1. Destroy any lingering non-soldier pawn (e.g. ShooterSpectatorPawn) just like OnDeployTimerExpired
     //    (0x00B31BF8..0x00B31C08) so AGameModeBase::RestartPlayerAtTransform spawns a fresh soldier.
@@ -8893,9 +11862,6 @@ void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
     }
 
     // 3. Call AShooterGameMode::RestartPlayerAtTransform (+0x788 = 0x00B3FA80), NOT RestartPlayer (+0x778)!
-    //    0x00B3FA80 inserts thisPC into gm->SpawningPlayers (+0x3F8) so GetDefaultPawnClassForController
-    //    (0x00B34B10) spawns the real Axis/Allies AShooterCharacter (instead of ShooterSpectatorPawn),
-    //    equips role/loadout, updates PlayingState=2, and triggers FinishRestartPlayer -> HUD close!
     void** gmVtbl = *reinterpret_cast<void***>(gm);
     if (hasSpawnPt) {
         UETransform xform{};
@@ -8929,18 +11895,134 @@ void CheckHumanDeployWatchdog(void* thisPC, void* world, void* gs) {
             } else {
                 placed = true;
             }
-            g_pinPawn = newPawn;
-            g_pinUntil = worldTime + 1.5f;
-            g_pinLoc[0] = loc[0]; g_pinLoc[1] = loc[1]; g_pinLoc[2] = loc[2];
+            wd.pinPawn   = newPawn;
+            wd.pinUntil  = worldTime + 1.5f;
+            wd.pinLoc[0] = loc[0]; wd.pinLoc[1] = loc[1]; wd.pinLoc[2] = loc[2];
         }
-        g_humanDeployPending = false;
-        g_humanDeploySpawn = nullptr;
-        g_humanDeployAttempts = 0;
+        wd.pending  = false;
+        wd.spawn    = nullptr;
+        wd.attempts = 0;
     }
     const LONG64 rescues = InterlockedIncrement64(&g_deployRescueCalls);
-    LogMsg("Human deploy guaranteed at countdown end (rescues=%lld, attempt=%d, spawn=0x%p, locs=%d, isChar=%d, placed=%d, loc=%.0f,%.0f,%.0f, pawn=0x%p)",
+    LogMsg("Human deploy guaranteed at countdown end (pc=0x%p, local=%d, rescues=%lld, attempt=%d, spawn=0x%p, locs=%d, isChar=%d, placed=%d, loc=%.0f,%.0f,%.0f, pawn=0x%p)",
+        thisPC, IsLocalPlayerControllerSafe(thisPC) ? 1 : 0,
         static_cast<long long>(rescues), attempt, chosen, chosenLocCount, isChar ? 1 : 0, placed ? 1 : 0,
         spawnPt[0], spawnPt[1], spawnPt[2], newPawn);
+}
+
+// ---------------------------------------------------------------------------
+// Native Practice-Range / Admin Observer Free-Camera (F7 Hotkey + Panel Button)
+//   Reuses HLL's built-in AShooterPlayerController::ToggleAdminCam (AdminCam).
+//   Allows players to fly freely anywhere over the battlefield & watch AI fight,
+//   then press F7 again to drop seamlessly back into their live soldier or map!
+// ---------------------------------------------------------------------------
+void PollLocalObserverCamToggle(void* thisPC, void* world, int32_t pcNetMode) {
+    if (!g_fnSPCToggleAdminCam || !thisPC || !world || g_matchLeavingFreeze) return;
+    if (!IsSafeUObjectLive(thisPC) || !IsSafeUObjectLive(world)) return;
+
+    // Must be the local human PlayerController (APlayerController::IsLocalPlayerController at vtbl +0x6A8)
+    void** pcVtbl = *reinterpret_cast<void***>(thisPC);
+    if (!IsValidAlignedPtr(pcVtbl)) return;
+    auto fnIsLocalPC = reinterpret_cast<FnBool1>(pcVtbl[0x6A8 / sizeof(void*)]);
+    if (!fnIsLocalPC || !fnIsLocalPC(thisPC)) return;
+
+    const ULONGLONG nowMs = GetTickCount64();
+    const char* triggerSrc = nullptr;
+
+    // 1. Check IPC flag from Control Panel button (obs_toggle.flag)
+    if (g_obsToggleFlagPath[0] != L'\0' && (nowMs - g_obsLastFlagPollMs) >= 180u) {
+        g_obsLastFlagPollMs = nowMs;
+        if (GetFileAttributesW(g_obsToggleFlagPath) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(g_obsToggleFlagPath);
+            triggerSrc = "panel";
+        }
+    }
+
+    // 2. Check rising edge of F7 hotkey while HLL window is foreground
+    const bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+    const bool f7Edge = f7Down && !g_obsF7PrevDown;
+    g_obsF7PrevDown = f7Down;
+    if (!triggerSrc && f7Edge) {
+        HWND fg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid == GetCurrentProcessId()) {
+            triggerSrc = "F7";
+        }
+    }
+
+    if (!triggerSrc) return;
+    if ((nowMs - g_obsLastToggleMs) < 350u) return;
+    g_obsLastToggleMs = nowMs;
+
+    auto* pcB = reinterpret_cast<uint8_t*>(thisPC);
+    void* beforeCam = *reinterpret_cast<void**>(pcB + 0xA38);
+    void* ps        = *reinterpret_cast<void**>(pcB + 0x228);
+    void* pawn      = *reinterpret_cast<void**>(pcB + 0x250);
+    void* gm        = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(world) + 0x128);
+    void* gmAdmCls  = (gm && IsSafeUObjectLive(gm)) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gm) + 0x328) : nullptr;
+
+    uint8_t team = 0, activeFlag = 0;
+    void* psClass = g_fnPSStaticClass ? g_fnPSStaticClass() : nullptr;
+    const bool validPS = (ps && IsSafeUObjectLive(ps) && (!psClass || IsA_Fast(ps, psClass)));
+    if (validPS) {
+        team       = *(reinterpret_cast<const uint8_t*>(ps) + 0x4B4);
+        activeFlag = *(reinterpret_cast<const uint8_t*>(ps) + 0x808);
+    }
+
+    // If entering OBS while already seated in a vehicle, native CanPawnEnterAdminCam refuses safely
+    void* seat = nullptr;
+    void* charClass = g_fnShooterCharStaticClass ? g_fnShooterCharStaticClass() : nullptr;
+    if (pawn && IsSafeUObjectLive(pawn) && (!charClass || IsA_Fast(pawn, charClass))) {
+        seat = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pawn) + 0x1058);
+    }
+
+    // If entering OBS right from the deploy screen (Team chosen, no pawn yet) and PS+0x808 == 0,
+    // allow ToggleAdminCam cleanly on ListenServer without forcing the player to deploy first!
+    bool tempActivePatched = false;
+    if (!beforeCam && pcNetMode == 2 && validPS && (team == 1u || team == 2u) && !pawn && activeFlag == 0u) {
+        *(reinterpret_cast<uint8_t*>(ps) + 0x808) = 1u;
+        tempActivePatched = true;
+    }
+
+    const bool deployVisBefore = (g_fnSPCIsDeploymentScreenVisible && g_fnSPCIsDeploymentScreenVisible(thisPC));
+    void* hud = *reinterpret_cast<void**>(pcB + 0x2B0);
+    const bool validHud = (hud && IsSafeUObjectLive(hud));
+
+    g_fnSPCToggleAdminCam(thisPC);
+
+    void* afterCam = *reinterpret_cast<void**>(pcB + 0xA38);
+    if (!beforeCam && afterCam) {
+        // Entered OBS cleanly: hide blocking deployment screen overlay if we launched from deploy screen!
+        g_obsPatchedActive = tempActivePatched;
+        if (deployVisBefore && validHud && g_fnHUDHideDeploymentScreen) {
+            g_fnHUDHideDeploymentScreen(hud);
+            g_obsHidDeployScreen = true;
+        } else {
+            g_obsHidDeployScreen = false;
+        }
+    } else if (beforeCam && !afterCam) {
+        // Exited OBS cleanly: restore deploy screen if we entered from deploy screen & still have no pawn!
+        if (g_obsPatchedActive && !pawn && validPS && *(reinterpret_cast<const uint8_t*>(ps) + 0x808) == 1u) {
+            *(reinterpret_cast<uint8_t*>(ps) + 0x808) = 0u;
+        }
+        g_obsPatchedActive = false;
+        if (g_obsHidDeployScreen && !pawn && validHud && g_fnHUDShowDeploymentScreen) {
+            g_fnHUDShowDeploymentScreen(hud);
+        }
+        g_obsHidDeployScreen = false;
+    } else if (tempActivePatched && !afterCam && validPS) {
+        *(reinterpret_cast<uint8_t*>(ps) + 0x808) = 0u;
+    }
+
+    const char* stateStr = (!beforeCam && afterCam) ? "ENTERED"
+                         : (beforeCam && !afterCam) ? "EXITED"
+                         : (pcNetMode == 3)         ? "CLIENT_RPC_SENT"
+                         : "UNCHANGED";
+    LogMsg("[OBS-CAM] ToggleAdminCam(%s) -> %s (netMode=%d before=0x%p after=0x%p team=%u active=%u tempAct=%d hidDeploy=%d pawn=0x%p seat=0x%p gmAdmCls=0x%p)",
+        triggerSrc, stateStr, pcNetMode, beforeCam, afterCam,
+        static_cast<unsigned>(team), static_cast<unsigned>(activeFlag), tempActivePatched ? 1 : 0,
+        g_obsHidDeployScreen ? 1 : 0, pawn, seat, gmAdmCls);
 }
 
 void Hook_SPC_Tick(void* thisPC, float deltaSeconds) {
@@ -8950,7 +12032,45 @@ void Hook_SPC_Tick(void* thisPC, float deltaSeconds) {
         EnterLeaveMatchFreeze(g_activeMapGS, g_activeMapWorld, "leaving_match.flag");
         return;
     }
-    if (g_fnGetNetMode(thisPC) != 2) return;
+    const bool isLocalPC = IsLocalPlayerControllerSafe(thisPC);
+    if (isLocalPC) {
+        TickInGameSettingsGuard();
+    }
+    const int32_t pcNetMode = g_fnGetNetMode ? g_fnGetNetMode(thisPC) : 0;
+    if (pcNetMode == 3) {
+        if (!isLocalPC) return;
+        void** pcVtbl = *reinterpret_cast<void***>(thisPC);
+        auto fnGetWorld = IsValidAlignedPtr(pcVtbl) ? reinterpret_cast<FnPtr1>(pcVtbl[0x150 / sizeof(void*)]) : nullptr;
+        void* world = fnGetWorld ? fnGetWorld(thisPC) : nullptr;
+        if (IsSafeUObjectLive(world)) {
+            void* gs = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(world) + 0x130);
+            void* gsClass = g_fnGSStaticClass ? g_fnGSStaticClass() : nullptr;
+            if (gs && IsSafeUObjectLive(gs) && gsClass && IsA_Fast(gs, gsClass)) {
+                OnClientGameStateFrame(gs, world, thisPC);
+                PollLocalObserverCamToggle(thisPC, world, pcNetMode);
+            }
+        }
+        return;
+    }
+    if (pcNetMode != 2) {
+        if (g_clientHostSyncValid || g_clientHostSyncGS != nullptr) {
+            g_clientHostSyncValid = false;
+            g_clientHostSyncGS    = nullptr;
+            g_clientBotSyncWorld  = nullptr;
+            UnpinAllMatchAssets("client_return_to_menu");
+        }
+        static ULONGLONG s_lastMenuFactionPollMs64 = 0;
+        const ULONGLONG now64 = GetTickCount64();
+        if (s_lastMenuFactionPollMs64 == 0 || (now64 - s_lastMenuFactionPollMs64) >= 500ULL) {
+            s_lastMenuFactionPollMs64 = now64;
+            RefreshFactionOverridesFromIni();
+        }
+        void** pcVtbl = *reinterpret_cast<void***>(thisPC);
+        auto fnGetWorld = IsValidAlignedPtr(pcVtbl) ? reinterpret_cast<FnPtr1>(pcVtbl[0x150 / sizeof(void*)]) : nullptr;
+        void* world = fnGetWorld ? fnGetWorld(thisPC) : nullptr;
+        HLLFaction::OnListenServerTick(world, nullptr, false);
+        return;
+    }
 
     void** pcVtbl = *reinterpret_cast<void***>(thisPC);
     auto fnGetWorld = IsValidAlignedPtr(pcVtbl) ? reinterpret_cast<FnPtr1>(pcVtbl[0x150 / sizeof(void*)]) : nullptr;
@@ -8965,17 +12085,21 @@ void Hook_SPC_Tick(void* thisPC, float deltaSeconds) {
     void* gsClass = g_fnGSStaticClass ? g_fnGSStaticClass() : nullptr;
     if (gs && IsSafeUObjectLive(gs) && gsClass && IsA_Fast(gs, gsClass)) {
         if (CheckOrUpdateLeaveFreeze(gs, world)) return;
-        OnListenServerGameStateFrame(gs, thisPC, deltaSeconds);
+        // Pass activePC ONLY when thisPC is the Host's local PlayerController (never a remote LAN/PvE client PC!)
+        OnListenServerGameStateFrame(gs, isLocalPC ? thisPC : nullptr, deltaSeconds);
         if (!g_matchLeavingFreeze) {
             CheckHumanDeployWatchdog(thisPC, world, gs);
-            SuppressLocalHumanNonMgMount(gs, thisPC);
+            if (isLocalPC) {
+                SuppressLocalHumanNonMgMount(gs, thisPC);
+                PollLocalObserverCamToggle(thisPC, world, pcNetMode);
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
 // VTable Hook #10: AShooterPlayerController::ServerDeployAtSpawn & ServerDeploy
-//   Clamps requested spawn's NextWaveTime (+0x2AC) to <= 5s and arms the deploy watchdog
+//   Clamps requested spawn's NextWaveTime (+0x2AC) to <= 5s and arms the per-PC deploy watchdog
 //   so a silent OnDeployTimerExpired failure (0x00B323EE) can NEVER hang human respawn.
 // ---------------------------------------------------------------------------
 void Hook_ServerDeployAtSpawn(void* thisPC, void* spawnActor, float deployTime, const void* deployOpts) {
@@ -9010,25 +12134,25 @@ void Hook_ServerDeployAtSpawn(void* thisPC, void* spawnActor, float deployTime, 
             }
         }
 
-        g_humanDeployPending   = true;
-        g_humanDeployPC        = thisPC;
-        g_humanDeploySpawn     = spawnActor;
-        g_humanDeployStartTime = worldTime;
-        g_humanDeployAttempts  = 0;
-        g_humanDeployDue       = worldTime + wait;   // the on-screen countdown end
-        g_humanDeployHasLoc    = false;
+        HumanDeployWatchdogState& wd = g_deployWatchdogs[thisPC];
+        wd.pending   = true;
+        wd.spawn     = spawnActor;
+        wd.startTime = worldTime;
+        wd.attempts  = 0;
+        wd.due       = worldTime + wait;   // the on-screen countdown end
+        wd.hasLoc    = false;
         if (spawnActor) {
             void* rootComp = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(spawnActor) + 0x130);
             if (rootComp) {
                 const auto* pos = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(rootComp) + 0x1D0);
                 if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
-                    g_humanDeployLoc[0] = pos[0]; g_humanDeployLoc[1] = pos[1]; g_humanDeployLoc[2] = pos[2];
-                    g_humanDeployHasLoc = true;
+                    wd.loc[0] = pos[0]; wd.loc[1] = pos[1]; wd.loc[2] = pos[2];
+                    wd.hasLoc = true;
                 }
             }
         }
-        LogMsg("Human ServerDeployAtSpawn (pc=0x%p, spawn=0x%p, locs=%d, reqTime=%.2f, countdown=%.2f, worldTime=%.2f)",
-            thisPC, spawnActor, spawnLocs, deployTime, wait, worldTime);
+        LogMsg("Human ServerDeployAtSpawn (pc=0x%p, local=%d, spawn=0x%p, locs=%d, reqTime=%.2f, countdown=%.2f, worldTime=%.2f)",
+            thisPC, IsLocalPlayerControllerSafe(thisPC) ? 1 : 0, spawnActor, spawnLocs, deployTime, wait, worldTime);
     }
     g_fnOrigServerDeployAtSpawn(thisPC, spawnActor, deployTime, deployOpts);
 }
@@ -9041,22 +12165,22 @@ void Hook_ServerDeploy(void* thisPC, uint8_t role, uint8_t loadout, float deploy
         const float worldTime = world
             ? *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(world) + 0x520) : 0.0f;
 
+        HumanDeployWatchdogState& wd = g_deployWatchdogs[thisPC];
         // Keep the spawn chosen on the map (ServerDeploy only carries role/loadout); never reset it to HQ.
-        const bool freshSelection = g_humanDeployPending && g_humanDeployPC == thisPC &&
-                                    (worldTime - g_humanDeployStartTime) < 20.0f;
+        const bool freshSelection = wd.pending && (worldTime - wd.startTime) < 20.0f;
         if (!freshSelection) {
-            g_humanDeploySpawn  = nullptr;
-            g_humanDeployHasLoc = false;
-            g_humanDeployDue    = worldTime;
+            wd.spawn  = nullptr;
+            wd.hasLoc = false;
+            wd.due    = worldTime;
         }
         const float wait = std::isfinite(deployTime) ? std::max(0.0f, std::min(5.0f, deployTime)) : 0.0f;
-        g_humanDeployPending   = true;
-        g_humanDeployPC        = thisPC;
-        g_humanDeployStartTime = worldTime;
-        g_humanDeployAttempts  = 0;
-        g_humanDeployDue       = std::max(g_humanDeployDue, worldTime + wait);
-        LogMsg("Human ServerDeploy (pc=0x%p, role=%u, loadout=%u, reqTime=%.2f, keepSpawn=0x%p, worldTime=%.2f)",
-            thisPC, static_cast<unsigned>(role), static_cast<unsigned>(loadout), deployTime, g_humanDeploySpawn, worldTime);
+        wd.pending   = true;
+        wd.startTime = worldTime;
+        wd.attempts  = 0;
+        wd.due       = std::max(wd.due, worldTime + wait);
+        LogMsg("Human ServerDeploy (pc=0x%p, local=%d, role=%u, loadout=%u, reqTime=%.2f, keepSpawn=0x%p, worldTime=%.2f)",
+            thisPC, IsLocalPlayerControllerSafe(thisPC) ? 1 : 0,
+            static_cast<unsigned>(role), static_cast<unsigned>(loadout), deployTime, wd.spawn, worldTime);
         if (world && IsSafeUObjectLive(world)) {
             UnlockAllLoadouts(world, true, true);
         }
@@ -9123,7 +12247,7 @@ void Hook_UHLLMapComponent_BeginPlay(void* thisComp) {
                         appliedClass = *reinterpret_cast<void**>(comp + 0xB0);
 
                         const uintptr_t ownerVtblAddr = reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(owner));
-                        isBot = (ownerVtblAddr == g_gameBase + kRva_VTable_AShooterBot);
+                        isBot = (ownerVtblAddr == g_gameBase + ResolveRva(kRva_VTable_AShooterBot));
                         patched = true;
                     }
                 }
@@ -9225,7 +12349,9 @@ void InvokeMapIconUpdateWithIntel(void* thisIcon, float arg1, float arg2, FnMapI
         if (fnGetOwningPlayer) {
             pc = fnGetOwningPlayer(thisIcon);
             void* spcClass = g_fnSPCStaticClass ? g_fnSPCStaticClass() : nullptr;
-            if (pc && spcClass && IsA_Fast(pc, spcClass) && g_fnGetNetMode(pc) == 2) {
+            const int32_t pcNm = (pc && g_fnGetNetMode) ? g_fnGetNetMode(pc) : 0;
+            if (pc && spcClass && IsA_Fast(pc, spcClass) &&
+                (pcNm == 2 || (pcNm == 3 && g_clientHostSyncValid))) {
                 auto* pcBytes = reinterpret_cast<uint8_t*>(pc);
                 origAdminCam = *reinterpret_cast<void**>(pcBytes + 0xA38);
                 if (!origAdminCam) {
@@ -9335,7 +12461,7 @@ int CollectValidStrikePlacements(const uint8_t* ab, float origX, float origY,
     const int32_t placeNum = *reinterpret_cast<const int32_t*>(ab + 0x368);
     if (!placeData || placeNum <= 1 || placeNum > 64) return 0;
 
-    const auto* inv2D = reinterpret_cast<const float*>(g_gameBase + kRva_InvalidPlacementPos2D);
+    const auto* inv2D = reinterpret_cast<const float*>(g_gameBase + ResolveRva(kRva_InvalidPlacementPos2D));
     const float invX = inv2D[0];
     const float invY = inv2D[1];
 
@@ -9668,34 +12794,1329 @@ void Hook_StrafingRun_Tick(void* thisAb, float deltaSeconds) {
 // VTable Hook #9: AHLLDispenserItem_StructureBase / Garrison BeginPlay
 //   Zeroes SuppliesCost (+0x518), bDifferentCostInNonFriendlySector (+0x51C), and
 //   NonFriendlySectorSuppliesCost (+0x520) on both spawned ghosts and their CDOs on ListenServer.
-//   Native placement check (0x00E23289) then sees both costs <= 0 and sets bHasEnoughSupplies = true.
 // ---------------------------------------------------------------------------
-void ZeroStructureDispenserItem(void* item) {
-    if (!item) return;
+// Phase 2 Reqs 2, 3, 5 & Req 4c Helpers:
+//   - Req 2 (FreeTeamSwitch): Unrestricted instant team switching on ListenServer
+//   - Req 3 (InstantFreeBuild): Zero-supply blueprints & hammer upgrades, fast
+//     placement/hammer/salvage, unlimited per-player/per-team/spacing counts with
+//     cached vanilla restoration on toggle-off or uninstall
+//   - Req 5 (FreeSatchelPlace): Unrestricted solid-surface satchel placement
+//   - Req 4c (HLLFaction): Early solo.ini sync before InitSectors/MatchStart
+// ---------------------------------------------------------------------------
+void PruneDeadOrigCaches(bool clearWorldActors) {
+    if (clearWorldActors) {
+        // World-owned actors/components from the previous map are already GC-destroyed/unmapped; clear without dereferencing!
+        g_origDispenserFields.clear();
+        g_origHammerParams.clear();
+        g_origBlowtorchParams.clear();
+        g_origRepairStationRps.clear();
+        g_cachedRepairStations.clear();
+        g_cachedRepairTanks.clear();
+    } else {
+        for (auto it = g_origDispenserFields.begin(); it != g_origDispenserFields.end(); ) {
+            if (!IsSafeCachedPtrLive(it->first)) it = g_origDispenserFields.erase(it);
+            else ++it;
+        }
+        for (auto it = g_origHammerParams.begin(); it != g_origHammerParams.end(); ) {
+            if (!IsSafeCachedPtrLive(it->first)) it = g_origHammerParams.erase(it);
+            else ++it;
+        }
+        for (auto it = g_origBlowtorchParams.begin(); it != g_origBlowtorchParams.end(); ) {
+            if (!IsSafeCachedPtrLive(it->first)) it = g_origBlowtorchParams.erase(it);
+            else ++it;
+        }
+        for (auto it = g_origRepairStationRps.begin(); it != g_origRepairStationRps.end(); ) {
+            if (!IsSafeCachedPtrLive(it->first)) it = g_origRepairStationRps.erase(it);
+            else ++it;
+        }
+    }
+    for (auto it = g_origUpgradeDataCost.begin(); it != g_origUpgradeDataCost.end(); ) {
+        if (!IsSafeCachedPtrLive(it->first)) it = g_origUpgradeDataCost.erase(it);
+        else ++it;
+    }
+}
+
+void RefreshFactionOverridesFromIni() {
+    if (g_soloSettings[0] == L'\0') return;
+    const int f1 = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"FactionTeam1", g_cfgFactionTeam1, g_soloSettings)),
+        0, HLLFaction::kOptMax);
+    const int f2 = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"FactionTeam2", g_cfgFactionTeam2, g_soloSettings)),
+        0, HLLFaction::kOptMax);
+    g_cfgFactionTeam1 = f1;
+    g_cfgFactionTeam2 = f2;
+    HLLFaction::SetOverrides(f1, f2);
+    const int tbm = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"TankBattleMode", g_cfgTankBattleMode, g_soloSettings)),
+        0, 1);
+    const int tbBase = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"TankBattleBaseTanks", g_cfgTankBattleBaseTanks, g_soloSettings)),
+        1, 999);
+    const int tbMax = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"TankBattleMaxTanks", g_cfgTankBattleMaxTanks, g_soloSettings)),
+        0, 999);
+    const int tbDiff = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"TankBattleDifficulty", g_cfgTankBattleDifficulty, g_soloSettings)),
+        0, 2);
+    const int fastRep = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"FastVehicleRepair", g_cfgFastVehicleRepair, g_soloSettings)),
+        0, 1);
+    g_cfgTankBattleMode       = tbm;
+    g_cfgTankBattleBaseTanks  = tbBase;
+    g_cfgTankBattleMaxTanks   = tbMax;
+    g_cfgTankBattleDifficulty = tbDiff;
+    g_cfgFastVehicleRepair    = fastRep;
+    g_cfgCapture              = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"Capture", g_cfgCapture, g_soloSettings)),
+        0, 600);
+    HLLTank::GetConfig().tankBattleMode       = (tbm != 0);
+    HLLTank::GetConfig().tankBattleBaseTanks  = tbBase;
+    HLLTank::GetConfig().tankBattleMaxTanks   = tbMax;
+    HLLTank::GetConfig().tankBattleDifficulty = static_cast<uint8_t>(tbDiff);
+    const int zt = (tbm != 0) ? 0 : std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"Solo", L"ZombieTeam", g_cfgZombieTeam, g_soloSettings)),
+        0, 2);
+    g_cfgZombieTeam = zt;
+    HLLAI::GetConfig().zombieTeam = HLLAI::NormalizeZombieTeam(zt);
+    HLLFaction::SetZombieTeam(HLLAI::GetConfig().zombieTeam);
+}
+
+void LoadInitialPhase2SettingsFromIni() {
+    if (g_soloSettings[0] == L'\0') return;
+    g_cfgFreeTeamSwitch   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"FreeTeamSwitch",   1, g_soloSettings)), 0, 1);
+    g_cfgInstantFreeBuild = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"InstantFreeBuild", 1, g_soloSettings)), 0, 1);
+    g_cfgFreeSatchelPlace = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"FreeSatchelPlace", 1, g_soloSettings)), 0, 1);
+    g_cfgLanEnabled       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"LanEnabled",       0, g_soloSettings)), 0, 1);
+    g_cfgPvEServerMode    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"PvEServerMode",    0, g_soloSettings)), 0, 1);
+    g_cfgLanMaxPlayers    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"LanMaxPlayers",   16, g_soloSettings)), 2, 32);
+    g_cfgLanForceSameTeam = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Solo", L"LanForceSameTeam", 1, g_soloSettings)), 0, 1);
+    GetPrivateProfileStringW(L"Solo", L"LanPassword", L"", g_cfgLanPassword,
+        static_cast<DWORD>(sizeof(g_cfgLanPassword) / sizeof(wchar_t)), g_soloSettings);
+    RefreshFactionOverridesFromIni();
+    LogMsg("Initial Phase2 solo.ini preload: FreeTeamSwitch=%d InstantFreeBuild=%d FreeSatchelPlace=%d FactionTeam1=%d FactionTeam2=%d LanEnabled=%d PvE=%d MaxHumans=%d",
+        g_cfgFreeTeamSwitch, g_cfgInstantFreeBuild, g_cfgFreeSatchelPlace,
+        g_cfgFactionTeam1, g_cfgFactionTeam2, g_cfgLanEnabled, g_cfgPvEServerMode, g_cfgLanMaxPlayers);
+}
+
+void ApplyTeamSwitchSandbox(void* thisGS, bool enabled) {
+    if (!thisGS || !IsSafeUObjectLive(thisGS)) return;
+    auto* gs = reinterpret_cast<uint8_t*>(thisGS);
+    if (g_origTeamSwitchGs.gs != thisGS) {
+        g_origTeamSwitchGs               = OrigTeamSwitchGsState{};
+        g_origTeamSwitchGs.gs            = thisGS;
+        g_origTeamSwitchGs.autoBalFlag   = *(gs + 0x734);
+        g_origTeamSwitchGs.autoBalThresh = *(gs + 0x735);
+        g_origTeamSwitchGs.cooldownMin   = *(gs + 0x736);
+        g_origTeamSwitchGs.maxPlayers    = *(gs + 0x323);
+        g_origTeamSwitchGs.valid         = true;
+    }
+    const HLLAI::TeamSwitchPolicy pol = HLLAI::EvaluateTeamSwitchPolicy(enabled);
+    if (pol.allowSwitch) {
+        *(gs + 0x734) = static_cast<uint8_t>(*(gs + 0x734) & ~1u); // bTeamAutoBalanceEnabled = false
+        *(gs + 0x735) = pol.targetAutoBalanceThreshold;            // TeamAutoBalanceThreshold = 255
+        *(gs + 0x736) = 0u;                                        // TeamSwitchingCooldownMinutes = 0
+        *(gs + 0x323) = pol.targetMaxPlayers;                      // MaxPlayers = 254 (half=127)
+        g_origTeamSwitchGs.overridden = true;
+    } else if (g_origTeamSwitchGs.valid && g_origTeamSwitchGs.overridden) {
+        *(gs + 0x734) = g_origTeamSwitchGs.autoBalFlag;
+        *(gs + 0x735) = g_origTeamSwitchGs.autoBalThresh;
+        *(gs + 0x736) = g_origTeamSwitchGs.cooldownMin;
+        *(gs + 0x323) = g_origTeamSwitchGs.maxPlayers;
+        g_origTeamSwitchGs.overridden = false;
+    }
+}
+
+void RefreshDispenserGhostMid(void* item, bool updateAttachParam, bool isAttached) {
+    if (!item || !g_fnMidSetScalarParam || g_gameBase == 0) return;
+    void* mid = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(item) + 0x280);
+    if (!IsSafeUObjectLive(mid)) return;
+    const auto* p = reinterpret_cast<const uint8_t*>(item);
+    const uint64_t fnValidLoc = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_Name_GhostValidLoc));
+    const uint64_t fnCanPlace = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_Name_GhostCanPlace));
+    const float validLoc = ((*(p + 0x4F4) & 1u) != 0) ? 1.0f : 0.0f;
+    if (fnValidLoc != 0ULL) {
+        g_fnMidSetScalarParam(mid, fnValidLoc, validLoc);
+    }
+    if (fnCanPlace != 0ULL) {
+        float canPlace = validLoc;
+        void** vt = *reinterpret_cast<void***>(item);
+        if (IsValidAlignedPtr(vt)) {
+            auto fnIsValid = reinterpret_cast<FnBool1>(vt[0x640 / sizeof(void*)]);
+            if (fnIsValid) {
+                canPlace = (fnIsValid(item) != 0) ? 1.0f : 0.0f;
+            }
+        }
+        g_fnMidSetScalarParam(mid, fnCanPlace, canPlace);
+    }
+    if (updateAttachParam) {
+        const uint64_t fnIsAtt = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_Name_GhostIsAttached));
+        if (fnIsAtt != 0ULL) {
+            g_fnMidSetScalarParam(mid, fnIsAtt, isAttached ? 1.0f : 0.0f);
+        }
+    }
+}
+
+void ApplyDispenserBuildPolicy(void* item, bool enabled, bool isStructureBase) {
+    if (!item || !IsSafeUObjectLive(item)) return;
     auto* p = reinterpret_cast<uint8_t*>(item);
-    *reinterpret_cast<int32_t*>(p + 0x518) = 0; // SuppliesCost
-    *(p + 0x51C) = 0;                           // bDifferentCostInNonFriendlySector
-    *reinterpret_cast<int32_t*>(p + 0x520) = 0; // NonFriendlySectorSuppliesCost
+    void* cls = *reinterpret_cast<void* const*>(p + 0x10);
+    if (!IsSafeUObjectLive(cls)) return;
+    const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58);
+    if (propSize < 0x508) return;
+
+    const bool hasStruct = isStructureBase && (propSize >= 0x550);
+    const uintptr_t vtAddr = *reinterpret_cast<const uintptr_t*>(p);
+    const bool isNode = hasStruct && (g_gameBase != 0) &&
+                        (vtAddr == (g_gameBase + ResolveRva(kRva_VTable_DispenserNode))) &&
+                        (propSize >= 0x580);
+
+    auto it = g_origDispenserFields.find(item);
+    if (it == g_origDispenserFields.end()) {
+        OrigDispenserFields orig{};
+        orig.maxPerPlayer    = *(p + 0x299);
+        orig.placementDur    = *reinterpret_cast<const float*>(p + 0x310);
+        orig.teamLimit       = *(p + 0x4E9);
+        orig.hasStructFields = hasStruct;
+        if (hasStruct) {
+            orig.suppliesCost    = *reinterpret_cast<const int32_t*>(p + 0x518);
+            orig.diffNonFriendly = *(p + 0x51C);
+            orig.nonFriendlyCost = *reinterpret_cast<const int32_t*>(p + 0x520);
+            orig.activeCost      = *reinterpret_cast<const int32_t*>(p + 0x528);
+            orig.minDist         = *reinterpret_cast<const float*>(p + 0x548);
+        }
+        orig.isNodeClass = isNode;
+        if (isNode) {
+            orig.nodeSpacing  = *reinterpret_cast<const float*>(p + 0x558);
+            orig.nodeSecLimit = *(p + 0x578);
+        }
+        it = g_origDispenserFields.emplace(item, orig).first;
+    }
+
+    const OrigDispenserFields& orig = it->second;
+    const HLLAI::PlayerBuildPolicy pol = HLLAI::EvaluatePlayerBuildPolicy(enabled);
+    if (pol.enabled) {
+        *(p + 0x299) = pol.maxDeployedPerPlayer; // 255 -> never deletes oldest via bReplaceOldestItem
+        *reinterpret_cast<float*>(p + 0x310) = HLLAI::ComputeEffectivePlacementDuration(true, orig.placementDur);
+        *(p + 0x4E9) = pol.maxDeployedPerTeam;   // 255 -> removes team limits (Garrison max 8, Nodes max 3)
+        if (orig.hasStructFields && propSize >= 0x550) {
+            *reinterpret_cast<int32_t*>(p + 0x518) = pol.suppliesCost; // SuppliesCost = 0
+            *(p + 0x51C) = 0u;                                         // bDifferentCostInNonFriendlySector = false
+            *reinterpret_cast<int32_t*>(p + 0x520) = pol.suppliesCost; // NonFriendlySectorSuppliesCost = 0
+            *reinterpret_cast<int32_t*>(p + 0x528) = pol.suppliesCost; // ActiveSuppliesCost = 0
+            *reinterpret_cast<float*>(p + 0x548)   = pol.minSpacingCm; // MinDistanceBetweenSameStructures = 0
+        }
+        if (orig.isNodeClass && propSize >= 0x580) {
+            *reinterpret_cast<float*>(p + 0x558) = pol.minSpacingCm;   // MinDistanceBetweenNodes = 0
+            *(p + 0x578) = 0u;                                         // SectorNodeLimit = 0 (unlimited)
+        }
+    } else {
+        *(p + 0x299) = orig.maxPerPlayer;
+        *reinterpret_cast<float*>(p + 0x310) = orig.placementDur;
+        *(p + 0x4E9) = orig.teamLimit;
+        if (orig.hasStructFields && propSize >= 0x550) {
+            *reinterpret_cast<int32_t*>(p + 0x518) = orig.suppliesCost;
+            *(p + 0x51C) = orig.diffNonFriendly;
+            *reinterpret_cast<int32_t*>(p + 0x520) = orig.nonFriendlyCost;
+            *reinterpret_cast<int32_t*>(p + 0x528) = orig.activeCost;
+            *reinterpret_cast<float*>(p + 0x548)   = orig.minDist;
+        }
+        if (orig.isNodeClass && propSize >= 0x580) {
+            *reinterpret_cast<float*>(p + 0x558) = orig.nodeSpacing;
+            *(p + 0x578) = orig.nodeSecLimit;
+        }
+    }
+}
+
+void ReapplyAllTrackedDispensers(bool enabled) {
+    PruneDeadOrigCaches();
+    for (const auto& kv : g_origDispenserFields) {
+        ApplyDispenserBuildPolicy(kv.first, enabled, kv.second.hasStructFields);
+    }
+}
+
+void SyncUpgradeDataSupplies(void* world, bool enabled, bool forceScan) {
+    if (!g_guobjectArrayVerified || g_matchLeavingFreeze || g_gameBase == 0 ||
+        !g_fnUpgradeDataStaticClass || !IsSafeUObjectLive(world)) {
+        return;
+    }
+    const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + ResolveRva(kRva_GUObjectArray_NumElements));
+    if (numElements <= 0 || numElements > 4 * 1024 * 1024) return;
+
+    const DWORD nowMs = GetTickCount();
+    const int wantMode = enabled ? 1 : 0;
+    const bool modeChanged = (wantMode != g_lastUpgradeDataMode);
+    const bool isNewWorld  = (world != g_lastUpgradeDataScanWorld);
+    const bool grewEnough  = (numElements >= g_lastUpgradeDataObjCount + 256) && ((nowMs - g_lastUpgradeDataScanMs) >= 2500u);
+    if (!forceScan && !modeChanged && !isNewWorld && !grewEnough) return;
+
+    if (!enabled) {
+        int32_t restored = 0;
+        for (const auto& kv : g_origUpgradeDataCost) {
+            void* obj = kv.first;
+            if (!IsSafeUObjectLive(obj)) continue;
+            void* cls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(obj) + 0x10);
+            if (!IsSafeUObjectLive(cls)) continue;
+            const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58);
+            if (propSize >= 0x38) {
+                *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x34) = kv.second;
+                ++restored;
+            }
+        }
+        g_lastUpgradeDataMode      = 0;
+        g_lastUpgradeDataScanWorld = world;
+        g_lastUpgradeDataObjCount  = numElements;
+        g_lastUpgradeDataScanMs    = nowMs;
+        if (modeChanged || forceScan) {
+            LogMsg("[FREEBUILD] SyncUpgradeDataSupplies: restored=%d vanilla UHLLUpgradeData costs", restored);
+        }
+        return;
+    }
+
+    void* upgradeCls = g_fnUpgradeDataStaticClass();
+    if (!upgradeCls || !IsSafeUObjectLive(upgradeCls)) return;
+    RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + ResolveRva(kRva_GUObjectArray_Objects));
+    if (!objects || !IsValidAlignedPtr(objects)) return;
+
+    int32_t assetsSeen = 0;
+    int32_t zeroedNow  = 0;
+    const int32_t numChunks = (numElements + 0xFFFF) >> 16;
+    const int32_t maxChunks = (numChunks < 1024) ? numChunks : 1024;
+    for (int32_t ci = 0; ci < maxChunks; ++ci) {
+        RawUObjectItem* chunk = objects[ci];
+        if (!chunk || !IsValidAlignedPtr(chunk)) continue;
+        const int32_t baseIdx = ci << 16;
+        const int32_t endIdx  = std::min<int32_t>(0x10000, numElements - baseIdx);
+        for (int32_t wi = 0; wi < endIdx; ++wi) {
+            const RawUObjectItem& item = chunk[wi];
+            if ((item.Flags & 0x30000000L) != 0L) continue;
+            void* obj = item.Object;
+            if (!obj || !IsSafeUObjectLive(obj) || !IsA_Fast(obj, upgradeCls)) continue;
+            void* objCls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(obj) + 0x10);
+            if (!IsSafeUObjectLive(objCls)) continue;
+            const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(objCls) + 0x58);
+            if (propSize < 0x38) continue;
+
+            ++assetsSeen;
+            int32_t& cost = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x34);
+            if (g_origUpgradeDataCost.find(obj) == g_origUpgradeDataCost.end()) {
+                g_origUpgradeDataCost.emplace(obj, cost);
+            }
+            if (cost != 0) {
+                cost = 0;
+                ++zeroedNow;
+            }
+        }
+    }
+
+    g_lastUpgradeDataMode      = 1;
+    g_lastUpgradeDataScanWorld = world;
+    g_lastUpgradeDataObjCount  = numElements;
+    g_lastUpgradeDataScanMs    = nowMs;
+    if (zeroedNow > 0) {
+        InterlockedAdd64(&g_freeBuildUpgradeDataCount, static_cast<LONG64>(zeroedNow));
+    }
+    if (isNewWorld || modeChanged || zeroedNow > 0) {
+        LogMsg("[FREEBUILD] SyncUpgradeDataSupplies: assets=%d zeroed=%d objs=%d", assetsSeen, zeroedNow, numElements);
+    }
+}
+
+void ApplyHumanHammerBuildPolicy(void* pawn, bool enabled) {
+    if (!pawn || !IsSafeUObjectLive(pawn) || !g_fnHammerWeaponStaticClass) return;
+    void* hammerCls = g_fnHammerWeaponStaticClass();
+    if (!hammerCls || !IsSafeUObjectLive(hammerCls)) return;
+
+    const HLLAI::PlayerBuildPolicy pol = HLLAI::EvaluatePlayerBuildPolicy(enabled);
+    auto applyOneHammer = [&](void* w) {
+        if (!w || !IsSafeUObjectLive(w) || !IsA_Fast(w, hammerCls)) return;
+        auto* wb = reinterpret_cast<uint8_t*>(w);
+        void* wCls = *reinterpret_cast<void* const*>(wb + 0x10);
+        if (!IsSafeUObjectLive(wCls)) return;
+        const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(wCls) + 0x58);
+        if (propSize < 0xBD4) return;
+
+        auto it = g_origHammerParams.find(w);
+        if (it == g_origHammerParams.end()) {
+            OrigHammerParams orig{};
+            orig.tickRate    = *reinterpret_cast<const float*>(wb + 0xBB4);
+            orig.workPerTick = *reinterpret_cast<const uint16_t*>(wb + 0xBB8);
+            orig.salvageTime = *reinterpret_cast<const float*>(wb + 0xBD0);
+            it = g_origHammerParams.emplace(w, orig).first;
+        }
+        if (pol.enabled) {
+            float&    tickRate    = *reinterpret_cast<float*>(wb + 0xBB4);
+            uint16_t& workPerTick = *reinterpret_cast<uint16_t*>(wb + 0xBB8);
+            float&    salvageTime = *reinterpret_cast<float*>(wb + 0xBD0);
+            const bool changed = (workPerTick != pol.hammerWorkPerTick) ||
+                                 (std::fabs(tickRate - pol.hammerTickRateSec) > 0.001f);
+            tickRate    = pol.hammerTickRateSec;
+            workPerTick = pol.hammerWorkPerTick;
+            salvageTime = pol.hammerSalvageTimeSec;
+            if (changed) {
+                const LONG64 n = InterlockedIncrement64(&g_freeBuildHammerFastCount);
+                if (n <= 8 || (n % 20) == 0) {
+                    LogMsg("[FREEBUILD] Hammer fast-build applied (hammer=0x%p tick=%.2fs work=%u salvage=%.1fs count=%lld)",
+                        w, tickRate, static_cast<unsigned>(workPerTick), salvageTime, static_cast<long long>(n));
+                }
+            }
+        } else {
+            *reinterpret_cast<float*>(wb + 0xBB4)    = it->second.tickRate;
+            *reinterpret_cast<uint16_t*>(wb + 0xBB8) = it->second.workPerTick;
+            *reinterpret_cast<float*>(wb + 0xBD0)    = it->second.salvageTime;
+        }
+    };
+
+    auto* pb = reinterpret_cast<uint8_t*>(pawn);
+    void* curWeap = *reinterpret_cast<void* const*>(pb + 0x610);
+    if (curWeap) applyOneHammer(curWeap);
+
+    void* pawnCls = *reinterpret_cast<void* const*>(pb + 0x10);
+    const int32_t pawnPropSize = IsSafeUObjectLive(pawnCls)
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pawnCls) + 0x58) : 0;
+    if (pawnPropSize > 0x8D0) {
+        void* const* invData = *reinterpret_cast<void* const* const*>(pb + 0x8C0);
+        const int32_t invNum = *reinterpret_cast<const int32_t*>(pb + 0x8C8);
+        if (IsValidAlignedPtr(invData) && invNum > 0 && invNum <= 32) {
+            for (int32_t i = 0; i < invNum; ++i) {
+                if (invData[i] && invData[i] != curWeap) applyOneHammer(invData[i]);
+            }
+        }
+    }
+}
+
+void RestoreAllCachedBuildAndTeamState() {
+    if (g_origTeamSwitchGs.valid && g_origTeamSwitchGs.overridden && IsSafeCachedPtrLive(g_origTeamSwitchGs.gs)) {
+        ApplyTeamSwitchSandbox(g_origTeamSwitchGs.gs, false);
+    }
+    g_origTeamSwitchGs = OrigTeamSwitchGsState{};
+
+    for (const auto& kv : g_origDispenserFields) {
+        if (IsSafeCachedPtrLive(kv.first)) {
+            ApplyDispenserBuildPolicy(kv.first, false, kv.second.hasStructFields);
+        }
+    }
+    g_origDispenserFields.clear();
+
+    for (const auto& kv : g_origUpgradeDataCost) {
+        void* obj = kv.first;
+        if (!IsSafeCachedPtrLive(obj)) continue;
+        void* cls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(obj) + 0x10);
+        if (!IsSafeCachedPtrLive(cls)) continue;
+        const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58);
+        if (propSize >= 0x38) {
+            *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + 0x34) = kv.second;
+        }
+    }
+    g_origUpgradeDataCost.clear();
+
+    for (const auto& kv : g_origHammerParams) {
+        void* w = kv.first;
+        if (!IsSafeCachedPtrLive(w)) continue;
+        void* wCls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(w) + 0x10);
+        if (!IsSafeCachedPtrLive(wCls)) continue;
+        const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(wCls) + 0x58);
+        if (propSize >= 0xBD4) {
+            auto* wb = reinterpret_cast<uint8_t*>(w);
+            *reinterpret_cast<float*>(wb + 0xBB4)    = kv.second.tickRate;
+            *reinterpret_cast<uint16_t*>(wb + 0xBB8) = kv.second.workPerTick;
+            *reinterpret_cast<float*>(wb + 0xBD0)    = kv.second.salvageTime;
+        }
+    }
+    g_origHammerParams.clear();
+
+    for (const auto& kv : g_origBlowtorchParams) {
+        void* w = kv.first;
+        if (!IsSafeCachedPtrLive(w)) continue;
+        void* wCls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(w) + 0x10);
+        if (!IsSafeCachedPtrLive(wCls)) continue;
+        const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(wCls) + 0x58);
+        if (propSize >= 0xBC0) {
+            auto* wb = reinterpret_cast<uint8_t*>(w);
+            *reinterpret_cast<float*>(wb + 0xBB0)   = kv.second.timeBetweenRepairs;
+            *reinterpret_cast<int32_t*>(wb + 0xBB4) = kv.second.repairPerSecond;
+        }
+    }
+    g_origBlowtorchParams.clear();
+
+    for (const auto& kv : g_origRepairStationRps) {
+        void* st = kv.first;
+        if (!IsSafeCachedPtrLive(st)) continue;
+        void* sCls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(st) + 0x10);
+        if (!IsSafeCachedPtrLive(sCls)) continue;
+        const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sCls) + 0x58);
+        if (propSize >= 0x388) {
+            auto* sb = reinterpret_cast<uint8_t*>(st);
+            *reinterpret_cast<int32_t*>(sb + 0x380) = kv.second;
+        }
+    }
+    g_origRepairStationRps.clear();
+    g_cachedRepairStations.clear();
+    g_cachedRepairTanks.clear();
+}
+
+// Instant Blowtorch Repair (AShooterWeapon_Repair: TimeBetweenRepairs +0xBB0, RepairPerSecond +0xBB4,
+// CurrentRepairTarget +0xBF0, LastRepairTime +0xBF8 -> instant full-vehicle 4-subsystem repair!)
+void ApplyHumanBlowtorchRepairPolicy(void* pawn, bool enabled, bool hasAuthority, float worldTime) {
+    if (!pawn || !IsSafeUObjectLive(pawn) || !g_fnRepairWeaponStaticClass) return;
+    void* torchCls = g_fnRepairWeaponStaticClass();
+    if (!torchCls || !IsSafeUObjectLive(torchCls)) return;
+    void* tankCls   = g_fnBaseTankStaticClass ? g_fnBaseTankStaticClass() : nullptr;
+    void* ahcCls    = g_fnArmourHealthStaticClass ? g_fnArmourHealthStaticClass() : nullptr;
+
+    auto repairAllSubsystems = [&](void* tankActor, void* instigatorCtrl, void* repairSrc, const char* tag) {
+        if (!hasAuthority || !g_fnArmourRepairComponent || !tankActor || !IsSafeUObjectLive(tankActor)) return;
+        if (tankCls && !IsA_Fast(tankActor, tankCls)) return;
+        auto* tb = reinterpret_cast<uint8_t*>(tankActor);
+        void* tCls = *reinterpret_cast<void* const*>(tb + 0x10);
+        if (!IsSafeUObjectLive(tCls)) return;
+        if (*reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(tCls) + 0x58) < 0x578) return;
+        void* ahc = *reinterpret_cast<void* const*>(tb + 0x520);
+        if (!ahc || !IsSafeUObjectLive(ahc)) return;
+        if (ahcCls && !IsA_Fast(ahc, ahcCls)) return;
+        const auto* maxHp = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xC8);
+        const auto* curHp = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xD0);
+        if (curHp[0] == 0u || maxHp[0] == 0u) return; // dead/destroyed tank
+        uint32_t totalFixed = 0;
+        for (uint8_t cat = 0; cat < 4u; ++cat) {
+            if (maxHp[cat] > 0u && curHp[cat] < maxHp[cat]) {
+                totalFixed += g_fnArmourRepairComponent(ahc, 25000u, cat, instigatorCtrl, repairSrc);
+            }
+        }
+        if (totalFixed > 0u) {
+            const LONG64 n = InterlockedIncrement64(&g_fastRepairTorchHits);
+            if (n <= 12 || (n % 25) == 0) {
+                LogMsg("[FAST-REPAIR] %s instant-repaired tank=0x%p (+%u HP across all subsystems, count=%lld)",
+                    tag, tankActor, static_cast<unsigned>(totalFixed), static_cast<long long>(n));
+            }
+        }
+    };
+
+    auto applyOneTorch = [&](void* w) {
+        if (!w || !IsSafeUObjectLive(w) || !IsA_Fast(w, torchCls)) return;
+        auto* wb = reinterpret_cast<uint8_t*>(w);
+        void* wCls = *reinterpret_cast<void* const*>(wb + 0x10);
+        if (!IsSafeUObjectLive(wCls)) return;
+        const int32_t propSize = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(wCls) + 0x58);
+        if (propSize < 0xC00) return;
+
+        auto it = g_origBlowtorchParams.find(w);
+        if (it == g_origBlowtorchParams.end()) {
+            OrigBlowtorchParams orig{};
+            orig.timeBetweenRepairs = *reinterpret_cast<const float*>(wb + 0xBB0);
+            orig.repairPerSecond    = *reinterpret_cast<const int32_t*>(wb + 0xBB4);
+            it = g_origBlowtorchParams.emplace(w, orig).first;
+            if (enabled) {
+                LogMsg("[FAST-REPAIR] Blowtorch patched (weap=0x%p TimeBetweenRepairs %.2fs->0.08s RepairPerSecond %d->2000)",
+                    w, orig.timeBetweenRepairs, orig.repairPerSecond);
+            }
+        }
+        if (enabled) {
+            *reinterpret_cast<float*>(wb + 0xBB0)   = 0.08f; // 12.5 ticks/sec
+            *reinterpret_cast<int32_t*>(wb + 0xBB4) = 2000;  // 2000 / 0.08 = 25000 <= 65535 uint16
+            if (hasAuthority) {
+                void* tgt = *reinterpret_cast<void* const*>(wb + 0xBF0);
+                const float lastRepT = *reinterpret_cast<const float*>(wb + 0xBF8);
+                if (tgt && IsSafeUObjectLive(tgt) && (worldTime - lastRepT) <= 0.45f) {
+                    void* ctrl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pawn) + 0x258);
+                    repairAllSubsystems(tgt, IsSafeUObjectLive(ctrl) ? ctrl : nullptr, w, "Blowtorch");
+                }
+            }
+        } else {
+            *reinterpret_cast<float*>(wb + 0xBB0)   = it->second.timeBetweenRepairs;
+            *reinterpret_cast<int32_t*>(wb + 0xBB4) = it->second.repairPerSecond;
+        }
+    };
+
+    auto* pb = reinterpret_cast<uint8_t*>(pawn);
+    void* curWeap = *reinterpret_cast<void* const*>(pb + 0x610);
+    if (curWeap) applyOneTorch(curWeap);
+
+    void* pawnCls = *reinterpret_cast<void* const*>(pb + 0x10);
+    const int32_t pawnPropSize = IsSafeUObjectLive(pawnCls)
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pawnCls) + 0x58) : 0;
+    if (pawnPropSize > 0x8D0) {
+        void* const* invData = *reinterpret_cast<void* const* const*>(pb + 0x8C0);
+        const int32_t invNum = *reinterpret_cast<const int32_t*>(pb + 0x8C8);
+        if (IsValidAlignedPtr(invData) && invNum > 0 && invNum <= 32) {
+            for (int32_t i = 0; i < invNum; ++i) {
+                if (invData[i] && invData[i] != curWeap) applyOneTorch(invData[i]);
+            }
+        }
+    }
+}
+
+// Instant Repair Station Repair (AHLLRepairStation: RepairPerSecond +0x380, RepairRadius +0x384, Team +0x2DC)
+void TickFastRepairStations(void* world, void* gs, bool enabled, ULONGLONG nowMs) {
+    (void)gs;
+    if (!world || !IsSafeUObjectLive(world) || !g_fnRepairStationStaticClass) return;
+    if ((nowMs - g_lastRepairTickMs) < 220u) return;
+    g_lastRepairTickMs = nowMs;
+
+    void* stCls   = g_fnRepairStationStaticClass();
+    void* tankCls = g_fnBaseTankStaticClass ? g_fnBaseTankStaticClass() : nullptr;
+    void* ahcCls  = g_fnArmourHealthStaticClass ? g_fnArmourHealthStaticClass() : nullptr;
+    if (!stCls || !IsSafeUObjectLive(stCls)) return;
+
+    const bool needScan = (world != g_lastRepairScanWorld) || ((nowMs - g_lastRepairScanMs) >= 2000u);
+    if (needScan) {
+        g_lastRepairScanWorld = world;
+        g_lastRepairScanMs    = nowMs;
+        g_cachedRepairStations.clear();
+        g_cachedRepairTanks.clear();
+
+        const int32_t numElements = *reinterpret_cast<const int32_t*>(g_gameBase + ResolveRva(kRva_GUObjectArray_NumElements));
+        RawUObjectItem* const* objects = *reinterpret_cast<RawUObjectItem* const* const*>(g_gameBase + ResolveRva(kRva_GUObjectArray_Objects));
+        if (objects && IsValidAlignedPtr(objects) && numElements > 0 && numElements < 4000000) {
+            const int32_t numChunks = std::min<int32_t>((numElements + 0xFFFF) >> 16, 1024);
+            for (int32_t ci = 0; ci < numChunks; ++ci) {
+                RawUObjectItem* chunk = objects[ci];
+                if (!chunk || !IsValidAlignedPtr(chunk)) continue;
+                const int32_t baseIdx = ci << 16;
+                const int32_t endIdx  = std::min<int32_t>(0x10000, numElements - baseIdx);
+                for (int32_t wi = 0; wi < endIdx; ++wi) {
+                    const RawUObjectItem& item = chunk[wi];
+                    if ((item.Flags & 0x30000000L) != 0L) continue;
+                    void* obj = item.Object;
+                    if (!obj || !IsSafeUObjectLive(obj)) continue;
+                    const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(obj) + 0x08);
+                    if ((objFlags & 0x10u) != 0u) continue; // skip CDOs
+                    const bool isSt = IsA_Fast(obj, stCls);
+                    const bool isTk = (!isSt && tankCls && IsA_Fast(obj, tankCls));
+                    if (!isSt && !isTk) continue;
+                    void* const* vtbl = *reinterpret_cast<void* const* const*>(obj);
+                    if (!IsValidAlignedPtr(vtbl)) continue;
+                    auto fnGW = reinterpret_cast<FnPtr1>(vtbl[0x150 / sizeof(void*)]);
+                    if (!fnGW || fnGW(obj) != world) continue;
+                    if (isSt) g_cachedRepairStations.push_back(obj);
+                    else      g_cachedRepairTanks.push_back(obj);
+                }
+            }
+        }
+    }
+
+    for (void* st : g_cachedRepairStations) {
+        if (!IsSafeUObjectLive(st) || !IsA_Fast(st, stCls)) continue;
+        auto* sb = reinterpret_cast<uint8_t*>(st);
+        void* sCls = *reinterpret_cast<void* const*>(sb + 0x10);
+        if (!IsSafeUObjectLive(sCls)) continue;
+        if (*reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sCls) + 0x58) < 0x388) continue;
+
+        auto it = g_origRepairStationRps.find(st);
+        if (it == g_origRepairStationRps.end()) {
+            const int32_t origRps = *reinterpret_cast<const int32_t*>(sb + 0x380);
+            it = g_origRepairStationRps.emplace(st, origRps).first;
+            if (enabled) {
+                LogMsg("[FAST-REPAIR] RepairStation patched (station=0x%p team=%u RepairPerSecond %d->25000 radius=%.0fm)",
+                    st, static_cast<unsigned>(*(sb + 0x2DC)), origRps,
+                    (*reinterpret_cast<const float*>(sb + 0x384)) * 0.01f);
+            }
+        }
+        if (!enabled) {
+            *reinterpret_cast<int32_t*>(sb + 0x380) = it->second;
+            continue;
+        }
+
+        // Boost native RepairPerSecond (fits cleanly inside AHLLRepairStation's uint16 movzx read!)
+        *reinterpret_cast<int32_t*>(sb + 0x380) = 25000;
+
+        // Check native built/active gate (StructureComponent +0x298 -> byte +0x14C == 0)
+        void* structComp = *reinterpret_cast<void* const*>(sb + 0x298);
+        if (structComp && IsSafeUObjectLive(structComp)) {
+            if (*(reinterpret_cast<const uint8_t*>(structComp) + 0x14C) != 0u) continue;
+        }
+
+        if (!g_fnArmourRepairComponent) continue;
+        void* stRoot = *reinterpret_cast<void* const*>(sb + 0x130);
+        if (!stRoot || !IsSafeUObjectLive(stRoot)) continue;
+        const float* stPos = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(stRoot) + 0x1D0);
+        const uint8_t stTeam = *(sb + 0x2DC);
+        const float rawRad   = *reinterpret_cast<const float*>(sb + 0x384);
+        const float radius   = std::clamp(std::isfinite(rawRad) ? rawRad : 5000.0f, 1000.0f, 10000.0f);
+        const float radSq    = radius * radius;
+
+        for (void* tk : g_cachedRepairTanks) {
+            if (!IsSafeUObjectLive(tk) || (tankCls && !IsA_Fast(tk, tankCls))) continue;
+            auto* tb = reinterpret_cast<uint8_t*>(tk);
+            void* tCls = *reinterpret_cast<void* const*>(tb + 0x10);
+            if (!IsSafeUObjectLive(tCls)) continue;
+            if (*reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(tCls) + 0x58) < 0x578) continue;
+            const uint8_t tkTeam = *(tb + 0x570);
+            if (stTeam != 0u && tkTeam != stTeam) continue;
+
+            void* tkRoot = *reinterpret_cast<void* const*>(tb + 0x130);
+            if (!tkRoot || !IsSafeUObjectLive(tkRoot)) continue;
+            const float* tkPos = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(tkRoot) + 0x1D0);
+            const float dx = tkPos[0] - stPos[0];
+            const float dy = tkPos[1] - stPos[1];
+            const float dz = tkPos[2] - stPos[2];
+            if (dx * dx + dy * dy + dz * dz > radSq) continue;
+
+            void* ahc = *reinterpret_cast<void* const*>(tb + 0x520);
+            if (!ahc || !IsSafeUObjectLive(ahc)) continue;
+            if (ahcCls && !IsA_Fast(ahc, ahcCls)) continue;
+            const auto* maxHp = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xC8);
+            const auto* curHp = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xD0);
+            if (curHp[0] == 0u || maxHp[0] == 0u) continue;
+            uint32_t totalFixed = 0;
+            for (uint8_t cat = 0; cat < 4u; ++cat) {
+                if (maxHp[cat] > 0u && curHp[cat] < maxHp[cat]) {
+                    totalFixed += g_fnArmourRepairComponent(ahc, 25000u, cat, nullptr, st);
+                }
+            }
+            if (totalFixed > 0u) {
+                const LONG64 n = InterlockedIncrement64(&g_fastRepairStatHits);
+                if (n <= 12 || (n % 25) == 0) {
+                    LogMsg("[FAST-REPAIR] RepairStation(team=%u) instant-repaired tank=0x%p(team=%u) (+%u HP across all subsystems, count=%lld)",
+                        static_cast<unsigned>(stTeam), tk, static_cast<unsigned>(tkTeam),
+                        static_cast<unsigned>(totalFixed), static_cast<long long>(n));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native 60Hz Tank Battle Blue/Red Sector Zone Capture
+//   Counts living crewed combat tanks (AI + Human, excluding empty HQ props)
+//   anywhere inside an active strongpoint's colored blue/red sector strip
+//   (+-halfDepth along HQ-to-HQ frontAxis x full playable strip width),
+//   writes live SectorPower + CaptureProgress every frame so native tick never
+//   drains it back, and invokes native AShooterGameState::CaptureSector at 1.0!
+// ---------------------------------------------------------------------------
+void*     g_tbCapWorld           = nullptr;
+float     g_tbCapProg[64][3]     = {};
+uint8_t   g_tbCapLastOwner[64]   = {};
+int       g_tbCapLoggedBucket[64][3] = {};
+ULONGLONG g_tbCapLastRepMs       = 0;
+
+void ResetTankBattleCapState(void* world) {
+    g_tbCapWorld = world;
+    std::memset(g_tbCapProg, 0, sizeof(g_tbCapProg));
+    std::memset(g_tbCapLastOwner, 0xFF, sizeof(g_tbCapLastOwner));
+    std::memset(g_tbCapLoggedBucket, 0, sizeof(g_tbCapLoggedBucket));
+    g_tbCapLastRepMs = 0;
+}
+
+void TickTankBattleSectorCapture(void* world, void* thisGS, float deltaSeconds, ULONGLONG nowMs) {
+    if (g_cfgTankBattleMode == 0 || !world || !thisGS || !IsSafeUObjectLive(thisGS)) {
+        if (g_tbCapWorld != nullptr) ResetTankBattleCapState(nullptr);
+        return;
+    }
+    if (world != g_tbCapWorld) {
+        ResetTankBattleCapState(world);
+    }
+
+    auto* gs = reinterpret_cast<uint8_t*>(thisGS);
+    if (*(gs + 0x3A8) == 0) return; // sectors not initialized yet
+    char msName[64] = {};
+    const uint32_t msIdx = *reinterpret_cast<const uint32_t*>(gs + 0x270);
+    if (!ReadFNameIndexSafe(msIdx, msName, sizeof(msName)) || std::strcmp(msName, "InProgress") != 0) {
+        return;
+    }
+
+    uint8_t* sectorsData = *reinterpret_cast<uint8_t**>(gs + 0x368);
+    const int32_t sectorsNum = *reinterpret_cast<const int32_t*>(gs + 0x370);
+    if (!sectorsData || sectorsNum <= 0 || sectorsNum > 64) return;
+
+    const float dt = std::clamp(std::isfinite(deltaSeconds) ? deltaSeconds : 0.016f, 0.001f, 0.12f);
+
+    // 1. Collect all living crewed combat vehicle positions (includes Tanks, Recon & SPGs in Tank Battle Mode!)
+    static float t1Pos[256][3]{}, t2Pos[256][3]{};
+    const int n1 = HLLTank::QueryLiveCombatTankPositions(1, t1Pos, 256, true);
+    const int n2 = HLLTank::QueryLiveCombatTankPositions(2, t2Pos, 256, true);
+
+    // 2. Compute map HQ-to-HQ frontline axis (AxisHQ -> AlliedHQ; fallback minOrder -> maxOrder)
+    const uint8_t axisHQIdx   = *(gs + 0x70C);
+    const uint8_t alliedHQIdx = *(gs + 0x70D);
+    float axX = 0.0f, axY = 0.0f, alX = 0.0f, alY = 0.0f;
+    bool hasAx = false, hasAl = false;
+    uint8_t minOrd = 255, maxOrd = 0;
+    float minOrdX = 0.0f, minOrdY = 0.0f, maxOrdX = 0.0f, maxOrdY = 0.0f;
+    int   minOrdN = 0, maxOrdN = 0;
+
+    for (int32_t i = 0; i < sectorsNum; ++i) {
+        const uint8_t* s = sectorsData + static_cast<size_t>(i) * kFSectorSize;
+        const float wx = *reinterpret_cast<const float*>(s + 0x40);
+        const float wy = *reinterpret_cast<const float*>(s + 0x44);
+        if (!std::isfinite(wx) || !std::isfinite(wy) || (wx == 0.0f && wy == 0.0f)) continue;
+        const uint8_t idx = s[0x00];
+        if (idx == axisHQIdx)   { axX = wx; axY = wy; hasAx = true; }
+        if (idx == alliedHQIdx) { alX = wx; alY = wy; hasAl = true; }
+        const bool isPlayable = ((s[0x80] & 1u) != 0) || ((s[0x0D] & 3u) != 0);
+        if (idx != axisHQIdx && idx != alliedHQIdx) {
+            const uint8_t ord = s[0x82];
+            if (ord < minOrd) { minOrd = ord; minOrdX = wx; minOrdY = wy; minOrdN = 1; }
+            else if (ord == minOrd) { minOrdX += wx; minOrdY += wy; minOrdN++; }
+            if (ord > maxOrd) { maxOrd = ord; maxOrdX = wx; maxOrdY = wy; maxOrdN = 1; }
+            else if (ord == maxOrd) { maxOrdX += wx; maxOrdY += wy; maxOrdN++; }
+            (void)isPlayable;
+        }
+    }
+
+    float fx = 1.0f, fy = 0.0f;
+    if (hasAx && hasAl && std::hypot(alX - axX, alY - axY) > 1000.0f) {
+        const float dl = std::hypot(alX - axX, alY - axY);
+        fx = (alX - axX) / dl;
+        fy = (alY - axY) / dl;
+    } else if (minOrdN > 0 && maxOrdN > 0 && minOrd != maxOrd) {
+        const float dx = (maxOrdX / maxOrdN) - (minOrdX / minOrdN);
+        const float dy = (maxOrdY / maxOrdN) - (minOrdY / minOrdN);
+        const float dl = std::hypot(dx, dy);
+        if (dl > 1000.0f) { fx = dx / dl; fy = dy / dl; }
+    }
+    const float rx = -fy, ry = fx;
+
+    // 3. Per-Row band bounds along frontAxis & crossAxis (using ComputeSectorRowCol so all 3 columns
+    //    in a Warfare/Offensive row group together into the full ~1200m-wide playable blue/red strip!)
+    const uint8_t gmType = *(gs + 0x358);
+    struct BandStats {
+        float sumFront = 0.0f;
+        float minCross = 1e30f;
+        float maxCross = -1e30f;
+        int   cnt      = 0;
+    };
+    BandStats bands[16]{};
+    for (int32_t i = 0; i < sectorsNum; ++i) {
+        const uint8_t* s = sectorsData + static_cast<size_t>(i) * kFSectorSize;
+        const uint8_t idx = s[0x00];
+        const bool hasBoost = (*reinterpret_cast<const int32_t*>(s + 0x60)) > 0;
+        const bool liveSP = ((s[0x80] & 1u) != 0) && (((s[0x0D] & 3u) != 0) || hasBoost);
+        if ((idx == axisHQIdx || idx == alliedHQIdx) && !liveSP) continue;
+        const float wx = *reinterpret_cast<const float*>(s + 0x40);
+        const float wy = *reinterpret_cast<const float*>(s + 0x44);
+        if (!std::isfinite(wx) || !std::isfinite(wy) || (wx == 0.0f && wy == 0.0f)) continue;
+        int row = -1, col = -1;
+        ComputeSectorRowCol(sectorsData, sectorsNum, gmType, i, row, col);
+        if (row < 0 || row >= 16) continue;
+        const float pf = wx * fx + wy * fy;
+        const float pc = wx * rx + wy * ry;
+        auto& b = bands[row];
+        b.sumFront += pf;
+        if (pc < b.minCross) b.minCross = pc;
+        if (pc > b.maxCross) b.maxCross = pc;
+        b.cnt++;
+    }
+
+    float minBandGap = 1e9f;
+    for (int a = 0; a < 16; ++a) {
+        if (bands[a].cnt == 0) continue;
+        const float fa = bands[a].sumFront / static_cast<float>(bands[a].cnt);
+        for (int b = a + 1; b < 16; ++b) {
+            if (bands[b].cnt == 0) continue;
+            const float fb = bands[b].sumFront / static_cast<float>(bands[b].cnt);
+            const float gap = std::fabs(fa - fb);
+            if (gap >= 18000.0f && gap <= 60000.0f && gap < minBandGap) minBandGap = gap;
+        }
+    }
+    const float halfDepthCm = (minBandGap < 80000.0f)
+        ? std::clamp(minBandGap * 0.5f, 15000.0f, 24000.0f) : 20000.0f;
+    const float baseCapSec = (g_cfgCapture >= 1) ? std::max(12.0f, static_cast<float>(g_cfgCapture)) : 45.0f;
+
+    bool anyActiveProg = false;
+    bool flippedNow    = false;
+
+    // 4. Evaluate EVERY active playable sector strip
+    for (int32_t i = 0; i < sectorsNum; ++i) {
+        uint8_t* sec = sectorsData + static_cast<size_t>(i) * kFSectorSize;
+        if ((sec[0x80] & 1u) == 0) continue; // bInPlay only
+        const uint8_t secIdx = sec[0x00];
+        if (secIdx >= 64u) continue;
+        if (sec[0x0C] != 0u) continue; // cap protection active
+
+        const uint8_t owner     = sec[0x01];
+        const bool    canAxis   = (sec[0x0D] & 1u) != 0;
+        const bool    canAllies = (sec[0x0D] & 2u) != 0;
+        const bool    openNeut  = (owner == 0u && !canAxis && !canAllies);
+        if (!canAxis && !canAllies && !openNeut) continue;
+
+        if (g_tbCapLastOwner[secIdx] != owner) {
+            g_tbCapLastOwner[secIdx]       = owner;
+            g_tbCapProg[secIdx][1]         = 0.0f;
+            g_tbCapProg[secIdx][2]         = 0.0f;
+            g_tbCapLoggedBucket[secIdx][1] = 0;
+            g_tbCapLoggedBucket[secIdx][2] = 0;
+        }
+
+        int secRow = -1, secCol = -1;
+        ComputeSectorRowCol(sectorsData, sectorsNum, gmType, i, secRow, secCol);
+        const float wx = *reinterpret_cast<const float*>(sec + 0x40);
+        const float wy = *reinterpret_cast<const float*>(sec + 0x44);
+        const HLLTank::FVector fourGridCenter{ wx, wy, 0.0f };
+        float stripFront = wx * fx + wy * fy;
+        float stripMidC  = wx * rx + wy * ry;
+        float stripHalfW = 56000.0f;
+        if (secRow >= 0 && secRow < 16 && bands[secRow].cnt > 0) {
+            stripFront = bands[secRow].sumFront / static_cast<float>(bands[secRow].cnt);
+            stripMidC  = (bands[secRow].minCross + bands[secRow].maxCross) * 0.5f;
+            stripHalfW = std::clamp(((bands[secRow].maxCross - bands[secRow].minCross) * 0.5f) + halfDepthCm,
+                                    halfDepthCm, 68000.0f);
+        }
+        const HLLTank::FVector stripCenter{
+            stripFront * fx + stripMidC * rx,
+            stripFront * fy + stripMidC * ry,
+            0.0f
+        };
+
+        // 4-grid strongpoint block (2x2 grid squares = 400m x 400m): 3x capture weight (native HLL strongpoint rule!)
+        // Outer 2-col/2-row sector strip (outside 4-grid): 1x base capture weight (still pulls cap, less than 4-grid!)
+        int fg1 = 0, fg2 = 0, str1 = 0, str2 = 0;
+        int w1  = 0, w2  = 0;
+        for (int k = 0; k < n1; ++k) {
+            const int wt = HLLTank::ComputeTankBattleCaptureWeight(
+                { t1Pos[k][0], t1Pos[k][1], t1Pos[k][2] }, fourGridCenter, stripCenter, fx, fy, halfDepthCm, stripHalfW);
+            if (wt >= HLLTank::kTankBattleFourGridWeight) ++fg1;
+            else if (wt > 0) ++str1;
+            w1 += wt;
+        }
+        for (int k = 0; k < n2; ++k) {
+            const int wt = HLLTank::ComputeTankBattleCaptureWeight(
+                { t2Pos[k][0], t2Pos[k][1], t2Pos[k][2] }, fourGridCenter, stripCenter, fx, fy, halfDepthCm, stripHalfW);
+            if (wt >= HLLTank::kTankBattleFourGridWeight) ++fg2;
+            else if (wt > 0) ++str2;
+            w2 += wt;
+        }
+
+        // Feed exact weighted power (4-grid 3x + outer strip 1x) into FSectorData so native HUD chevrons illuminate!
+        *reinterpret_cast<float*>(sec + 0x04) = static_cast<float>(w1);
+        *reinterpret_cast<float*>(sec + 0x08) = static_cast<float>(w2);
+
+        for (uint8_t team = 1; team <= 2; ++team) {
+            const bool legal = (team == 1 ? canAxis : canAllies) || openNeut;
+            const size_t progOff = (team == 1) ? 0x68 : 0x6C;
+            if (!legal || owner == team) {
+                g_tbCapProg[secIdx][team] = 0.0f;
+                continue;
+            }
+            const int myW  = (team == 1) ? w1 : w2;
+            const int opW  = (team == 1) ? w2 : w1;
+            const int netW = myW - opW;
+            float prog = g_tbCapProg[secIdx][team];
+            if (netW > 0) {
+                const float mult = std::clamp(0.85f + 0.15f * static_cast<float>(netW), 1.0f, 2.4f);
+                prog = std::min(1.0f, prog + (dt / baseCapSec) * mult);
+            } else if (netW < 0) {
+                const float drain = std::clamp(0.85f + 0.15f * static_cast<float>(-netW), 1.0f, 2.2f);
+                prog = std::max(0.0f, prog - (dt / baseCapSec) * drain);
+            }
+            g_tbCapProg[secIdx][team] = prog;
+            *reinterpret_cast<float*>(sec + progOff) = prog;
+
+            if (prog > 0.01f) anyActiveProg = true;
+            const int bucket = static_cast<int>(prog * 4.0f);
+            if (bucket >= 1 && bucket <= 3 && bucket > g_tbCapLoggedBucket[secIdx][team]) {
+                g_tbCapLoggedBucket[secIdx][team] = bucket;
+                char secName[96] = {};
+                ReadSectorNameSafe(sec, secName, sizeof(secName));
+                LogMsg("[TANK-BATTLE-CAP] sector=%u(%s) team=%u fourGrid=(%d,%d) outerStrip=(%d,%d) power=(%d,%d) strip=(+-%.0fm x +-%.0fm) prog=%.2f",
+                    static_cast<unsigned>(secIdx), secName, static_cast<unsigned>(team),
+                    fg1, fg2, str1, str2, w1, w2, halfDepthCm * 0.01f, stripHalfW * 0.01f, prog);
+            }
+
+            if (prog >= 1.0f && g_fnGSCaptureSector) {
+                char secName[96] = {};
+                ReadSectorNameSafe(sec, secName, sizeof(secName));
+                g_tbCapProg[secIdx][1]         = 0.0f;
+                g_tbCapProg[secIdx][2]         = 0.0f;
+                g_tbCapLoggedBucket[secIdx][1] = 0;
+                g_tbCapLoggedBucket[secIdx][2] = 0;
+                *reinterpret_cast<float*>(sec + 0x68) = 0.0f;
+                *reinterpret_cast<float*>(sec + 0x6C) = 0.0f;
+                g_fnGSCaptureSector(thisGS, sec, team, 1);
+                g_tbCapLastOwner[secIdx] = sec[0x01];
+                if (g_fnGSOnRepSectors) g_fnGSOnRepSectors(thisGS);
+                g_tbCapLastRepMs = nowMs;
+                flippedNow = true;
+                LogMsg("[TANK-BATTLE-FLIP] sector=%u(%s) flipped %u -> %u fourGrid=(%d,%d) outerStrip=(%d,%d) power=(%d,%d) baseCap=%.0fs",
+                    static_cast<unsigned>(secIdx), secName,
+                    static_cast<unsigned>(owner), static_cast<unsigned>(team),
+                    fg1, fg2, str1, str2, w1, w2, baseCapSec);
+                break;
+            }
+        }
+    }
+
+    if (anyActiveProg && !flippedNow && g_fnGSOnRepSectors && (nowMs - g_tbCapLastRepMs) >= 500u) {
+        g_tbCapLastRepMs = nowMs;
+        g_fnGSOnRepSectors(thisGS);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-Only Live Fast-Repair Verification (strictly inactive unless autotest_fast_repair.txt exists)
+//   Damages a friendly empty HQ tank beside a built RepairStation across all 4 subsystems
+//   (Hull/Engine/Tracks/Turret -> 30%) and verifies production TickFastRepairStations restores
+//   100% HP across all 4 subsystems within <500ms!
+// ---------------------------------------------------------------------------
+struct FastRepairVerifyState {
+    bool      pending   = false;
+    void*     tank      = nullptr;
+    uint8_t   team      = 0;
+    uint16_t  before[4] = {};
+    uint16_t  maxHp[4]  = {};
+    ULONGLONG startMs   = 0;
+};
+FastRepairVerifyState g_fastRepairVerify{};
+ULONGLONG             g_lastFastRepairPollMs = 0;
+
+void PollAutoTestFastRepair(void* world, void* thisGS, ULONGLONG nowMs) {
+    (void)thisGS;
+    if (!world || !IsSafeUObjectLive(world) || g_autotestFastRepairPath[0] == L'\0') return;
+    void* ahcCls  = g_fnArmourHealthStaticClass ? g_fnArmourHealthStaticClass() : nullptr;
+    void* tankCls = g_fnBaseTankStaticClass ? g_fnBaseTankStaticClass() : nullptr;
+    void* stCls   = g_fnRepairStationStaticClass ? g_fnRepairStationStaticClass() : nullptr;
+
+    if (g_fastRepairVerify.pending) {
+        const ULONGLONG elapsed = nowMs - g_fastRepairVerify.startMs;
+        if (!g_fastRepairVerify.tank || !IsSafeUObjectLive(g_fastRepairVerify.tank)) {
+            LogMsg("[FAST-REPAIR-VERIFY] FAIL: target tank became invalid after %llums",
+                static_cast<unsigned long long>(elapsed));
+            g_fastRepairVerify = FastRepairVerifyState{};
+            return;
+        }
+        auto* tb = reinterpret_cast<uint8_t*>(g_fastRepairVerify.tank);
+        void* ahc = *reinterpret_cast<void* const*>(tb + 0x520);
+        if (ahc && IsSafeUObjectLive(ahc)) {
+            const auto* mx  = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xC8);
+            const auto* cur = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xD0);
+            bool allFull = true;
+            for (int c = 0; c < 4; ++c) {
+                if (mx[c] > 0u && cur[c] < mx[c]) { allFull = false; break; }
+            }
+            if (allFull) {
+                LogMsg("[FAST-REPAIR-VERIFY] RepairStation PASS: tank=0x%p team=%u before=(%u/%u,%u/%u,%u/%u,%u/%u) after=(%u/%u,%u/%u,%u/%u,%u/%u) elapsed=%llums",
+                    g_fastRepairVerify.tank, static_cast<unsigned>(g_fastRepairVerify.team),
+                    g_fastRepairVerify.before[0], g_fastRepairVerify.maxHp[0],
+                    g_fastRepairVerify.before[1], g_fastRepairVerify.maxHp[1],
+                    g_fastRepairVerify.before[2], g_fastRepairVerify.maxHp[2],
+                    g_fastRepairVerify.before[3], g_fastRepairVerify.maxHp[3],
+                    cur[0], mx[0], cur[1], mx[1], cur[2], mx[2], cur[3], mx[3],
+                    static_cast<unsigned long long>(elapsed));
+                g_fastRepairVerify = FastRepairVerifyState{};
+                return;
+            }
+            if (elapsed >= 3000u) {
+                LogMsg("[FAST-REPAIR-VERIFY] RepairStation TIMEOUT: tank=0x%p after=(%u/%u,%u/%u,%u/%u,%u/%u) elapsed=%llums",
+                    g_fastRepairVerify.tank, cur[0], mx[0], cur[1], mx[1], cur[2], mx[2], cur[3], mx[3],
+                    static_cast<unsigned long long>(elapsed));
+                g_fastRepairVerify = FastRepairVerifyState{};
+            }
+        }
+        return;
+    }
+
+    if ((nowMs - g_lastFastRepairPollMs) < 500u) return;
+    g_lastFastRepairPollMs = nowMs;
+    if (GetFileAttributesW(g_autotestFastRepairPath) == INVALID_FILE_ATTRIBUTES) return;
+    if (g_cachedRepairStations.empty() || g_cachedRepairTanks.empty() || !stCls || !tankCls) return;
+    DeleteFileW(g_autotestFastRepairPath);
+
+    // Find a built RepairStation + an empty same-team tank (or any same-team tank)
+    void* chosenSt = nullptr;
+    void* chosenTk = nullptr;
+    uint8_t chosenTeam = 0;
+    float stPos3[3]{};
+
+    for (void* st : g_cachedRepairStations) {
+        if (!IsSafeUObjectLive(st) || !IsA_Fast(st, stCls)) continue;
+        auto* sb = reinterpret_cast<uint8_t*>(st);
+        void* sc = *reinterpret_cast<void* const*>(sb + 0x298);
+        if (sc && IsSafeUObjectLive(sc) && *(reinterpret_cast<const uint8_t*>(sc) + 0x14C) != 0u) continue;
+        void* stRoot = *reinterpret_cast<void* const*>(sb + 0x130);
+        if (!stRoot || !IsSafeUObjectLive(stRoot)) continue;
+        const uint8_t stTeam = *(sb + 0x2DC);
+        const float* sp = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(stRoot) + 0x1D0);
+
+        // Prefer an uncrewed HQ tank so active fighting AI tanks are undisturbed
+        void* fallbackTk = nullptr;
+        for (void* tk : g_cachedRepairTanks) {
+            if (!IsSafeUObjectLive(tk) || !IsA_Fast(tk, tankCls)) continue;
+            auto* tb = reinterpret_cast<uint8_t*>(tk);
+            if (stTeam != 0u && *(tb + 0x570) != stTeam) continue;
+            void* ahc = *reinterpret_cast<void* const*>(tb + 0x520);
+            if (!ahc || !IsSafeUObjectLive(ahc) || (ahcCls && !IsA_Fast(ahc, ahcCls))) continue;
+            const auto* mx = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xC8);
+            const auto* curCheck = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xD0);
+            if (mx[0] == 0u || curCheck[0] == 0u) continue;
+            if (!HLLTank::HasLivingTankCrew(tk)) {
+                chosenSt = st; chosenTk = tk; chosenTeam = *(tb + 0x570);
+                stPos3[0] = sp[0]; stPos3[1] = sp[1]; stPos3[2] = sp[2];
+                break;
+            }
+            if (!fallbackTk) fallbackTk = tk;
+        }
+        if (!chosenTk && fallbackTk) {
+            chosenSt = st; chosenTk = fallbackTk; chosenTeam = *(reinterpret_cast<uint8_t*>(fallbackTk) + 0x570);
+            stPos3[0] = sp[0]; stPos3[1] = sp[1]; stPos3[2] = sp[2];
+        }
+        if (chosenTk) break;
+    }
+
+    if (!chosenSt || !chosenTk) {
+        LogMsg("[FAST-REPAIR-VERIFY] SKIP: no matching RepairStation+Tank found (stations=%zu tanks=%zu)",
+            g_cachedRepairStations.size(), g_cachedRepairTanks.size());
+        return;
+    }
+
+    // Place chosen tank 5m beside RepairStation if outside repair radius
+    auto* tb = reinterpret_cast<uint8_t*>(chosenTk);
+    void* tkRoot = *reinterpret_cast<void* const*>(tb + 0x130);
+    if (tkRoot && IsSafeUObjectLive(tkRoot)) {
+        const float* tp = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(tkRoot) + 0x1D0);
+        const float d = std::hypot(tp[0] - stPos3[0], tp[1] - stPos3[1]);
+        if (d > 1100.0f) {
+            HLLTank::TeleportActorSimple(chosenTk, stPos3[0] + 500.0f, stPos3[1], stPos3[2] + 90.0f);
+        }
+    }
+
+    // Damage all 4 subsystems (Hull, Engine, Tracks, Turret: MaxHealth +0xC8, CurHealth +0xD0) to 30%
+    void* ahc = *reinterpret_cast<void* const*>(tb + 0x520);
+    const auto* mx = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ahc) + 0xC8);
+    auto* cur = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(ahc) + 0xD0);
+    g_fastRepairVerify = FastRepairVerifyState{};
+    g_fastRepairVerify.pending = true;
+    g_fastRepairVerify.tank    = chosenTk;
+    g_fastRepairVerify.team    = chosenTeam;
+    g_fastRepairVerify.startMs = nowMs;
+    for (int c = 0; c < 4; ++c) {
+        g_fastRepairVerify.maxHp[c] = mx[c];
+        if (mx[c] > 0u) {
+            const uint16_t dmgHp = std::max<uint16_t>(1u, static_cast<uint16_t>((mx[c] * 30u) / 100u));
+            cur[c] = dmgHp;
+        }
+        g_fastRepairVerify.before[c] = cur[c];
+    }
+    LogMsg("[FAST-REPAIR-VERIFY] Armed on tank=0x%p team=%u damaged to (%u/%u,%u/%u,%u/%u,%u/%u) beside station=0x%p",
+        chosenTk, static_cast<unsigned>(chosenTeam),
+        cur[0], mx[0], cur[1], mx[1], cur[2], mx[2], cur[3], mx[3], chosenSt);
+}
+
+// ---------------------------------------------------------------------------
+// VTable Hook (Req 2): AShooterPlayerController::ServerSetTeam_Implementation
+//   Slot 0x033B6C50 -> 0x00C0FF60. When FreeTeamSwitch=1 on ListenServer, clears
+//   GS auto-balance/cooldown/max-player caps and invokes AShooterPlayerState::SetTeam
+//   (0x00B6CD30) with bForce=1 so instant side switching works across all modes.
+// ---------------------------------------------------------------------------
+void Hook_SPC_ServerSetTeam(void* thisPC, uint8_t newTeam) {
+    if (!thisPC || !IsSafeUObjectLive(thisPC) || g_matchLeavingFreeze ||
+        !g_fnGetNetMode || g_fnGetNetMode(thisPC) != 2 || g_cfgFreeTeamSwitch == 0 ||
+        (newTeam != 1u && newTeam != 2u)) {
+        if (g_fnOrigSPCServerSetTeam) g_fnOrigSPCServerSetTeam(thisPC, newTeam);
+        return;
+    }
+
+    auto* pcBytes = reinterpret_cast<uint8_t*>(thisPC);
+    void* ps = *reinterpret_cast<void* const*>(pcBytes + 0x228);
+    void* psCls = g_fnPSStaticClass ? g_fnPSStaticClass() : nullptr;
+    if (!ps || !IsSafeUObjectLive(ps) || (psCls && !IsA_Fast(ps, psCls)) || !g_fnPSSetTeam) {
+        if (g_fnOrigSPCServerSetTeam) g_fnOrigSPCServerSetTeam(thisPC, newTeam);
+        return;
+    }
+
+    // Clear player switch cooldown and GameState balance gates immediately
+    *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(ps) + 0x4A8) = 0.0f;
+    void** pcVtbl = *reinterpret_cast<void***>(thisPC);
+    auto fnGetWorld = IsValidAlignedPtr(pcVtbl) ? reinterpret_cast<FnPtr1>(pcVtbl[0x150 / sizeof(void*)]) : nullptr;
+    void* world = fnGetWorld ? fnGetWorld(thisPC) : nullptr;
+    void* gs = IsSafeUObjectLive(world)
+        ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x130) : nullptr;
+    if (IsSafeUObjectLive(gs) && (!g_fnGSStaticClass || IsA_Fast(gs, g_fnGSStaticClass()))) {
+        ApplyTeamSwitchSandbox(gs, true);
+    }
+
+    g_fnPSSetTeam(ps, newTeam, 1u); // bForce=1 bypasses CanSwitchTeam & Practice mode gate
+    const LONG64 n = InterlockedIncrement64(&g_freeTeamSwitchCalls);
+    LogMsg("FreeTeamSwitch: forced instant switch to team=%u (pc=0x%p ps=0x%p calls=%lld)",
+        static_cast<unsigned>(newTeam), thisPC, ps, static_cast<long long>(n));
+}
+
+inline bool IsSandboxNetModeActive(void* actor) {
+    if (!actor || !g_fnGetNetMode) return false;
+    const int32_t nm = g_fnGetNetMode(actor);
+    return (nm == 2) || (nm == 3 && g_clientHostSyncValid);
+}
+
+void Hook_DispenserBase_BeginPlay(void* thisItem) {
+    const bool isListen = IsSandboxNetModeActive(thisItem);
+    const bool enabled  = (g_cfgInstantFreeBuild != 0);
+    if (isListen) {
+        ApplyDispenserBuildPolicy(thisItem, enabled, false);
+        void* cls = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(thisItem) + 0x10);
+        void* cdo = GetClassCDO(cls);
+        if (cdo && cdo != thisItem) ApplyDispenserBuildPolicy(cdo, enabled, false);
+    }
+    g_fnOrigActorBeginPlay(thisItem);
+    if (isListen) {
+        ApplyDispenserBuildPolicy(thisItem, enabled, false);
+    }
 }
 
 void Hook_DispenserStructure_BeginPlay(void* thisItem) {
-    const bool isListen = (thisItem && g_fnGetNetMode(thisItem) == 2);
+    const bool isListen = IsSandboxNetModeActive(thisItem);
+    const bool enabled  = (g_cfgInstantFreeBuild != 0);
     if (isListen) {
-        ZeroStructureDispenserItem(thisItem);
+        ApplyDispenserBuildPolicy(thisItem, enabled, true);
         void* cls = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(thisItem) + 0x10);
         void* cdo = GetClassCDO(cls);
-        if (cdo) ZeroStructureDispenserItem(cdo);
+        if (cdo && cdo != thisItem) ApplyDispenserBuildPolicy(cdo, enabled, true);
     }
 
     g_fnOrigActorBeginPlay(thisItem);
 
     if (isListen) {
-        ZeroStructureDispenserItem(thisItem);
-        const LONG64 n = InterlockedIncrement64(&g_freeStructCalls);
-        if (n <= 10 || (n % 25) == 0) {
-            LogMsg("DispenserItem_StructureBase::BeginPlay zero-supply applied (count=%lld, item=0x%p)",
-                static_cast<long long>(n), thisItem);
+        ApplyDispenserBuildPolicy(thisItem, enabled, true);
+        if (enabled) {
+            const LONG64 n = InterlockedIncrement64(&g_freeStructCalls);
+            if (n <= 10 || (n % 25) == 0) {
+                LogMsg("DispenserItem_StructureBase::BeginPlay free-build applied (count=%lld, item=0x%p)",
+                    static_cast<long long>(n), thisItem);
+            }
         }
+    }
+}
+
+enum class Disp638Kind : uint8_t { DynSpawn, StructBase, Node, Sub6, SupplyOnly };
+
+void HandleDispenserSlot638(void* thisItem, const void* placementInfo, uint64_t errName,
+                            FnDispenserApplyPlacement origFn, Disp638Kind kind) {
+    const bool active = (thisItem && IsSafeUObjectLive(thisItem) && !g_matchLeavingFreeze &&
+                         IsSandboxNetModeActive(thisItem) &&
+                         g_cfgInstantFreeBuild != 0);
+    if (active) {
+        ApplyDispenserBuildPolicy(thisItem, true, true);
+    }
+    if (origFn) origFn(thisItem, placementInfo, errName);
+    if (!active) return;
+
+    auto* p = reinterpret_cast<uint8_t*>(thisItem);
+    void* cls = *reinterpret_cast<void* const*>(p + 0x10);
+    const int32_t propSize = IsSafeUObjectLive(cls)
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58) : 0;
+
+    if (propSize >= 0x530) {
+        *(p + 0x52C) |= 1u; // bHasEnoughSupplies = true
+    }
+    if (kind != Disp638Kind::SupplyOnly && propSize >= 0x558) {
+        // CRITICAL: +0x554 bit 1 (0x02) is INVERSE (0=OK, 1=BLOCKED); bits 0 & 2 (0x05) must be 1!
+        *(p + 0x554) = static_cast<uint8_t>((*(p + 0x554) & ~2u) | 5u);
+    }
+    if (kind == Disp638Kind::DynSpawn && propSize >= 0x580) {
+        *(p + 0x578) |= 3u;
+        *reinterpret_cast<float*>(p + 0x57C) = 0.0f; // RemainingPlacementCooldown = 0
+    } else if (kind == Disp638Kind::Node && propSize >= 0x59C) {
+        *reinterpret_cast<float*>(p + 0x558) = 0.0f; // MinDistanceBetweenNodes = 0
+        *(p + 0x578) = 0u;                           // SectorNodeLimit = 0 (unlimited)
+        *(p + 0x598) = 1u;                           // bCanPlaceNodeInSector = true
+        *(p + 0x599) = 1u;                           // bUnderTeamNodeLimit = true
+    } else if (kind == Disp638Kind::Sub6 && propSize >= 0x58C) {
+        *(p + 0x588) &= static_cast<uint8_t>(~2u);
+    }
+
+    RefreshDispenserGhostMid(thisItem, false, false);
+    InterlockedIncrement64(&g_freeBuildSlot638Count);
+}
+
+void Hook_Disp638_DynSpawn(void* thisItem, const void* info, uint64_t errName) {
+    HandleDispenserSlot638(thisItem, info, errName, g_fnOrigDisp638DynSpawn, Disp638Kind::DynSpawn);
+}
+void Hook_Disp638_StructBase(void* thisItem, const void* info, uint64_t errName) {
+    HandleDispenserSlot638(thisItem, info, errName, g_fnOrigDisp638StructBase, Disp638Kind::StructBase);
+}
+void Hook_Disp638_Node(void* thisItem, const void* info, uint64_t errName) {
+    HandleDispenserSlot638(thisItem, info, errName, g_fnOrigDisp638Node, Disp638Kind::Node);
+}
+void Hook_Disp638_Sub6(void* thisItem, const void* info, uint64_t errName) {
+    HandleDispenserSlot638(thisItem, info, errName, g_fnOrigDisp638Sub6, Disp638Kind::Sub6);
+}
+void Hook_Disp638_SupplyOnly(void* thisItem, const void* info, uint64_t errName) {
+    HandleDispenserSlot638(thisItem, info, errName, g_fnOrigDisp638SupplyOnly, Disp638Kind::SupplyOnly);
+}
+
+// ---------------------------------------------------------------------------
+// VTable Hooks (Req 5): AHLLDispenserItem_TimedSatchel Slots +0x630 & +0x638
+//   Allows placing satchels on ANY solid surface (walls, ceilings, ground,
+//   buildings, vehicles, props, trees) while preserving native vehicle attach
+//   and rejecting empty sky misses.
+// ---------------------------------------------------------------------------
+void Hook_TimedSatchel_Slot630(void* thisItem, void* ownerPawn, float rotDelta, uint64_t errName) {
+    if (!g_fnOrigTimedSatchelSlot630) return;
+    if (!thisItem || !IsSafeUObjectLive(thisItem) || g_matchLeavingFreeze ||
+        !IsSandboxNetModeActive(thisItem) || g_cfgFreeSatchelPlace == 0) {
+        g_fnOrigTimedSatchelSlot630(thisItem, ownerPawn, rotDelta, errName);
+        return;
+    }
+
+    auto* p = reinterpret_cast<uint8_t*>(thisItem);
+    void* cls = *reinterpret_cast<void* const*>(p + 0x10);
+    const int32_t propSize = IsSafeUObjectLive(cls)
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58) : 0;
+    if (propSize < 0x360) {
+        g_fnOrigTimedSatchelSlot630(thisItem, ownerPawn, rotDelta, errName);
+        return;
+    }
+
+    const uint8_t  origAttachMode  = *(p + 0x300);
+    const float    origMinNormal   = *reinterpret_cast<const float*>(p + 0x314);
+    const uint8_t  origTraceChan   = *(p + 0x319);
+    uint8_t        origResp[32];
+    std::memcpy(origResp, p + 0x31A, sizeof(origResp));
+    const int32_t  origAllowNum    = *reinterpret_cast<const int32_t*>(p + 0x348);
+    const int32_t  origDisallowNum = *reinterpret_cast<const int32_t*>(p + 0x358);
+
+    *(p + 0x300) = 1u;                             // Attach mode (bypasses team filter)
+    *reinterpret_cast<float*>(p + 0x314) = 0.0f;   // Zero slope constraint
+    *(p + 0x319) = 3u;                             // ECC_Visibility
+    std::memset(p + 0x31A, 2, sizeof(origResp));   // ECR_Block on all 32 collision channels
+    *reinterpret_cast<int32_t*>(p + 0x348) = 0;    // AllowedActorClasses.Num = 0 (allow all)
+    *reinterpret_cast<int32_t*>(p + 0x358) = 0;    // DisallowedActorClasses.Num = 0 (disallow none)
+
+    g_fnOrigTimedSatchelSlot630(thisItem, ownerPawn, rotDelta, 0ULL);
+
+    *(p + 0x300) = origAttachMode;
+    *reinterpret_cast<float*>(p + 0x314) = origMinNormal;
+    *(p + 0x319) = origTraceChan;
+    std::memcpy(p + 0x31A, origResp, sizeof(origResp));
+    *reinterpret_cast<int32_t*>(p + 0x348) = origAllowNum;
+    *reinterpret_cast<int32_t*>(p + 0x358) = origDisallowNum;
+}
+
+void Hook_TimedSatchel_Slot638(void* thisItem, const void* placementInfo, uint64_t errName) {
+    if (!g_fnOrigTimedSatchelSlot638) return;
+    if (!thisItem || !IsSafeUObjectLive(thisItem) || g_matchLeavingFreeze ||
+        !IsSandboxNetModeActive(thisItem) || g_cfgFreeSatchelPlace == 0 ||
+        !placementInfo || !IsValidAlignedPtr(placementInfo)) {
+        g_fnOrigTimedSatchelSlot638(thisItem, placementInfo, errName);
+        return;
+    }
+
+    const auto* infoBytes = reinterpret_cast<const uint8_t*>(placementInfo);
+    const uint8_t pType   = *infoBytes;
+    void* attachComp      = *reinterpret_cast<void* const*>(infoBytes + 0x20);
+    const uint8_t effType = (pType == 1u && attachComp == nullptr) ? 0u : pType;
+    const bool hasValidHit = (pType == 1u && attachComp != nullptr) ||
+                             (pType == 2u) ||
+                             (pType == 0u && errName == 0ULL);
+    if (!HLLAI::ShouldAllowUnrestrictedSatchelSurface(true, effType, hasValidHit)) {
+        g_fnOrigTimedSatchelSlot638(thisItem, placementInfo, errName);
+        return;
+    }
+
+    g_fnOrigTimedSatchelSlot638(thisItem, placementInfo, 0ULL);
+
+    auto* p = reinterpret_cast<uint8_t*>(thisItem);
+    void* cls = *reinterpret_cast<void* const*>(p + 0x10);
+    const int32_t propSize = IsSafeUObjectLive(cls)
+        ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58) : 0;
+    if (propSize >= 0x508) {
+        *(p + 0x4F4) |= 0x03u;                          // bValidLocation | bCanAttach
+        *reinterpret_cast<uint64_t*>(p + 0x4EC) = 0ULL; // Clear placement error FName
+        *reinterpret_cast<uint64_t*>(p + 0x4F8) = 0ULL; // Clear secondary error FName
+        *(p + 0x501) = 0u;                              // Clear overlap/obstruction block
+    }
+    RefreshDispenserGhostMid(thisItem, true, pType == 1u);
+    const LONG64 n = InterlockedIncrement64(&g_freeSatchelPlaceCount);
+    if (n == 1 || (n % 200) == 0) {
+        LogMsg("FreeSatchelPlace: accepted solid surface (type=%u attach=0x%p count=%lld)",
+            static_cast<unsigned>(pType), attachComp, static_cast<long long>(n));
     }
 }
 
@@ -9795,20 +14216,44 @@ bool IsHumanShooterMoveComp(void* thisMove) {
     return true;
 }
 
+bool IsZombieBotMoveComp(void* thisMove) {
+    const uint8_t zTeam = HLLAI::GetConfig().zombieTeam;
+    if ((zTeam != 1u && zTeam != 2u) || !thisMove || !g_fnBotStaticClass || !g_fnPSStaticClass) return false;
+    void* shooterChar = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(thisMove) + 0x658);
+    if (!shooterChar || reinterpret_cast<uintptr_t>(shooterChar) < 0x10000ULL) return false;
+    if (g_fnGetNetMode && g_fnGetNetMode(shooterChar) != 2) return false; // ListenServer only
+    void* botCls = g_fnBotStaticClass();
+    if (!botCls || !IsA_Fast(shooterChar, botCls)) return false;
+    void* ps = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shooterChar) + 0x240);
+    if (!ps || !IsSafeUObjectLive(ps) || !IsA_Fast(ps, g_fnPSStaticClass())) return false;
+    const uint8_t team = *(reinterpret_cast<const uint8_t*>(ps) + 0x4B4);
+    return team == zTeam;
+}
+
 float Hook_USCM_GetMaxSpeed(void* thisMove) {
     const float baseSpd = g_fnOrigUSCMGetMaxSpeed ? g_fnOrigUSCMGetMaxSpeed(thisMove) : 0.0f;
-    const float scale = HLLAI::GetConfig().playerSpeedScale;
-    if (baseSpd > 1.0f && std::fabs(scale - 1.0f) > 0.005f && IsHumanShooterMoveComp(thisMove)) {
-        return baseSpd * scale;
+    if (baseSpd > 1.0f) {
+        const auto& cfg = HLLAI::GetConfig();
+        if (std::fabs(cfg.playerSpeedScale - 1.0f) > 0.005f && IsHumanShooterMoveComp(thisMove)) {
+            return baseSpd * cfg.playerSpeedScale;
+        }
+        if (std::fabs(cfg.zombieSpeedScale - 1.0f) > 0.005f && IsZombieBotMoveComp(thisMove)) {
+            return baseSpd * std::clamp(cfg.zombieSpeedScale, 0.80f, 2.00f);
+        }
     }
     return baseSpd;
 }
 
 float Hook_USCM_GetMaxAccel(void* thisMove) {
     const float baseAcc = g_fnOrigUSCMGetMaxAccel ? g_fnOrigUSCMGetMaxAccel(thisMove) : 0.0f;
-    const float scale = HLLAI::GetConfig().playerSpeedScale;
-    if (baseAcc > 1.0f && scale > 1.005f && IsHumanShooterMoveComp(thisMove)) {
-        return baseAcc * scale;
+    if (baseAcc > 1.0f) {
+        const auto& cfg = HLLAI::GetConfig();
+        if (cfg.playerSpeedScale > 1.005f && IsHumanShooterMoveComp(thisMove)) {
+            return baseAcc * cfg.playerSpeedScale;
+        }
+        if (cfg.zombieSpeedScale > 1.005f && IsZombieBotMoveComp(thisMove)) {
+            return baseAcc * std::clamp(cfg.zombieSpeedScale, 0.80f, 2.00f);
+        }
     }
     return baseAcc;
 }
@@ -9896,26 +14341,27 @@ void* Hook_BallisticWeapon_GetAdjustedAim(void* thisWeapon, void* outAimDir) {
 //   on single-player ListenServer so ANY role can enter and operate ANY seat.
 // ---------------------------------------------------------------------------
 void* HandleSeatCanEnter(void* thisSeat, void* outReasonName, void* charPawn, FnSeatCanEnter origFn, uintptr_t callerRetAddr) {
-    if (!g_matchLeavingFreeze && thisSeat && g_soloSingleHumanActive && g_fnGetNetMode && g_fnGetNetMode(thisSeat) == 2) {
+    const int32_t seatNm = (thisSeat && g_fnGetNetMode) ? g_fnGetNetMode(thisSeat) : 0;
+    const bool allowSeat = !g_matchLeavingFreeze && thisSeat &&
+                           ((seatNm == 2 && g_soloSingleHumanActive) || (seatNm == 3 && g_clientHostSyncValid));
+    if (allowSeat) {
         if (g_cfgFreeRoles != 0) {
             *(reinterpret_cast<uint8_t*>(thisSeat) + 0x7A1) = 0;    // Clear officer-only gate
             *(reinterpret_cast<uint8_t*>(thisSeat) + 0x7E1) |= 0x20; // Allow seat entry during match warmup
         }
-        // When the human player checks or enters a seat occupied by an AI crew bot:
-        // - During actual entry/switch (EnterSeat / Server_TrySwitchSeat / Server_TryEnterSeatActor):
-        //   evict the AI bot immediately via ClearSeatOccupant so F / F1 / F2 / F3 succeed on first press!
-        // - During hover prompts or seat searches: temporarily mask CurrentOccupant so looking at a tank
-        //   shows the Enter prompt without prematurely kicking the AI crew out.
+        // When a human player checks or enters a seat occupied by an AI crew bot:
+        // - On ListenServer (seatNm == 2) during actual entry/switch: evict the AI bot via ClearSeatOccupant!
+        // - On hover prompts (both ListenServer & NM_Client): temporarily mask CurrentOccupant so the Enter prompt appears.
         void* botClass = g_fnBotStaticClass ? g_fnBotStaticClass() : nullptr;
         if (charPawn && botClass && !IsA_Fast(charPawn, botClass)) {
             auto** occSlot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(thisSeat) + 0x7B8);
             void* occ = *occSlot;
             if (occ && occ != charPawn && IsA_Fast(occ, botClass)) {
                 const uintptr_t retRva = (callerRetAddr > g_gameBase) ? (callerRetAddr - g_gameBase) : 0;
-                const bool isActualEnter =
-                    (retRva == kRva_Ret_EnterSeat_CanEnter) ||
-                    (retRva == kRva_Ret_SwitchSeat_CanEnter) ||
-                    (retRva == kRva_Ret_EnterSeatActor_CanEnter);
+                const bool isActualEnter = (seatNm == 2) && (
+                    (retRva == ResolveRva(kRva_Ret_EnterSeat_CanEnter)) ||
+                    (retRva == ResolveRva(kRva_Ret_SwitchSeat_CanEnter)) ||
+                    (retRva == ResolveRva(kRva_Ret_EnterSeatActor_CanEnter)));
                 if (isActualEnter && g_fnClearSeat) {
                     g_fnClearSeat(thisSeat, nullptr);
                     HLLTank::NotifyCrewBotEvicted(thisSeat, occ);
@@ -9943,14 +14389,17 @@ void* Hook_Seat_CanEnter(void* thisSeat, void* outReasonName, void* charPawn) {
 
 void* Hook_ToolSeat_CanEnter(void* thisSeat, void* outReasonName, void* charPawn) {
     const uintptr_t retAddr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    FnSeatCanEnter targetFn = (thisSeat && g_soloSingleHumanActive && g_cfgFreeRoles != 0 &&
-        g_fnGetNetMode && g_fnGetNetMode(thisSeat) == 2) ? g_fnOrigSeatCanEnter : g_fnOrigToolSeatCanEnter;
+    const int32_t seatNm = (thisSeat && g_fnGetNetMode) ? g_fnGetNetMode(thisSeat) : 0;
+    const bool unlockTool = (g_cfgFreeRoles != 0) &&
+                            ((seatNm == 2 && g_soloSingleHumanActive) || (seatNm == 3 && g_clientHostSyncValid));
+    FnSeatCanEnter targetFn = unlockTool ? g_fnOrigSeatCanEnter : g_fnOrigToolSeatCanEnter;
     return HandleSeatCanEnter(thisSeat, outReasonName, charPawn, targetFn, retAddr);
 }
 
 uint8_t AllowSeatRoleOrCall(void* thisSeat, void* playerState, FnSeatRoleSupported origFn) {
-    if (thisSeat && playerState && g_soloSingleHumanActive && g_cfgFreeRoles != 0 &&
-        g_fnGetNetMode && g_fnGetNetMode(thisSeat) == 2) {
+    const int32_t seatNm = (thisSeat && g_fnGetNetMode) ? g_fnGetNetMode(thisSeat) : 0;
+    if (thisSeat && playerState && g_cfgFreeRoles != 0 &&
+        ((seatNm == 2 && g_soloSingleHumanActive) || (seatNm == 3 && g_clientHostSyncValid))) {
         InterlockedIncrement64(&g_seatUnlockCalls);
         return 1;
     }
@@ -9962,30 +14411,71 @@ uint8_t Hook_SeatRole_Veh(void* thisSeat, void* ps)  { return AllowSeatRoleOrCal
 uint8_t Hook_SeatRole_Base(void* thisSeat, void* ps) { return AllowSeatRoleOrCall(thisSeat, ps, g_fnOrigSeatRoleBase); }
 uint8_t Hook_SeatRole_AVeh(void* thisSeat, void* ps) { return AllowSeatRoleOrCall(thisSeat, ps, g_fnOrigSeatRoleAVeh); }
 
-// Guards UHLLDismembermentComponent (+0x10B8) on AShooterBot when DismembermentData (+0xB0) == nullptr.
-// Prevents the latent vanilla 0x00B94693 (0x00000058) & 0x00B9426E crashes in ApplyRadial/ApplyPoint
-// on lethal HE/artillery/grenade/rocket/bullet deaths while preserving full native EnableRagdoll.
-void GuardBotDismembermentComponent(void* botPawn) {
-    if (!botPawn) return;
-    auto* pb = reinterpret_cast<uint8_t*>(botPawn);
-    void* dismComp = *reinterpret_cast<void**>(pb + 0x10B8);
+// Guards UHLLGoreComponent (+0x10B8) when DismembermentData (+0xB0) == nullptr.
+// Prevents the latent vanilla 0x00B94693 / Epic 0x00B95313 (0x00000058) & 0x00B9426E crashes in
+// DamageImpulse_Radial/Point on BOTH ListenServer AND NM_Client (replicated bot OnRep_LastHealthDeltaInfo -> OnFatal)
+// while preserving full native EnableRagdoll and leaving valid human gore untouched.
+void GuardDismembermentComponentPtr(void* dismComp, void* ownerPawn) {
     if (!dismComp) return;
     auto* db = reinterpret_cast<uint8_t*>(dismComp);
     void* dismData = *reinterpret_cast<void**>(db + 0xB0);
     float& minTime = *reinterpret_cast<float*>(db + 0x174);
     if (!dismData) {
+        // Block UpdateTrail_Bleeding (+0x158/+0x15C freq <= 0 & +0x188 lastDripTime) and
+        // UpdateTrail_Dismemberment (+0x120 positive epsilon -> IsWithinCameraDistance false)
+        // in addition to ApplyPoint/ApplyRadial (+0x174 MinTimeBetweenDismemberments).
+        *reinterpret_cast<float*>(db + 0x158) = 0.0f;
+        *reinterpret_cast<float*>(db + 0x15C) = 0.0f;
+        *reinterpret_cast<float*>(db + 0x188) = 1.0e30f;
+        *reinterpret_cast<float*>(db + 0x120) = 1.0e-5f;
         if (minTime < 1.0e20f) {
             minTime = 1.0e30f;
             float& lastTime = *reinterpret_cast<float*>(db + 0x18C);
-            if (!std::isfinite(lastTime)) lastTime = -1.0f;
+            if (!std::isfinite(lastTime) || lastTime < -1.0f) lastTime = 0.0f;
             const LONG64 n = InterlockedIncrement64(&g_dismemberNullGuards);
             if (n <= 10 || (n % 25) == 0) {
-                LogMsg("Guarded null DismembermentData (+0xB0) on AShooterBot=0x%p dismComp=0x%p (count=%lld)",
-                    botPawn, dismComp, static_cast<long long>(n));
+                LogMsg("Guarded null DismembermentData (+0xB0) on owner=0x%p dismComp=0x%p (count=%lld)",
+                    ownerPawn, dismComp, static_cast<long long>(n));
             }
         }
     } else if (minTime > 1.0e20f) {
         minTime = 0.15f; // Restore vanilla constructor default (0x3E19999A) once DismembermentData populates
+    }
+}
+
+void Hook_UHLLGoreComponent_SetBloodTrailState(void* thisComp, uint8_t newState) {
+    if (!thisComp) return;
+    if (newState != 0u) {
+        const auto* db = reinterpret_cast<const uint8_t*>(thisComp);
+        if (*reinterpret_cast<void* const*>(db + 0xB0) == nullptr) {
+            const LONG64 n = InterlockedIncrement64(&g_bloodTrailNullGuards);
+            if (n <= 10 || (n % 50) == 0) {
+                LogMsg("Guarded null DismembermentData in SetBloodTrailState (count=%lld, comp=0x%p, state=%u)",
+                    static_cast<long long>(n), thisComp, static_cast<unsigned>(newState));
+            }
+            return;
+        }
+    }
+    if (g_fnOrigSetBloodTrailState) {
+        g_fnOrigSetBloodTrailState(thisComp, newState);
+    }
+}
+
+void GuardBotDismembermentComponent(void* botPawn) {
+    if (!botPawn) return;
+    auto* pb = reinterpret_cast<uint8_t*>(botPawn);
+    void* dismComp = *reinterpret_cast<void**>(pb + 0x10B8);
+    GuardDismembermentComponentPtr(dismComp, botPawn);
+}
+
+// Runs during RegisterAllComponents() BEFORE any ReceiveBunch / OnRep_LastHealthDeltaInfo / OnFatal / Tick
+// on BOTH ListenServer and NM_Client, eliminating the first-replication-bunch crash window on remote LAN clients!
+void Hook_UHLLGoreComponent_OnRegister(void* thisComp) {
+    if (g_fnOrigGoreOnRegister) {
+        g_fnOrigGoreOnRegister(thisComp);
+    }
+    if (!g_matchLeavingFreeze && thisComp) {
+        GuardDismembermentComponentPtr(thisComp, nullptr);
     }
 }
 
@@ -9996,7 +14486,11 @@ void GuardBotDismembermentComponent(void* botPawn) {
 //   original Tick guarantees smooth 3P animation up to 145m with zero URO freeze.
 // ---------------------------------------------------------------------------
 void Hook_AShooterBot_Tick(void* thisBot, float deltaSeconds) {
-    const bool isListenServer = (thisBot != nullptr && g_fnGetNetMode != nullptr && g_fnGetNetMode(thisBot) == 2);
+    const int32_t netMode = (thisBot != nullptr && g_fnGetNetMode != nullptr) ? g_fnGetNetMode(thisBot) : 0;
+    const bool isListenServer = (netMode == 2);
+    if (!g_matchLeavingFreeze && thisBot && (netMode == 2 || netMode == 3)) {
+        GuardBotDismembermentComponent(thisBot);
+    }
     if (g_fnOrigBotTick) {
         if (isListenServer && g_botTickLocalSitesVerified) {
             ++t_inBotCharacterTick;
@@ -10005,6 +14499,18 @@ void Hook_AShooterBot_Tick(void* thisBot, float deltaSeconds) {
         } else {
             g_fnOrigBotTick(thisBot, deltaSeconds);
         }
+    }
+    if (!g_matchLeavingFreeze && netMode == 3 && thisBot) {
+        auto* pb = reinterpret_cast<uint8_t*>(thisBot);
+        void* bodyMesh = *reinterpret_cast<void* const*>(pb + 0x280);
+        if (bodyMesh && IsSafeUObjectLive(bodyMesh)) {
+            auto* bm = reinterpret_cast<uint8_t*>(bodyMesh);
+            if (*reinterpret_cast<void* const*>(bm + 0x420) != nullptr) {
+                *(bm + 0x598) &= ~0x02u; // Keep 3P animations smooth >50m on NM_Client too
+            }
+        }
+        ObserveBotAssetsForGCPin(thisBot);
+        return;
     }
     if (!g_matchLeavingFreeze && isListenServer) {
         auto* pb = reinterpret_cast<uint8_t*>(thisBot);
@@ -10148,7 +14654,7 @@ uint8_t Hook_AShooterBot_IsLocallyControlled(void* thisBot) {
             // DistanceCrossFade branch. AShooterWeapon::OnEquip (0x00E4F8AD) runs OUTSIDE Tick!
             // Human player is AShooterCharacter (separate VTable), so human 1P audio stays 100% native.
             if (g_botAudioLocalSitesVerified &&
-                (retRva == kRva_Ret_WeapEquip_LocalAudio || retRva == kRva_Ret_CharTick_LocalAudio)) {
+                (retRva == ResolveRva(kRva_Ret_WeapEquip_LocalAudio) || retRva == ResolveRva(kRva_Ret_CharTick_LocalAudio))) {
                 InterlockedIncrement64(&g_botAudioCache3PForced);
                 InterlockedIncrement64(&g_botLocalCtrlSuppressed);
                 return 0;
@@ -10157,11 +14663,11 @@ uint8_t Hook_AShooterBot_IsLocallyControlled(void* thisBot) {
             // binary-verified pure local-player HUD/camera branches (including 0x00BF1E30 17-way HUD interact loop,
             // suppression post-process, and head-bob) while keeping weapon/ADS/fire branches 100% untouched!
             if (t_inBotCharacterTick > 0 && g_botTickLocalSitesVerified &&
-                (retRva == kRva_Ret_CharTick_LocalSpc ||
-                 retRva == kRva_Ret_CharTick_LocalPC  ||
-                 retRva == kRva_Ret_CharTick_LocalHud ||
-                 retRva == kRva_Ret_CharTick_LocalPP  ||
-                 retRva == kRva_Ret_CharTick_LocalBob)) {
+                (retRva == ResolveRva(kRva_Ret_CharTick_LocalSpc) ||
+                 retRva == ResolveRva(kRva_Ret_CharTick_LocalPC)  ||
+                 retRva == ResolveRva(kRva_Ret_CharTick_LocalHud) ||
+                 retRva == ResolveRva(kRva_Ret_CharTick_LocalPP)  ||
+                 retRva == ResolveRva(kRva_Ret_CharTick_LocalBob))) {
                 InterlockedIncrement64(&g_botLocalCtrlSuppressed);
                 return 0;
             }
@@ -10179,14 +14685,469 @@ uint8_t Hook_AShooterBot_IsLocallyControlled(void* thisBot) {
     return g_fnOrigBotIsLocallyCtrl ? g_fnOrigBotIsLocallyCtrl(thisBot) : 0;
 }
 
+// ---------------------------------------------------------------------------
+// Reqs 3, 4b, 5 Helpers: Local Human Vehicle Check, Garrison Bomb/Tank Damage
+// Policy, and Player Tank/SPG/Recon Cannon Ammo Modes
+// ---------------------------------------------------------------------------
+bool IsHumanShooterPawn(void* pawn) {
+    if (!pawn || !IsSafeUObjectLive(pawn) || !g_fnShooterCharStaticClass) return false;
+    void* chrCls = g_fnShooterCharStaticClass();
+    if (!chrCls || !IsA_Fast(pawn, chrCls)) return false;
+    void* botCls = g_fnBotStaticClass ? g_fnBotStaticClass() : nullptr;
+    if (botCls && IsA_Fast(pawn, botCls)) return false;
+    return true;
+}
+
+void* ResolveLocalHumanPawnLive() {
+    if (IsHumanShooterPawn(g_localHumanPawn)) return g_localHumanPawn;
+    if (!g_activeMapGS || !IsSafeUObjectLive(g_activeMapGS) || !g_fnPSStaticClass || !g_fnSPCStaticClass) {
+        return nullptr;
+    }
+    const auto* gs = reinterpret_cast<const uint8_t*>(g_activeMapGS);
+    void* const* roster = *reinterpret_cast<void* const* const*>(gs + 0x238);
+    const int32_t count = *reinterpret_cast<const int32_t*>(gs + 0x240);
+    if (!IsValidAlignedPtr(roster) || count <= 0 || count > 16384) return nullptr;
+    void* psCls  = g_fnPSStaticClass();
+    void* spcCls = g_fnSPCStaticClass();
+    for (int32_t i = 0; i < count; ++i) {
+        void* ps = roster[i];
+        if (!ps || !IsSafeUObjectLive(ps) || !IsA_Fast(ps, psCls)) continue;
+        const auto* psb = reinterpret_cast<const uint8_t*>(ps);
+        if ((*(psb + 0x22A) & 0x08u) != 0u) continue;
+        void* pc = *reinterpret_cast<void* const*>(psb + 0xE0);
+        if (!pc || !IsSafeUObjectLive(pc) || !IsA_Fast(pc, spcCls)) continue;
+        void* pawn = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pc) + 0x250);
+        if (IsHumanShooterPawn(pawn)) {
+            g_localHumanPawn = pawn;
+            return pawn;
+        }
+    }
+    return nullptr;
+}
+
+bool IsLocalHumanInsideVehicle(void* veh) {
+    if (!veh || !IsSafeUObjectLive(veh)) return false;
+    // Check ALL live human players (Host + remote LAN/PvE clients) so host's PlayerTankGod & TankAmmo
+    // apply uniformly to every human player inside a vehicle.
+    if (g_activeMapGS && IsSafeUObjectLive(g_activeMapGS) && g_fnPSStaticClass && g_fnSPCStaticClass) {
+        const auto* gs = reinterpret_cast<const uint8_t*>(g_activeMapGS);
+        void* const* roster = *reinterpret_cast<void* const* const*>(gs + 0x238);
+        const int32_t count = *reinterpret_cast<const int32_t*>(gs + 0x240);
+        if (IsValidAlignedPtr(roster) && count > 0 && count <= 16384) {
+            void* psCls  = g_fnPSStaticClass();
+            void* spcCls = g_fnSPCStaticClass();
+            for (int32_t i = 0; i < count; ++i) {
+                void* ps = roster[i];
+                if (!ps || !IsSafeUObjectLive(ps) || !IsA_Fast(ps, psCls)) continue;
+                const auto* psb = reinterpret_cast<const uint8_t*>(ps);
+                if ((*(psb + 0x22A) & 0x08u) != 0u) continue; // Skip bots
+                void* pc = *reinterpret_cast<void* const*>(psb + 0xE0);
+                if (!pc || !IsSafeUObjectLive(pc) || !IsA_Fast(pc, spcCls)) continue;
+                void* pawn = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pc) + 0x250);
+                if (!IsHumanShooterPawn(pawn)) continue;
+                void* seat = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(pawn) + 0x1058);
+                if (seat && IsSafeUObjectLive(seat) &&
+                    *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(seat) + 0x948) == veh) {
+                    return true;
+                }
+            }
+        }
+    }
+    void* hp = ResolveLocalHumanPawnLive();
+    if (!hp) return false;
+    void* seat = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(hp) + 0x1058);
+    if (!seat || !IsSafeUObjectLive(seat)) return false;
+    void* ownerVeh = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(seat) + 0x948);
+    return ownerVeh == veh;
+}
+
+bool IsPlayerTankCannonWeapon(void* weap) {
+    if (!weap || !IsSafeUObjectLive(weap)) return false;
+    void* projCls = g_fnArmourWeapProjStaticClass       ? g_fnArmourWeapProjStaticClass()       : nullptr;
+    void* howCls  = g_fnArmourWeapMountedHowStaticClass ? g_fnArmourWeapMountedHowStaticClass() : nullptr;
+    if (projCls && IsA_Fast(weap, projCls)) return true;
+    if (howCls  && IsA_Fast(weap, howCls))  return true;
+    return false;
+}
+
+bool IsWeaponControlledByLocalHuman(void* weap) {
+    if (!weap || !IsSafeUObjectLive(weap)) return false;
+    void* seat = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(weap) + 0xE0);
+    if (!seat || !IsSafeUObjectLive(seat)) return false;
+    void* occ = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(seat) + 0x7B8);
+    if (IsHumanShooterPawn(occ)) return true;
+    void* veh = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(seat) + 0x948);
+    return IsLocalHumanInsideVehicle(veh);
+}
+
+void TopUpPlayerTankWeaponAmmo(void* weap, int mode) {
+    const int m = HLLAI::NormalizeTankAmmoMode(mode);
+    if (m == 0 || !weap || !IsSafeUObjectLive(weap)) return;
+    auto* wb = reinterpret_cast<uint8_t*>(weap);
+    const auto& counts = *reinterpret_cast<const RawTArray16*>(wb + 0x280);
+    if (!counts.data || !IsValidAlignedPtr(counts.data) ||
+        counts.num <= 0 || counts.num > 8 || counts.num > counts.max) {
+        return;
+    }
+    auto* arr = reinterpret_cast<int32_t*>(counts.data);
+    const uint8_t curAmmo = *(wb + 0x278);
+    for (int32_t i = 0; i < counts.num; ++i) {
+        const uint64_t key = (reinterpret_cast<uintptr_t>(weap) << 4) | static_cast<uint64_t>(i & 0xF);
+        int32_t& maxSeen = g_playerTankAmmoMaxSeen[key];
+        if (arr[i] > maxSeen) maxSeen = arr[i];
+        if (maxSeen <= 0 && static_cast<uint8_t>(i) != curAmmo) continue;
+        const int32_t desired = HLLAI::ComputeTankReserveTarget(m, arr[i], maxSeen);
+        if (arr[i] < desired) {
+            arr[i] = desired;
+        }
+    }
+}
+
+void FinishPlayerTankReloadIfMode2(void* weap, int mode) {
+    if (HLLAI::NormalizeTankAmmoMode(mode) != 2 || !weap || !IsSafeUObjectLive(weap)) return;
+    auto* wb = reinterpret_cast<uint8_t*>(weap);
+    TopUpPlayerTankWeaponAmmo(weap, 2);
+
+    bool updated = false;
+    if ((*(wb + 0x27A) & 1u) != 0u) {
+        if (g_fnAmmoMgrFinishLoad) g_fnAmmoMgrFinishLoad(wb + 0x260);
+        if (g_fnArmourWeapOnLoadDone) g_fnArmourWeapOnLoadDone(weap, 0);
+        updated = true;
+    } else if (*(wb + 0x279) == 0u && (*(wb + 0x27A) & 3u) == 0u) {
+        uint8_t clipSize = 1u;
+        const auto& cfgs = *reinterpret_cast<const RawTArray16*>(wb + 0x268);
+        const uint8_t curAmmo = *(wb + 0x278);
+        if (cfgs.data && IsValidAlignedPtr(cfgs.data) && curAmmo < static_cast<uint8_t>(cfgs.num) && cfgs.num <= 16) {
+            const uint8_t c = *(reinterpret_cast<const uint8_t*>(cfgs.data) + static_cast<size_t>(curAmmo) * 0xB0 + 0x02);
+            if (c > 0u) clipSize = c;
+        }
+        *(wb + 0x279) = clipSize;
+        updated = true;
+    }
+    if (updated) {
+        void** vt = *reinterpret_cast<void***>(weap);
+        if (IsValidAlignedPtr(vt)) {
+            auto fnForceNet = reinterpret_cast<FnVoid1>(vt[0x5E8 / sizeof(void*)]);
+            if (fnForceNet) fnForceNet(weap);
+        }
+    }
+}
+
+void MaintainPlayerTankSeatWeapons(void* seat, int mode) {
+    if (!seat || !IsSafeUObjectLive(seat)) return;
+    const auto& weaps = *reinterpret_cast<const RawTArray16*>(reinterpret_cast<const uint8_t*>(seat) + 0x990);
+    if (!weaps.data || !IsValidAlignedPtr(weaps.data) || weaps.num <= 0 || weaps.num > 16 || weaps.num > weaps.max) {
+        return;
+    }
+    void* const* arr = reinterpret_cast<void* const*>(weaps.data);
+    for (int32_t i = 0; i < weaps.num; ++i) {
+        void* w = arr[i];
+        if (!IsPlayerTankCannonWeapon(w)) continue;
+        TopUpPlayerTankWeaponAmmo(w, mode);
+        if (mode == 2) FinishPlayerTankReloadIfMode2(w, 2);
+    }
+}
+
+void MaintainPlayerTankAmmoOnTick(void* veh, bool isBaseTank) {
+    const int mode = HLLAI::NormalizeTankAmmoMode(g_cfgTankAmmo);
+    if (mode == 0 || !veh || !IsLocalHumanInsideVehicle(veh)) return;
+    void* hp = ResolveLocalHumanPawnLive();
+    void* humanSeat = (hp && IsSafeUObjectLive(hp))
+        ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(hp) + 0x1058)
+        : nullptr;
+    if (humanSeat) MaintainPlayerTankSeatWeapons(humanSeat, mode);
+    if (isBaseTank) {
+        void* gunnerSeat = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(veh) + 0x470);
+        if (gunnerSeat && gunnerSeat != humanSeat) {
+            MaintainPlayerTankSeatWeapons(gunnerSeat, mode);
+        }
+    }
+}
+
+uint8_t HandlePlayerTankFireWeapon(void* thisWeap, FnBool1 origFn) {
+    if (!origFn) return 0;
+    const int mode = HLLAI::NormalizeTankAmmoMode(g_cfgTankAmmo);
+    if (mode == 0 || !thisWeap || !g_fnGetNetMode || g_fnGetNetMode(thisWeap) != 2 ||
+        !IsWeaponControlledByLocalHuman(thisWeap)) {
+        return origFn(thisWeap);
+    }
+    auto* wb = reinterpret_cast<uint8_t*>(thisWeap);
+    TopUpPlayerTankWeaponAmmo(thisWeap, mode);
+
+    const uint8_t prevLoaded = *(wb + 0x279);
+    bool bumpedLoaded = false;
+    if (mode == 2) {
+        const uint8_t preLoaded = HLLAI::ComputeNoReloadPreFireLoaded(mode, prevLoaded);
+        if (preLoaded != prevLoaded) {
+            *(wb + 0x279) = preLoaded;
+            bumpedLoaded = true;
+        }
+    }
+
+    const uint8_t fired = origFn(thisWeap);
+
+    if (bumpedLoaded) {
+        if (!fired) {
+            *(wb + 0x279) = prevLoaded;
+        } else {
+            if (*(wb + 0x279) > prevLoaded) *(wb + 0x279) = prevLoaded;
+            InterlockedIncrement64(&g_playerTankAmmoNoReloadShots);
+        }
+    }
+    TopUpPlayerTankWeaponAmmo(thisWeap, mode);
+    return fired;
+}
+
+uint8_t Hook_ArmourWeapProj_FireWeapon(void* thisWeap) {
+    return HandlePlayerTankFireWeapon(thisWeap, g_fnOrigArmourWeapProjFire);
+}
+
+uint8_t Hook_ArmourWeapMountedHow_FireWeapon(void* thisWeap) {
+    return HandlePlayerTankFireWeapon(thisWeap, g_fnOrigArmourWeapMountedHowFire);
+}
+
+bool IsBombingOrTankShellDamage(void* damageEvent, void* damageCauser,
+                                char* outDmgTypeName, size_t dtCap,
+                                char* outCauserName, size_t cCap) {
+    if (outDmgTypeName && dtCap > 0) outDmgTypeName[0] = '\0';
+    if (outCauserName && cCap > 0) outCauserName[0] = '\0';
+
+    void* dmgTypeCls = (damageEvent && IsValidAlignedPtr(damageEvent))
+        ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(damageEvent) + 0x08)
+        : nullptr;
+    if (dmgTypeCls && IsSafeUObjectLive(dmgTypeCls) && outDmgTypeName && dtCap > 0) {
+        ReadUObjectNameSafe(dmgTypeCls, outDmgTypeName, dtCap);
+    }
+
+    char causerClsName[96] = {};
+    if (damageCauser && IsSafeUObjectLive(damageCauser)) {
+        if (outCauserName && cCap > 0) ReadUObjectNameSafe(damageCauser, outCauserName, cCap);
+        void* cCls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(damageCauser) + 0x10);
+        if (cCls && IsSafeUObjectLive(cCls)) ReadUObjectNameSafe(cCls, causerClsName, sizeof(causerClsName));
+    }
+
+    if ((outDmgTypeName && StrContainsCI_Local(outDmgTypeName, "smoke")) ||
+        (outCauserName && StrContainsCI_Local(outCauserName, "smoke")) ||
+        StrContainsCI_Local(causerClsName, "smoke")) {
+        return false;
+    }
+
+    auto isTankOrStrikeClass = [&](void* obj) -> bool {
+        if (!obj || !IsSafeUObjectLive(obj)) return false;
+        void* howShellCls = g_fnHowitzerShellStaticClass        ? g_fnHowitzerShellStaticClass()        : nullptr;
+        void* spgProjCls  = g_fnSpgProjStaticClass              ? g_fnSpgProjStaticClass()              : nullptr;
+        void* tankCls     = g_fnBaseTankStaticClass             ? g_fnBaseTankStaticClass()             : nullptr;
+        void* reconCls    = g_fnBaseReconStaticClass            ? g_fnBaseReconStaticClass()            : nullptr;
+        void* weapProjCls = g_fnArmourWeapProjStaticClass       ? g_fnArmourWeapProjStaticClass()       : nullptr;
+        void* weapHowCls  = g_fnArmourWeapMountedHowStaticClass ? g_fnArmourWeapMountedHowStaticClass() : nullptr;
+        void* bombDropCls = g_fnDropBombingRunStaticClass       ? g_fnDropBombingRunStaticClass()       : nullptr;
+        void* diveCls     = g_fnDiveBomberStaticClass           ? g_fnDiveBomberStaticClass()           : nullptr;
+        void* projStrCls  = g_fnProjStrikeStaticClass           ? g_fnProjStrikeStaticClass()           : nullptr;
+        return (howShellCls && IsA_Fast(obj, howShellCls)) ||
+               (spgProjCls  && IsA_Fast(obj, spgProjCls))  ||
+               (tankCls     && IsA_Fast(obj, tankCls))     ||
+               (reconCls    && IsA_Fast(obj, reconCls))    ||
+               (weapProjCls && IsA_Fast(obj, weapProjCls)) ||
+               (weapHowCls  && IsA_Fast(obj, weapHowCls))  ||
+               (bombDropCls && IsA_Fast(obj, bombDropCls)) ||
+               (diveCls     && IsA_Fast(obj, diveCls))     ||
+               (projStrCls  && IsA_Fast(obj, projStrCls));
+    };
+
+    bool ownerIsInfantry = false;
+    if (damageCauser && IsSafeUObjectLive(damageCauser)) {
+        if (isTankOrStrikeClass(damageCauser)) return true;
+        void* owner = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(damageCauser) + 0xE0);
+        if (owner && IsSafeUObjectLive(owner)) {
+            if (isTankOrStrikeClass(owner)) return true;
+            void* chrCls = g_fnShooterCharStaticClass ? g_fnShooterCharStaticClass() : nullptr;
+            if (chrCls && IsA_Fast(owner, chrCls)) ownerIsInfantry = true;
+        }
+    }
+
+    if (!ownerIsInfantry) {
+        if ((outDmgTypeName && HLLAI::IsBombingOrTankDamageToken(outDmgTypeName)) ||
+            HLLAI::IsBombingOrTankDamageToken(causerClsName) ||
+            (outCauserName && HLLAI::IsBombingOrTankDamageToken(outCauserName))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsGarrisonDefendingStrongpoint(void* thisSpawn, uint8_t* outGrTeam = nullptr) {
+    if (outGrTeam) *outGrTeam = 0u;
+    if (!thisSpawn || !IsSafeUObjectLive(thisSpawn)) return false;
+    const auto* spBytes = reinterpret_cast<const uint8_t*>(thisSpawn);
+    // Verified via AGarrison::IHLLTeamInterface::GetTeam (0x006F2A10): [this+0x220]+0x88 = +0x2A8
+    const uint8_t grTeam = *(spBytes + 0x2A8);
+    if (outGrTeam) *outGrTeam = grTeam;
+    if (grTeam != 1u && grTeam != 2u) return false;
+
+    void* rootComp = *reinterpret_cast<void* const*>(spBytes + 0x130);
+    if (!IsSafeUObjectLive(rootComp)) return false;
+    const float* grPos = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(rootComp) + 0x1D0);
+    if (!std::isfinite(grPos[0]) || !std::isfinite(grPos[1])) return false;
+
+    void** spVtbl = *reinterpret_cast<void***>(thisSpawn);
+    auto fnGetWorld = IsValidAlignedPtr(spVtbl) ? reinterpret_cast<FnPtr1>(spVtbl[0x150 / sizeof(void*)]) : nullptr;
+    void* world = fnGetWorld ? fnGetWorld(thisSpawn) : nullptr;
+    void* gs = IsSafeUObjectLive(world)
+        ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x130) : nullptr;
+    if (!IsSafeUObjectLive(gs) || (g_fnGSStaticClass && !IsA_Fast(gs, g_fnGSStaticClass()))) return false;
+
+    const auto* gsBytes = reinterpret_cast<const uint8_t*>(gs);
+    uint8_t offAtkTeam = 0u;
+    if (*(gsBytes + 0x358) == 3u) { // Offensive
+        void* offComp = *reinterpret_cast<void* const*>(gsBytes + 0x3D8);
+        if (IsSafeUObjectLive(offComp)) {
+            // Verified via UOffensiveGameStateComponent::AttackingTeam (+0xB0, FEnumPropertyParams RVA 0x35495E0)
+            const uint8_t atkTeam = *(reinterpret_cast<const uint8_t*>(offComp) + 0xB0);
+            if (atkTeam == 1u || atkTeam == 2u) {
+                offAtkTeam = atkTeam;
+            }
+        }
+    }
+
+    const uint8_t* sectorsData = *reinterpret_cast<const uint8_t* const*>(gsBytes + 0x368);
+    const int32_t  sectorsNum  = *reinterpret_cast<const int32_t*>(gsBytes + 0x370);
+    if (!sectorsData || !IsValidAlignedPtr(sectorsData) || sectorsNum <= 0 || sectorsNum > 64) return false;
+
+    HLLAI::SectorStrongpointSnapshot snaps[64];
+    int snapCount = 0;
+    for (int32_t i = 0; i < sectorsNum && snapCount < 64; ++i) {
+        const uint8_t* sec = sectorsData + static_cast<size_t>(i) * kFSectorSize;
+        float pos[3] = {};
+        if (!GetSectorStrongpointPos(sec, pos)) continue;
+        HLLAI::SectorStrongpointSnapshot& sn = snaps[snapCount++];
+        sn.inPlay         = (sec[0x80] & 1u) != 0;
+        sn.owningTeam     = sec[0x01];
+        sn.capturableMask = sec[0x0D];
+        sn.posX           = pos[0];
+        sn.posY           = pos[1];
+        sn.radiusCm       = 5500.0f;
+    }
+    return HLLAI::IsGarrisonDefendingStrongpointBlackCircle(
+        grTeam, grPos[0], grPos[1], offAtkTeam, snaps, snapCount, 1500.0f);
+}
+
+float Hook_DynamicSpawn_TakeDamage(void* thisSpawn, float damageAmount, void* damageEvent,
+                                   void* eventInstigator, void* damageCauser) {
+    if (!g_fnOrigDynSpawnTakeDamage) return 0.0f;
+    if (!thisSpawn || !g_fnGetNetMode || g_fnGetNetMode(thisSpawn) != 2) {
+        return g_fnOrigDynSpawnTakeDamage(thisSpawn, damageAmount, damageEvent, eventInstigator, damageCauser);
+    }
+
+    void* garCls = g_fnGarrisonStaticClass ? g_fnGarrisonStaticClass() : nullptr;
+    const bool isGarrison = (garCls != nullptr && IsSafeUObjectLive(thisSpawn) && IsA_Fast(thisSpawn, garCls));
+    if (!isGarrison) {
+        return g_fnOrigDynSpawnTakeDamage(thisSpawn, damageAmount, damageEvent, eventInstigator, damageCauser);
+    }
+
+    char dtName[96] = {};
+    char causerName[96] = {};
+    const bool isBombOrTank = IsBombingOrTankShellDamage(damageEvent, damageCauser, dtName, sizeof(dtName), causerName, sizeof(causerName));
+    auto* spBytes = reinterpret_cast<uint8_t*>(thisSpawn);
+    const uint8_t curDft = *(spBytes + 0x2B5);
+    uint8_t grTeam = 0u;
+    const bool isDefSpGr = isBombOrTank ? IsGarrisonDefendingStrongpoint(thisSpawn, &grTeam) : true;
+    const HLLAI::GarrisonDamageAction act = HLLAI::EvaluateGarrisonDamagePolicy(
+        g_cfgAllowBombTankDestroyGR != 0, isGarrison, isBombOrTank, curDft, isDefSpGr);
+
+    if (act == HLLAI::GarrisonDamageAction::Block) {
+        const LONG64 n = InterlockedIncrement64(&g_grBombTankBlocks);
+        if (n <= 12 || (n % 20) == 0) {
+            LogMsg("GRDamagePolicy: BLOCKED bomb/tank damage (dmg=%.1f dft=%u defSpGr=%d team=%u dt=%s causer=%s blocks=%lld)",
+                damageAmount, static_cast<unsigned>(curDft), isDefSpGr ? 1 : 0, static_cast<unsigned>(grTeam),
+                dtName[0] ? dtName : "?", causerName[0] ? causerName : "?",
+                static_cast<long long>(n));
+        }
+        return 0.0f;
+    }
+
+    if (act == HLLAI::GarrisonDamageAction::AllowOverrideToDft3) {
+        // Temporarily set DamageFilterType (+0x2B5) = 3 (DFT_Garrison) and ensure DamageTypeCDO->EnemyMask (+0xF0)
+        // includes bit 3 so bombing runs, precision strikes, artillery, tank shells, and SPG shells deal authentic
+        // enemy damage strictly to defending strongpoint (black-circle) GRs while keeping friendly-fire rules intact!
+        *(spBytes + 0x2B5) = 3u;
+
+        void* dmgTypeCdo = nullptr;
+        uint64_t origEnemyMask = 0;
+        bool patchedEnemyMask = false;
+        void* dmgTypeCls = (damageEvent && IsValidAlignedPtr(damageEvent))
+            ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(damageEvent) + 0x08)
+            : nullptr;
+        if (dmgTypeCls && IsSafeUObjectLive(dmgTypeCls)) {
+            void* cdo = GetClassCDO(dmgTypeCls);
+            void* sdtCls = g_fnShooterDmgTypeStaticClass ? g_fnShooterDmgTypeStaticClass() : nullptr;
+            if (cdo && IsSafeUObjectLive(cdo) && (!sdtCls || IsA_Fast(cdo, sdtCls))) {
+                auto* maskPtr = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(cdo) + 0xF0);
+                origEnemyMask = *maskPtr;
+                if ((origEnemyMask & (1ULL << 3)) == 0ULL) {
+                    *maskPtr = origEnemyMask | (1ULL << 3);
+                    dmgTypeCdo = cdo;
+                    patchedEnemyMask = true;
+                }
+            }
+        }
+
+        const float applied = g_fnOrigDynSpawnTakeDamage(thisSpawn, damageAmount, damageEvent, eventInstigator, damageCauser);
+
+        if (patchedEnemyMask && dmgTypeCdo) {
+            *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(dmgTypeCdo) + 0xF0) = origEnemyMask;
+        }
+        if (IsValidAlignedPtr(spBytes)) {
+            *(spBytes + 0x2B5) = curDft;
+        }
+        const LONG64 n = InterlockedIncrement64(&g_grBombTankAllows);
+        if (n <= 12 || (n % 20) == 0) {
+            LogMsg("GRDamagePolicy: ALLOWED bomb/tank damage (dmg=%.1f applied=%.1f origDft=%u defSpGr=%d team=%u maskPatch=%d dt=%s causer=%s allows=%lld)",
+                damageAmount, applied, static_cast<unsigned>(curDft), isDefSpGr ? 1 : 0, static_cast<unsigned>(grTeam),
+                patchedEnemyMask ? 1 : 0, dtName[0] ? dtName : "?", causerName[0] ? causerName : "?",
+                static_cast<long long>(n));
+        }
+        return applied;
+    }
+
+    return g_fnOrigDynSpawnTakeDamage(thisSpawn, damageAmount, damageEvent, eventInstigator, damageCauser);
+}
+
 float Hook_BaseTank_TakeDamage(void* thisTank, float damageAmount, void* damageEvent,
                                void* eventInstigator, void* damageCauser) {
     if (!g_fnOrigBaseTankTakeDamage) return 0.0f;
     if (thisTank && g_fnGetNetMode && g_fnGetNetMode(thisTank) == 2) {
+        if (HLLAI::ShouldNullifyPlayerTankDamage(
+                g_cfgPlayerTankGod != 0, true, IsLocalHumanInsideVehicle(thisTank))) {
+            const LONG64 n = InterlockedIncrement64(&g_playerTankGodBlocks);
+            if (n <= 8 || (n % 25) == 0) {
+                LogMsg("PlayerTankGod: nullified %.1f damage to human-occupied tank 0x%p (blocks=%lld)",
+                    damageAmount, thisTank, static_cast<long long>(n));
+            }
+            return 0.0f;
+        }
         HLLBotFix::ScopedSuppressBotLocalCtrl guard;
         return g_fnOrigBaseTankTakeDamage(thisTank, damageAmount, damageEvent, eventInstigator, damageCauser);
     }
     return g_fnOrigBaseTankTakeDamage(thisTank, damageAmount, damageEvent, eventInstigator, damageCauser);
+}
+
+float Hook_BaseWheeledVehicle_TakeDamage(void* thisVeh, float damageAmount, void* damageEvent,
+                                         void* eventInstigator, void* damageCauser) {
+    if (!g_fnOrigBaseWheeledTakeDamage) return 0.0f;
+    if (thisVeh && g_fnGetNetMode && g_fnGetNetMode(thisVeh) == 2) {
+        void* reconCls = g_fnBaseReconStaticClass ? g_fnBaseReconStaticClass() : nullptr;
+        const bool isRecon = (reconCls != nullptr && IsSafeUObjectLive(thisVeh) && IsA_Fast(thisVeh, reconCls));
+        if (HLLAI::ShouldNullifyPlayerTankDamage(
+                g_cfgPlayerTankGod != 0, isRecon, IsLocalHumanInsideVehicle(thisVeh))) {
+            const LONG64 n = InterlockedIncrement64(&g_playerTankGodBlocks);
+            if (n <= 8 || (n % 25) == 0) {
+                LogMsg("PlayerTankGod: nullified %.1f damage to human-occupied recon vehicle 0x%p (blocks=%lld)",
+                    damageAmount, thisVeh, static_cast<long long>(n));
+            }
+            return 0.0f;
+        }
+    }
+    return g_fnOrigBaseWheeledTakeDamage(thisVeh, damageAmount, damageEvent, eventInstigator, damageCauser);
 }
 
 void Hook_AShooterBot_SetLifeSpan(void* thisBot, float inLifespan) {
@@ -10239,6 +15200,7 @@ void Hook_BaseTank_Tick(void* thisTank, float deltaSeconds) {
     if (!g_fnOrigBaseTankTick) return;
     if (thisTank && g_fnGetNetMode && g_fnGetNetMode(thisTank) == 2) {
         ClampVehicleEngineWarmup(thisTank, kOff_BaseTank_EngineWarmup, "Tank");
+        MaintainPlayerTankAmmoOnTick(thisTank, true);
         HLLBotFix::ScopedSuppressBotLocalCtrl guard;
         g_fnOrigBaseTankTick(thisTank, deltaSeconds);
         return;
@@ -10250,6 +15212,7 @@ void Hook_SPG_Tick(void* thisTank, float deltaSeconds) {
     if (!g_fnOrigSPGTick) return;
     if (thisTank && g_fnGetNetMode && g_fnGetNetMode(thisTank) == 2) {
         ClampVehicleEngineWarmup(thisTank, kOff_BaseTank_EngineWarmup, "SPG");
+        MaintainPlayerTankAmmoOnTick(thisTank, true);
         HLLBotFix::ScopedSuppressBotLocalCtrl guard;
         g_fnOrigSPGTick(thisTank, deltaSeconds);
         return;
@@ -10272,6 +15235,7 @@ void Hook_WheeledSub1_Tick(void* thisVeh, float deltaSeconds) {
     if (!g_fnOrigWheeledSub1Tick) return;
     if (thisVeh && g_fnGetNetMode && g_fnGetNetMode(thisVeh) == 2) {
         ClampVehicleEngineWarmup(thisVeh, kOff_BaseVehicle_EngineWarmup, "Wheeled1");
+        MaintainPlayerTankAmmoOnTick(thisVeh, false);
         HLLBotFix::ScopedSuppressBotLocalCtrl guard;
         g_fnOrigWheeledSub1Tick(thisVeh, deltaSeconds);
         return;
@@ -10424,9 +15388,9 @@ void SoloDefaultTimerBody(void* thisGM) {
     if (remTime <= 0 || *(gsBytes + 0x320) != 0u) return;
 
     const uint64_t matchState       = *reinterpret_cast<const uint64_t*>(gmBytes + 0x2C0);
-    const uint64_t msWaitingToStart = *reinterpret_cast<const uint64_t*>(g_gameBase + kRva_MatchState_WaitingToStart);
-    const uint64_t msInProgress     = *reinterpret_cast<const uint64_t*>(g_gameBase + kRva_MatchState_InProgress);
-    const uint64_t msWaitingPost    = *reinterpret_cast<const uint64_t*>(g_gameBase + kRva_MatchState_WaitingPostMatch);
+    const uint64_t msWaitingToStart = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_MatchState_WaitingToStart));
+    const uint64_t msInProgress     = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_MatchState_InProgress));
+    const uint64_t msWaitingPost    = *reinterpret_cast<const uint64_t*>(g_gameBase + ResolveRva(kRva_MatchState_WaitingPostMatch));
 
     // Hazard A guard: hold safely at 1s in WaitingPostMatch Stage 3 — NEVER call 0x00B40290 (TravelToNextMap)!
     if (matchState == msWaitingPost && remTime <= 1) {
@@ -10733,7 +15697,8 @@ bool IsKnownSkeletalMeshCompVTable(const void* comp) {
     if (!IsValidAlignedPtr(comp) || !g_gameBase) return false;
     const uintptr_t vt = reinterpret_cast<uintptr_t>(*reinterpret_cast<void* const*>(comp));
     for (uintptr_t rva : kRva_VTables_USkelMeshComp) {
-        if (vt == g_gameBase + rva) return true;
+        const uintptr_t resolved = ResolveRva(rva);
+        if (resolved != 0 && vt == g_gameBase + resolved) return true;
     }
     return false;
 }
@@ -10863,6 +15828,41 @@ uint8_t Hook_SkelMesh_AllocateTransformData(void* thisComp) {
 }
 
 void Hook_SkelMesh_SetSkeletalMesh(void* thisComp, void* newMesh, uint8_t bReinitPose) {
+    if (newMesh != nullptr) {
+        if (!IsSafeUObjectLive(newMesh)) return;
+        // Binary-verified on Steam (0x249BD4E) & Epic (0x249B0BC):
+        // USkinnedMeshComponent::CreateRenderState_Concurrent reads SkeletalMesh->RenderData (+0x58)
+        // and passes it directly to FSkeletalMeshRenderData::RequiresCPUSkinning (reads +0x08).
+        // Guard against uninitialized/GC-released USkeletalMesh with null or empty LODRenderData!
+        void* renderData = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(newMesh) + 0x58);
+        if (!IsValidAlignedPtr(renderData)) {
+            static volatile LONG64 s_nullRdGuards = 0;
+            const LONG64 n = InterlockedIncrement64(&s_nullRdGuards);
+            if (n <= 15 || (n % 50) == 0) {
+                char nm[96] = {};
+                ReadUObjectNameSafe(newMesh, nm, sizeof(nm));
+                LogMsg("Guarded SetSkeletalMesh null RenderData (count=%lld, mesh=0x%p name=%s comp=0x%p)",
+                       static_cast<long long>(n), newMesh, nm[0] ? nm : "?", thisComp);
+            }
+            return;
+        }
+        void* lodData = *reinterpret_cast<void* const*>(renderData);
+        const int32_t lodCount = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(renderData) + 0x08);
+        if (!IsValidAlignedPtr(lodData) || lodCount <= 0 || lodCount > 16) {
+            static volatile LONG64 s_emptyLodGuards = 0;
+            const LONG64 n = InterlockedIncrement64(&s_emptyLodGuards);
+            if (n <= 15 || (n % 50) == 0) {
+                char nm[96] = {};
+                ReadUObjectNameSafe(newMesh, nm, sizeof(nm));
+                LogMsg("Guarded SetSkeletalMesh empty LODRenderData=%d (count=%lld, mesh=0x%p name=%s comp=0x%p)",
+                       lodCount, static_cast<long long>(n), newMesh, nm[0] ? nm : "?", thisComp);
+            }
+            return;
+        }
+        if (g_soloSingleHumanActive || g_clientHostSyncValid) {
+            PinMatchAssetAgainstGC(newMesh);
+        }
+    }
     if (!g_matchLeavingFreeze && IsSafeUObjectLive(thisComp)) {
         auto* pb = reinterpret_cast<uint8_t*>(thisComp);
         void* master = g_fnWeakPtrGet ? g_fnWeakPtrGet(pb + 0x428) : nullptr;
@@ -10884,9 +15884,10 @@ bool InstallHooks() {
     if (g_installed) return true;
 
     HMODULE hGame = GetModuleHandleW(L"HLL-Win64-Shipping.exe");
+    if (!hGame) hGame = GetModuleHandleW(L"HLLEpicGamesStore-Win64-Shipping.exe");
     if (!hGame) hGame = GetModuleHandleW(nullptr);
     if (!hGame) {
-        LogMsg("ERROR: Failed to locate HLL-Win64-Shipping.exe module.");
+        LogMsg("ERROR: Failed to locate game executable module.");
         return false;
     }
 
@@ -10902,16 +15903,25 @@ bool InstallHooks() {
         return false;
     }
     g_gameImageSize = nt->OptionalHeader.SizeOfImage;
-    LogMsg("Target image base=0x%llX SizeOfImage=0x%llX PID=%lu",
+    g_buildTarget   = HLLBuild::DetectModuleTarget(g_gameBase);
+    LogMsg("Target [%s] image base=0x%llX SizeOfImage=0x%llX TimeStamp=0x%08X EP=0x%08X PID=%lu",
+        HLLBuild::TargetName(g_buildTarget),
         static_cast<unsigned long long>(g_gameBase),
         static_cast<unsigned long long>(g_gameImageSize),
+        static_cast<unsigned>(nt->FileHeader.TimeDateStamp),
+        static_cast<unsigned>(nt->OptionalHeader.AddressOfEntryPoint),
         GetCurrentProcessId());
+    if (g_buildTarget == HLLBuild::Target::Unknown) {
+        LogMsg("ERROR: Unsupported game binary (neither Steam nor Epic profile matched). Refusing to patch.");
+        return false;
+    }
 
     // Strict byte verification before touching any VTable
     if (!CheckBytes(kRva_AShooterCharacter_Destroyed, kSig_Destroyed, sizeof(kSig_Destroyed)) ||
         !CheckBytes(kRva_AShooterCharacter_Destroyed_BugBlock, kSig_DestroyedBug, sizeof(kSig_DestroyedBug)) ||
         !CheckBytes(kRva_AShooterAIController_BeginInactive, kSig_BeginInactive, sizeof(kSig_BeginInactive)) ||
         !CheckBytes(kRva_AShooterGameMode_FinishRestartPlayer, kSig_FinishRestart, sizeof(kSig_FinishRestart)) ||
+        !CheckBytes(kRva_AShooterGameMode_PreLogin, kSig_GMPreLogin, sizeof(kSig_GMPreLogin)) ||
         !CheckBytes(kRva_AShooterGameState_Tick, kSig_GameStateTick, sizeof(kSig_GameStateTick)) ||
         !CheckBytes(kRva_AShooterGameState_OnRep_Sectors, kSig_OnRepSectors, sizeof(kSig_OnRepSectors)) ||
         !CheckBytes(kRva_UHLLMapStateComp_SpawnSectorData, kSig_SpawnSectorData, sizeof(kSig_SpawnSectorData)) ||
@@ -10984,6 +15994,7 @@ bool InstallHooks() {
         !CheckBytes(kRva_DismemberComp_OnDeath, kSig_DismemberOnDeath, sizeof(kSig_DismemberOnDeath)) ||
         !CheckBytes(kRva_DismemberComp_CooldownGate, kSig_DismemberCooldownGate, sizeof(kSig_DismemberCooldownGate)) ||
         !CheckBytes(kRva_DismemberComp_ApplyRadial_Data, kSig_ApplyRadialDismemberData, sizeof(kSig_ApplyRadialDismemberData)) ||
+        !CheckBytes(kRva_UHLLGoreComp_OnRegister, kSig_GoreCompOnRegister, sizeof(kSig_GoreCompOnRegister)) ||
         !CheckBytes(kRva_UGameplayStatics_SetGlobalTimeDilation, kSig_SetGlobalTimeDilation, sizeof(kSig_SetGlobalTimeDilation)) ||
         !CheckBytes(kRva_UWorld_GetWorldSettings, kSig_UWorldGetWorldSettings, sizeof(kSig_UWorldGetWorldSettings)) ||
         !CheckBytes(kRva_AGameState_HasMatchEnded, kSig_AGameStateHasMatchEnded, sizeof(kSig_AGameStateHasMatchEnded)) ||
@@ -11042,145 +16053,241 @@ bool InstallHooks() {
         !CheckBytes(kRva_DiveBomber_DropBomb, kSig_DiveBomberDropBomb, sizeof(kSig_DiveBomberDropBomb)) ||
         !CheckBytes(kRva_StrafingRun_Tick, kSig_StrafingRunTick, sizeof(kSig_StrafingRunTick)) ||
         !CheckBytes(kRva_StrafingRun_FireBullet, kSig_StrafingRunFireBullet, sizeof(kSig_StrafingRunFireBullet)) ||
-        kRva_VSlot_MountWeaponWidget_SetVis + sizeof(void*) > g_gameImageSize ||
-        *reinterpret_cast<void* const*>(g_gameBase + kRva_VSlot_MountWeaponWidget_SetVis) != reinterpret_cast<void*>(g_gameBase + kRva_Widget_SetVisibility)) {
+        !CheckBytes(kRva_ABaseTank_StaticClass, kSig_ABaseTankStaticClass, sizeof(kSig_ABaseTankStaticClass)) ||
+        !CheckBytes(kRva_ABaseReconVehicle_StaticClass, kSig_ABaseReconStaticClass, sizeof(kSig_ABaseReconStaticClass)) ||
+        !CheckBytes(kRva_AGarrison_StaticClass, kSig_AGarrisonStaticClass, sizeof(kSig_AGarrisonStaticClass)) ||
+        !CheckBytes(kRva_AHLLHowitzerShell_StaticClass, kSig_AHowitzerShellStaticClass, sizeof(kSig_AHowitzerShellStaticClass)) ||
+        !CheckBytes(kRva_ASpgProjectile_StaticClass, kSig_ASpgProjStaticClass, sizeof(kSig_ASpgProjStaticClass)) ||
+        !CheckBytes(kRva_ArmourWeapProj_StaticClass, kSig_ArmourWeapProjStaticClass, sizeof(kSig_ArmourWeapProjStaticClass)) ||
+        !CheckBytes(kRva_ArmourWeapMountedHow_StaticClass, kSig_ArmourWeapMountedHowStaticClass, sizeof(kSig_ArmourWeapMountedHowStaticClass)) ||
+        !CheckBytes(kRva_UShooterDamageType_StaticClass, kSig_UShooterDmgTypeStaticClass, sizeof(kSig_UShooterDmgTypeStaticClass)) ||
+        !CheckBytes(kRva_ABaseWheeledVehicle_TakeDamage, kSig_WheeledVehTakeDamage, sizeof(kSig_WheeledVehTakeDamage)) ||
+        !CheckBytes(kRva_AHLLDynamicSpawn_TakeDamage, kSig_DynSpawnTakeDamage, sizeof(kSig_DynSpawnTakeDamage)) ||
+        !CheckBytes(kRva_ArmourWeapProj_FireWeapon, kSig_ArmourWeapProjFire, sizeof(kSig_ArmourWeapProjFire)) ||
+        !CheckBytes(kRva_ArmourWeapMountedHow_FireWeapon, kSig_ArmourWeapMountedHowFire, sizeof(kSig_ArmourWeapMountedHowFire)) ||
+        !CheckBytes(kRva_AmmoMgr_FinishLoad, kSig_AmmoMgrFinishLoad, sizeof(kSig_AmmoMgrFinishLoad)) ||
+        !CheckBytes(kRva_ArmourWeap_OnLoadDone, kSig_ArmourWeapOnLoadDone, sizeof(kSig_ArmourWeapOnLoadDone)) ||
+        !CheckBytes(kRva_SPC_ServerSetTeam, kSig_SPCServerSetTeam, sizeof(kSig_SPCServerSetTeam)) ||
+        !CheckBytes(kRva_AShooterPS_SetTeam, kSig_PSSetTeam, sizeof(kSig_PSSetTeam)) ||
+        !CheckBytes(kRva_UHLLUpgradeData_StaticClass, kSig_UHLLUpgradeDataStaticClass, sizeof(kSig_UHLLUpgradeDataStaticClass)) ||
+        !CheckBytes(kRva_AShooterWeapon_Hammer_StaticClass, kSig_HammerWeaponStaticClass, sizeof(kSig_HammerWeaponStaticClass)) ||
+        !CheckBytes(kRva_Dispenser_UpdatePlacement, kSig_DispenserUpdatePlacement, sizeof(kSig_DispenserUpdatePlacement)) ||
+        !CheckBytes(kRva_Dispenser_ApplyPlacement, kSig_DispenserApplyPlacement, sizeof(kSig_DispenserApplyPlacement)) ||
+        !CheckBytes(kRva_DispenserSlot638_DynSpawn, kSig_Dispenser638DynSpawn, sizeof(kSig_Dispenser638DynSpawn)) ||
+        !CheckBytes(kRva_DispenserSlot638_StructBase, kSig_Dispenser638StructBase, sizeof(kSig_Dispenser638StructBase)) ||
+        !CheckBytes(kRva_DispenserSlot638_Node, kSig_Dispenser638Node, sizeof(kSig_Dispenser638Node)) ||
+        !CheckBytes(kRva_DispenserSlot638_Sub6, kSig_Dispenser638Sub6, sizeof(kSig_Dispenser638Sub6)) ||
+        !CheckBytes(kRva_DispenserSlot638_SupplyOnly, kSig_Dispenser638SupplyOnly, sizeof(kSig_Dispenser638SupplyOnly)) ||
+        !CheckBytes(kRva_MID_SetScalarParam, kSig_MidSetScalarParam, sizeof(kSig_MidSetScalarParam)) ||
+        !CheckBytes(kRva_FCrossplayAuth_Initialize, kSig_CrossplayAuthInit, sizeof(kSig_CrossplayAuthInit)) ||
+        !CheckBytes(kRva_FCrossplayAuth_NotifyHandshakeBegin, kSig_CrossplayAuthBegin, sizeof(kSig_CrossplayAuthBegin)) ||
+        !CheckBytes(kRva_FSteamAuth_Initialize, kSig_SteamAuthInit, sizeof(kSig_SteamAuthInit)) ||
+        !CheckBytes(kRva_FSteamAuth_NotifyHandshakeBegin, kSig_SteamAuthBegin, sizeof(kSig_SteamAuthBegin)) ||
+        !CheckBytes(kRva_HandlerComponent_Initialized, kSig_HandlerCompInit, sizeof(kSig_HandlerCompInit)) ||
+        ResolveRva(kRva_VSlot_MountWeaponWidget_SetVis) == 0 ||
+        ResolveRva(kRva_VSlot_MountWeaponWidget_SetVis) + sizeof(void*) > g_gameImageSize ||
+        *reinterpret_cast<void* const*>(g_gameBase + ResolveRva(kRva_VSlot_MountWeaponWidget_SetVis)) != reinterpret_cast<void*>(g_gameBase + ResolveRva(kRva_Widget_SetVisibility))) {
         LogMsg("ERROR: Byte signature check failed (game version mismatch). Refusing to patch.");
         return false;
     }
 
     // Bind engine helper addresses
-    g_fnGetWorldMgr            = reinterpret_cast<FnPtr1>(g_gameBase + kRva_GetWorldManager);
-    g_fnGetNetMode             = reinterpret_cast<FnInt1>(g_gameBase + kRva_AActor_GetNetMode);
-    g_fnClearSeat              = reinterpret_cast<FnVoid2>(g_gameBase + kRva_ClearSeatOccupant);
-    g_fnDisablePostProcess     = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterCharacter_DisablePostProcess);
-    g_fnPawnDestroyed          = reinterpret_cast<FnVoid1>(g_gameBase + kRva_APawn_Destroyed);
-    g_fnDestroyInventory       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterCharacter_DestroyInventory);
-    g_fnSuperBeginInactive     = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AController_BeginInactive);
-    g_fnSuperFinishRestart     = reinterpret_cast<FnVoid3>(g_gameBase + kRva_AGameModeBase_FinishRestartPlayer);
-    g_fnSPCStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterPlayerController_StaticClass);
-    g_fnSPCOnRepPawn           = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterPlayerController_OnRep_Pawn);
+    g_fnGetWorldMgr            = reinterpret_cast<FnPtr1>(g_gameBase + ResolveRva(kRva_GetWorldManager));
+    g_fnGetNetMode             = reinterpret_cast<FnInt1>(g_gameBase + ResolveRva(kRva_AActor_GetNetMode));
+    g_fnClearSeat              = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_ClearSeatOccupant));
+    g_fnDisablePostProcess     = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterCharacter_DisablePostProcess));
+    g_fnOrigShooterCharDestroyed = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterCharacter_Destroyed));
+    if (CheckBytes(kRva_HUDWidget_AddIndicator, kSig_HUDWidgetAddIndicator, sizeof(kSig_HUDWidgetAddIndicator)) &&
+        CheckBytes(kRva_Nameplate_Disable, kSig_NameplateDisable, sizeof(kSig_NameplateDisable))) {
+        g_fnHUDWidgetAddIndicator = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_HUDWidget_AddIndicator));
+        g_fnNameplateDisable      = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_Nameplate_Disable));
+        LogMsg("[LAN-CLIENT] Verified UHLLHUDWidget::AddIndicator (0x%llX) & Nameplate::Disable (0x%llX)",
+            static_cast<unsigned long long>(ResolveRva(kRva_HUDWidget_AddIndicator)),
+            static_cast<unsigned long long>(ResolveRva(kRva_Nameplate_Disable)));
+    } else {
+        LogMsg("[LAN-CLIENT] WARNING: HUDWidget::AddIndicator / Nameplate::Disable signature mismatch");
+    }
+    g_fnPawnDestroyed          = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_APawn_Destroyed));
+    g_fnDestroyInventory       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterCharacter_DestroyInventory));
+    g_fnSuperBeginInactive     = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AController_BeginInactive));
+    g_fnHandlerCompInitialized = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_HandlerComponent_Initialized));
+    g_fnOrigGoreOnRegister     = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_UHLLGoreComp_OnRegister));
+    if (CheckBytes(kRva_AShooterGS_SetAllowedCheatRoles, kSig_GSSetAllowedCheatRoles, sizeof(kSig_GSSetAllowedCheatRoles))) {
+        g_fnGSSetAllowedCheatRoles = reinterpret_cast<FnSetAllowedCheatRoles>(
+            g_gameBase + ResolveRva(kRva_AShooterGS_SetAllowedCheatRoles));
+    } else {
+        LogMsg("WARNING: AShooterGameState::SetAllowedCheatRoles signature mismatch (HostSync publish disabled)");
+    }
+    g_fnSuperFinishRestart     = reinterpret_cast<FnVoid3>(g_gameBase + ResolveRva(kRva_AGameModeBase_FinishRestartPlayer));
+    g_fnSPCStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterPlayerController_StaticClass));
+    g_fnSPCOnRepPawn           = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterPlayerController_OnRep_Pawn));
 
-    g_fnOrigGameStateTick      = reinterpret_cast<FnTick>(g_gameBase + kRva_AShooterGameState_Tick);
-    g_fnGSOnRepSectors         = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterGameState_OnRep_Sectors);
-    g_fnGSStaticClass          = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterGameState_StaticClass);
-    g_fnOrigMapCompBeginPlay   = reinterpret_cast<FnVoid1>(g_gameBase + kRva_UHLLMapComponent_BeginPlay);
-    g_fnShooterCharStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterCharacter_StaticClass);
-    g_fnMapDataPlayerClass     = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLMapData_Player_StaticClass);
-    g_fnMapDataSectorClass     = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLMapData_Sector_StaticClass);
-    g_fnMapDataVehicleClass    = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLMapData_Vehicle_StaticClass);
+    g_fnOrigGameStateTick      = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_AShooterGameState_Tick));
+    g_fnGSOnRepSectors         = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterGameState_OnRep_Sectors));
+    g_fnGSStaticClass          = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterGameState_StaticClass));
+    g_fnOrigMapCompBeginPlay   = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_UHLLMapComponent_BeginPlay));
+    g_fnShooterCharStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterCharacter_StaticClass));
+    g_fnMapDataPlayerClass     = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLMapData_Player_StaticClass));
+    g_fnMapDataSectorClass     = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLMapData_Sector_StaticClass));
+    g_fnMapDataVehicleClass    = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLMapData_Vehicle_StaticClass));
 
-    g_fnOrigMapIconPlayerUpdate      = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_Player_Update);
-    g_fnOrigMapIconSeatBaseUpdate    = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_SeatBase_Update);
-    g_fnOrigMapIconHalfTrackUpdate   = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_HalfTrack_Update);
-    g_fnOrigMapIconSpawnBaseUpdate   = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_SpawnBase_Update);
-    g_fnOrigMapIconOutpostUpdate     = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_Outpost_Update);
-    g_fnOrigMapIconMobileSpawnUpdate = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_MobileSpawn_Update);
-    g_fnOrigMapIconForwardPosUpdate  = reinterpret_cast<FnMapIconUpdate>(g_gameBase + kRva_UHLLMapIcon_ForwardPos_Update);
-    g_fnGMStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterGameMode_StaticClass);
-    g_fnPSStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterPlayerState_StaticClass);
-    g_fnDynSpawnStaticClass     = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLDynamicSpawn_StaticClass);
-    g_fnSpawnPointStaticClass   = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLSpawnPoint_StaticClass);
-    g_fnCmdAbilityStaticClass    = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLCommanderAbility_StaticClass);
-    g_fnPlaceAbilityStaticClass  = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLPlacementAbility_StaticClass);
-    g_fnPlaneAbilityStaticClass  = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLPlaneAbility_StaticClass);
-    g_fnPlaneDropStaticClass     = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLPlaneDropAbility_StaticClass);
-    g_fnSpawnVehStaticClass      = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLSpawnVehicleAbility_StaticClass);
-    g_fnDiveBomberStaticClass    = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLDiveBomber_StaticClass);
-    g_fnStrafingRunStaticClass   = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLStrafingRun_StaticClass);
-    g_fnProjStrikeStaticClass    = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLProjStrike_StaticClass);
-    g_fnDropBombingRunStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AHLLDropBombingRun_StaticClass);
-    g_fnCmdAbilityActivate       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLCmdAbility_Activate);
-    g_fnPlaceAbilitySetPos       = reinterpret_cast<FnPlaceSetPos>(g_gameBase + kRva_AHLLPlaceAbility_SetPos);
-    g_fnPlaceAbilityRotate       = reinterpret_cast<FnPlaceRotate>(g_gameBase + kRva_AHLLPlaceAbility_Rotate);
-    g_fnWeaponStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterWeapon_StaticClass);
-    g_fnOrigPlacementBeginPlay   = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLPlacementAbility_BeginPlay);
-    g_fnOrigPlaneBeginPlay       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLPlaneAbility_BeginPlay);
-    g_fnOrigPlaneDropOnDrop      = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLPlaneDropAbility_OnDrop);
-    g_fnOrigActorTick            = reinterpret_cast<FnTick>(g_gameBase + kRva_AActor_Tick);
-    g_fnOrigActorBeginPlay       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AActor_BeginPlay);
-    g_fnOrigActorSetLifeSpan     = reinterpret_cast<FnTick>(g_gameBase + kRva_AActor_SetLifeSpan);
-    g_fnOrigHowitzerBeginPlay    = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLHowitzerShell_BeginPlay);
-    g_fnHowitzerExplode          = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLHowitzerShell_Explode);
-    g_fnOrigServerDeployAtSpawn  = reinterpret_cast<FnServerDeployAtSpawn>(g_gameBase + kRva_SPC_ServerDeployAtSpawn);
-    g_fnOrigServerDeploy         = reinterpret_cast<FnServerDeploy>(g_gameBase + kRva_SPC_ServerDeploy);
-    g_fnOrigSetMoveMode          = reinterpret_cast<FnSetMoveMode>(g_gameBase + kRva_UCMC_SetMovementMode);
-    g_fnOrigUSCMGetMaxSpeed      = reinterpret_cast<FnFloat1>(g_gameBase + kRva_USCM_GetMaxSpeed);
-    g_fnOrigUSCMGetMaxAccel      = reinterpret_cast<FnFloat1>(g_gameBase + kRva_USCM_GetMaxAcceleration);
-    g_fnOrigOnMoveModeChanged    = reinterpret_cast<FnSetMoveMode>(g_gameBase + kRva_AShooterChar_OnMovementModeChanged);
-    g_fnOrigDynSpawnBeginPlay    = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLDynamicSpawn_BeginPlay);
-    g_fnPrePlacedGarrisonBeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AHLLPrePlacedGarrison_BeginPlay);
-    g_fnDynSpawnSetSpawnLocs     = reinterpret_cast<FnVoid3>(g_gameBase + kRva_AHLLDynamicSpawn_SetSpawnLocs);
-    g_fnPSOnPawnRestarted        = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterPlayerState_OnPawnRestarted);
-    g_fnControllerUnPossess      = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AController_UnPossess);
-    g_fnActorDestroy             = reinterpret_cast<FnActorDestroy>(g_gameBase + kRva_AActor_Destroy);
-    g_fnBotStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterBot_StaticClass);
-    g_fnBaseWeaponGetAdjustedAim = reinterpret_cast<FnGetAdjustedAim>(g_gameBase + kRva_AShooterWeapon_GetAdjustedAim);
-    g_fnOrigBallisticGetAdjAim   = reinterpret_cast<FnGetAdjustedAim>(g_gameBase + kRva_AShooterWeaponBallistic_GetAdjAim);
-    g_fnCharOnRepHealthDelta     = reinterpret_cast<FnVoid2>(g_gameBase + kRva_AShooterChar_OnRepHealthDelta);
-    g_fnOrigSeatCanEnter         = reinterpret_cast<FnSeatCanEnter>(g_gameBase + kRva_UHLLSeat_CanEnter);
-    g_fnOrigToolSeatCanEnter     = reinterpret_cast<FnSeatCanEnter>(g_gameBase + kRva_UHLLToolSeat_CanEnter);
-    g_fnOrigSeatRoleTank         = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + kRva_SeatRole_Tank);
-    g_fnOrigSeatRoleVeh          = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + kRva_SeatRole_Veh);
-    g_fnOrigSeatRoleBase         = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + kRva_SeatRole_Base);
-    g_fnOrigSeatRoleAVeh         = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + kRva_SeatRole_AVeh);
-    g_fnOrigBotTick              = reinterpret_cast<FnTick>(g_gameBase + kRva_AShooterCharacter_Tick);
-    g_fnOrigCharTakeDamage       = reinterpret_cast<FnCharTakeDamage>(g_gameBase + kRva_AShooterChar_TakeDamage);
-    g_fnCharGetHitZone           = reinterpret_cast<FnCharGetHitZone>(g_gameBase + kRva_AShooterChar_GetHitZone);
-    g_fnSPCPlayBodyNotify        = reinterpret_cast<FnVoid2>(g_gameBase + kRva_SPC_PlayBodyNotifySound);
-    g_fnSetGlobalTimeDilation    = reinterpret_cast<FnSetGlobalTimeDilation>(g_gameBase + kRva_UGameplayStatics_SetGlobalTimeDilation);
-    g_fnGetWorldSettings         = reinterpret_cast<FnGetWorldSettings>(g_gameBase + kRva_UWorld_GetWorldSettings);
-    g_fnGSHasMatchEnded          = reinterpret_cast<FnBool1>(g_gameBase + kRva_AGameState_HasMatchEnded);
-    g_fnOrigBotIsLocallyCtrl     = reinterpret_cast<FnBool1>(g_gameBase + kRva_AShooterBot_IsLocallyControlled);
-    g_fnOrigBaseTankTick         = reinterpret_cast<FnTick>(g_gameBase + kRva_ABaseTank_Tick);
-    g_fnOrigBaseTankTakeDamage   = reinterpret_cast<FnCharTakeDamage>(g_gameBase + kRva_ABaseTank_TakeDamage);
-    g_fnOrigBaseWheeledTick      = reinterpret_cast<FnTick>(g_gameBase + kRva_ABaseWheeledVehicle_Tick);
-    g_fnOrigWheeledSub1Tick      = reinterpret_cast<FnTick>(g_gameBase + kRva_WheeledSub1_Tick);
-    g_fnOrigWheeledSub2Tick      = reinterpret_cast<FnTick>(g_gameBase + kRva_WheeledSub2_Tick);
-    g_fnOrigBaseTankBeginPlay    = reinterpret_cast<FnVoid1>(g_gameBase + kRva_ABaseTank_BeginPlay);
-    g_fnOrigSPGTick              = reinterpret_cast<FnTick>(g_gameBase + kRva_ASPG_Tick);
-    g_fnOrigBaseVehicleBeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + kRva_ABaseVehicle_BeginPlay);
-    g_fnOrigWheeledSub1BeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + kRva_WheeledSub1_BeginPlay);
-    g_fnOrigWheeledSub2BeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + kRva_WheeledSub2_BeginPlay);
-    g_fnOrigHalftrackBeginPlay   = reinterpret_cast<FnVoid1>(g_gameBase + kRva_Halftrack_BeginPlay);
-    g_fnOrigHalftrackTick        = reinterpret_cast<FnTick>(g_gameBase + kRva_Halftrack_Tick);
-    g_fnOrigDiveBomberTick       = reinterpret_cast<FnTick>(g_gameBase + kRva_DiveBomber_Tick);
-    g_fnDiveBomberDropBomb       = reinterpret_cast<FnVoid2>(g_gameBase + kRva_DiveBomber_DropBomb);
-    g_fnOrigStrafingRunTick      = reinterpret_cast<FnTick>(g_gameBase + kRva_StrafingRun_Tick);
-    g_fnStrafingRunFireBullet    = reinterpret_cast<FnVoid2>(g_gameBase + kRva_StrafingRun_FireBullet);
-    g_fnPrimSetCastShadow        = reinterpret_cast<FnSetCastShadow>(g_gameBase + kRva_Prim_SetCastShadow);
-    g_fnSceneSetVisibility       = reinterpret_cast<FnSetVisibility>(g_gameBase + kRva_Scene_SetVisibility);
-    g_fnOrigOffInitSectors       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AOffensiveGM_InitSectors);
-    g_fnOffCollectDefSectors     = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AOffensiveGM_CollectDefSectors);
-    g_fnOrigWarInitSectors       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AWarfareGM_InitSectors);
-    g_fnWarApplyCustomLayout     = reinterpret_cast<FnVoid2>(g_gameBase + kRva_AWarfareGM_ApplyCustomLayout);
-    g_fnGMMaybeReverseLayout     = reinterpret_cast<FnVoid2>(g_gameBase + kRva_AShooterGM_MaybeReverseLayout);
-    g_fnGSCaptureSector          = reinterpret_cast<FnCaptureSector>(g_gameBase + kRva_AShooterGS_CaptureSector);
-    g_fnGSUpdateCapturable       = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterGS_UpdateCapturable);
-    g_fnFTextToString            = reinterpret_cast<FnFTextToString>(g_gameBase + kRva_FText_ToString);
-    g_fnTArrayFStringResize      = reinterpret_cast<FnTArrayResize>(g_gameBase + kRva_TArrayFString_Resize);
-    g_fnTArrayWcharResize        = reinterpret_cast<FnTArrayResize>(g_gameBase + kRva_TArrayWchar_Resize);
-    g_fnOrigGMFinishMatch        = reinterpret_cast<FnGMFinishMatch>(g_gameBase + kRva_AShooterGameMode_FinishMatch);
-    g_fnWeakPtrGet               = reinterpret_cast<FnWeakPtrGet>(g_gameBase + kRva_WeakObjectPtr_Get);
-    g_fnOrigGMDefaultTimerBase   = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterGM_DefaultTimer);
-    g_fnOrigGMDefaultTimerOff    = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AOffensiveGM_DefaultTimer);
-    g_fnOrigGMDefaultTimerMultiObj = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AMultiObjGM_DefaultTimer);
-    g_fnOrigGMDefaultTimerConquest = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AConquestGM_DefaultTimer);
-    g_fnGSOnRepRemainingTime     = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterGS_OnRep_RemainingTime);
-    g_fnGMTickPostMatchStages    = reinterpret_cast<FnVoid1>(g_gameBase + kRva_AShooterGM_TickPostMatchStages);
-    g_fnGSCheckMidMatchDrop      = reinterpret_cast<FnBool1>(g_gameBase + kRva_AShooterGS_CheckMidMatchDrop);
-    g_fnGSAddMunitions           = reinterpret_cast<FnAddTeamResource>(g_gameBase + kRva_AShooterGS_AddMunitions);
-    g_fnGSAddManpower            = reinterpret_cast<FnAddTeamResource>(g_gameBase + kRva_AShooterGS_AddManpower);
-    g_fnGSAddFuel                = reinterpret_cast<FnAddTeamResource>(g_gameBase + kRva_AShooterGS_AddFuel);
-    g_fnOrigMountWeaponWidgetUpdate       = reinterpret_cast<FnMountWeaponWidgetUpdate>(g_gameBase + kRva_UHLLUseContext_MountWeapon_Update);
-    g_fnOrigUseContextContainerNativeTick = reinterpret_cast<FnUseContextContainerNativeTick>(g_gameBase + kRva_UHLLUseContextContainer_NativeTick);
-    g_fnOrigShooterCharTick               = reinterpret_cast<FnTick>(g_gameBase + kRva_AShooterCharacter_Tick);
-    g_fnWidgetGetOwningPlayerPawn         = reinterpret_cast<FnPtr1>(g_gameBase + kRva_UserWidget_GetOwningPlayerPawn);
-    g_fnDispenserWeaponStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterWeapon_Dispenser_StaticClass);
-    g_fnTaskGraphGet                      = reinterpret_cast<FnPtr0>(g_gameBase + kRva_TaskGraph_Get);
-    g_fnTaskGraphWait                     = reinterpret_cast<FnTaskGraphWait>(g_gameBase + kRva_TaskGraph_WaitUntilTaskCompletes);
-    g_fnOrigSkelSetSkeletalMesh           = reinterpret_cast<FnSkelSetSkeletalMesh>(g_gameBase + kRva_USkelMeshComp_SetSkeletalMesh);
-    g_fnOrigSkelAllocateTransform         = reinterpret_cast<FnBool1>(g_gameBase + kRva_USkelMeshComp_AllocateTransformData);
-    g_fnOrigSkelCompleteParallelAnim      = reinterpret_cast<FnSkelCompleteParallelAnim>(g_gameBase + kRva_USkelMeshComp_CompleteParallelAnim);
+    g_fnOrigMapIconPlayerUpdate      = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_Player_Update));
+    g_fnOrigMapIconSeatBaseUpdate    = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_SeatBase_Update));
+    g_fnOrigMapIconHalfTrackUpdate   = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_HalfTrack_Update));
+    g_fnOrigMapIconSpawnBaseUpdate   = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_SpawnBase_Update));
+    g_fnOrigMapIconOutpostUpdate     = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_Outpost_Update));
+    g_fnOrigMapIconMobileSpawnUpdate = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_MobileSpawn_Update));
+    g_fnOrigMapIconForwardPosUpdate  = reinterpret_cast<FnMapIconUpdate>(g_gameBase + ResolveRva(kRva_UHLLMapIcon_ForwardPos_Update));
+    g_fnGMStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterGameMode_StaticClass));
+    g_fnPSStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterPlayerState_StaticClass));
+    g_fnDynSpawnStaticClass     = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLDynamicSpawn_StaticClass));
+    g_fnSpawnPointStaticClass   = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLSpawnPoint_StaticClass));
+    g_fnCmdAbilityStaticClass    = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLCommanderAbility_StaticClass));
+    g_fnPlaceAbilityStaticClass  = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLPlacementAbility_StaticClass));
+    g_fnPlaneAbilityStaticClass  = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLPlaneAbility_StaticClass));
+    g_fnPlaneDropStaticClass     = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLPlaneDropAbility_StaticClass));
+    g_fnSpawnVehStaticClass      = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLSpawnVehicleAbility_StaticClass));
+    g_fnDiveBomberStaticClass    = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLDiveBomber_StaticClass));
+    g_fnStrafingRunStaticClass   = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLStrafingRun_StaticClass));
+    g_fnProjStrikeStaticClass    = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLProjStrike_StaticClass));
+    g_fnDropBombingRunStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLDropBombingRun_StaticClass));
+    g_fnCmdAbilityActivate       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLCmdAbility_Activate));
+    g_fnPlaceAbilitySetPos       = reinterpret_cast<FnPlaceSetPos>(g_gameBase + ResolveRva(kRva_AHLLPlaceAbility_SetPos));
+    g_fnPlaceAbilityRotate       = reinterpret_cast<FnPlaceRotate>(g_gameBase + ResolveRva(kRva_AHLLPlaceAbility_Rotate));
+    g_fnWeaponStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterWeapon_StaticClass));
+    g_fnOrigPlacementBeginPlay   = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLPlacementAbility_BeginPlay));
+    g_fnOrigPlaneBeginPlay       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLPlaneAbility_BeginPlay));
+    g_fnOrigPlaneDropOnDrop      = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLPlaneDropAbility_OnDrop));
+    g_fnOrigActorTick            = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_AActor_Tick));
+    g_fnOrigActorBeginPlay       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AActor_BeginPlay));
+    g_fnOrigActorSetLifeSpan     = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_AActor_SetLifeSpan));
+    g_fnOrigHowitzerBeginPlay    = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLHowitzerShell_BeginPlay));
+    g_fnHowitzerExplode          = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLHowitzerShell_Explode));
+    g_fnOrigServerDeployAtSpawn  = reinterpret_cast<FnServerDeployAtSpawn>(g_gameBase + ResolveRva(kRva_SPC_ServerDeployAtSpawn));
+    g_fnOrigServerDeploy         = reinterpret_cast<FnServerDeploy>(g_gameBase + ResolveRva(kRva_SPC_ServerDeploy));
+    g_fnOrigSetMoveMode          = reinterpret_cast<FnSetMoveMode>(g_gameBase + ResolveRva(kRva_UCMC_SetMovementMode));
+    g_fnOrigUSCMGetMaxSpeed      = reinterpret_cast<FnFloat1>(g_gameBase + ResolveRva(kRva_USCM_GetMaxSpeed));
+    g_fnOrigUSCMGetMaxAccel      = reinterpret_cast<FnFloat1>(g_gameBase + ResolveRva(kRva_USCM_GetMaxAcceleration));
+    g_fnOrigOnMoveModeChanged    = reinterpret_cast<FnSetMoveMode>(g_gameBase + ResolveRva(kRva_AShooterChar_OnMovementModeChanged));
+    g_fnOrigDynSpawnBeginPlay    = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLDynamicSpawn_BeginPlay));
+    g_fnPrePlacedGarrisonBeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AHLLPrePlacedGarrison_BeginPlay));
+    g_fnDynSpawnSetSpawnLocs     = reinterpret_cast<FnVoid3>(g_gameBase + ResolveRva(kRva_AHLLDynamicSpawn_SetSpawnLocs));
+    g_fnPSOnPawnRestarted        = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterPlayerState_OnPawnRestarted));
+    g_fnControllerUnPossess      = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AController_UnPossess));
+    g_fnActorDestroy             = reinterpret_cast<FnActorDestroy>(g_gameBase + ResolveRva(kRva_AActor_Destroy));
+    g_fnBotStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterBot_StaticClass));
+    g_fnBaseWeaponGetAdjustedAim = reinterpret_cast<FnGetAdjustedAim>(g_gameBase + ResolveRva(kRva_AShooterWeapon_GetAdjustedAim));
+    g_fnOrigBallisticGetAdjAim   = reinterpret_cast<FnGetAdjustedAim>(g_gameBase + ResolveRva(kRva_AShooterWeaponBallistic_GetAdjAim));
+    g_fnCharOnRepHealthDelta     = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_AShooterChar_OnRepHealthDelta));
+    g_fnOrigSeatCanEnter         = reinterpret_cast<FnSeatCanEnter>(g_gameBase + ResolveRva(kRva_UHLLSeat_CanEnter));
+    g_fnOrigToolSeatCanEnter     = reinterpret_cast<FnSeatCanEnter>(g_gameBase + ResolveRva(kRva_UHLLToolSeat_CanEnter));
+    g_fnOrigSeatRoleTank         = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + ResolveRva(kRva_SeatRole_Tank));
+    g_fnOrigSeatRoleVeh          = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + ResolveRva(kRva_SeatRole_Veh));
+    g_fnOrigSeatRoleBase         = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + ResolveRva(kRva_SeatRole_Base));
+    g_fnOrigSeatRoleAVeh         = reinterpret_cast<FnSeatRoleSupported>(g_gameBase + ResolveRva(kRva_SeatRole_AVeh));
+    g_fnOrigBotTick              = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_AShooterCharacter_Tick));
+    g_fnOrigCharTakeDamage       = reinterpret_cast<FnCharTakeDamage>(g_gameBase + ResolveRva(kRva_AShooterChar_TakeDamage));
+    g_fnCharGetHitZone           = reinterpret_cast<FnCharGetHitZone>(g_gameBase + ResolveRva(kRva_AShooterChar_GetHitZone));
+    g_fnSPCPlayBodyNotify        = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_SPC_PlayBodyNotifySound));
+    g_fnSetGlobalTimeDilation    = reinterpret_cast<FnSetGlobalTimeDilation>(g_gameBase + ResolveRva(kRva_UGameplayStatics_SetGlobalTimeDilation));
+    g_fnGetWorldSettings         = reinterpret_cast<FnGetWorldSettings>(g_gameBase + ResolveRva(kRva_UWorld_GetWorldSettings));
+    g_fnGSHasMatchEnded          = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_AGameState_HasMatchEnded));
+    g_fnOrigBotIsLocallyCtrl     = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_AShooterBot_IsLocallyControlled));
+    g_fnOrigBaseTankTick         = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_ABaseTank_Tick));
+    g_fnOrigBaseTankTakeDamage   = reinterpret_cast<FnCharTakeDamage>(g_gameBase + ResolveRva(kRva_ABaseTank_TakeDamage));
+    g_fnOrigBaseWheeledTick      = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_ABaseWheeledVehicle_Tick));
+    g_fnOrigWheeledSub1Tick      = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_WheeledSub1_Tick));
+    g_fnOrigWheeledSub2Tick      = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_WheeledSub2_Tick));
+    g_fnOrigBaseTankBeginPlay    = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_ABaseTank_BeginPlay));
+    g_fnOrigSPGTick              = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_ASPG_Tick));
+    g_fnOrigBaseVehicleBeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_ABaseVehicle_BeginPlay));
+    g_fnOrigWheeledSub1BeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_WheeledSub1_BeginPlay));
+    g_fnOrigWheeledSub2BeginPlay = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_WheeledSub2_BeginPlay));
+    g_fnOrigHalftrackBeginPlay   = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_Halftrack_BeginPlay));
+    g_fnOrigHalftrackTick        = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_Halftrack_Tick));
+    g_fnOrigDiveBomberTick       = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_DiveBomber_Tick));
+    g_fnDiveBomberDropBomb       = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_DiveBomber_DropBomb));
+    g_fnOrigStrafingRunTick      = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_StrafingRun_Tick));
+    g_fnStrafingRunFireBullet    = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_StrafingRun_FireBullet));
+    g_fnBaseTankStaticClass             = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ABaseTank_StaticClass));
+    g_fnBaseReconStaticClass            = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ABaseReconVehicle_StaticClass));
+    g_fnGarrisonStaticClass             = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AGarrison_StaticClass));
+    g_fnHowitzerShellStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLHowitzerShell_StaticClass));
+    g_fnSpgProjStaticClass              = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ASpgProjectile_StaticClass));
+    g_fnArmourWeapProjStaticClass       = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ArmourWeapProj_StaticClass));
+    g_fnArmourWeapMountedHowStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ArmourWeapMountedHow_StaticClass));
+    g_fnShooterDmgTypeStaticClass       = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_UShooterDamageType_StaticClass));
+    g_fnOrigBaseWheeledTakeDamage       = reinterpret_cast<FnCharTakeDamage>(g_gameBase + ResolveRva(kRva_ABaseWheeledVehicle_TakeDamage));
+    g_fnOrigDynSpawnTakeDamage          = reinterpret_cast<FnCharTakeDamage>(g_gameBase + ResolveRva(kRva_AHLLDynamicSpawn_TakeDamage));
+    g_fnOrigArmourWeapProjFire          = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_ArmourWeapProj_FireWeapon));
+    g_fnOrigArmourWeapMountedHowFire    = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_ArmourWeapMountedHow_FireWeapon));
+    g_fnAmmoMgrFinishLoad               = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AmmoMgr_FinishLoad));
+    g_fnArmourWeapOnLoadDone            = reinterpret_cast<FnSetCastShadow>(g_gameBase + ResolveRva(kRva_ArmourWeap_OnLoadDone));
+    g_fnOrigSPCServerSetTeam            = reinterpret_cast<FnServerSetTeam>(g_gameBase + ResolveRva(kRva_SPC_ServerSetTeam));
+    g_fnPSSetTeam                       = reinterpret_cast<FnPSSetTeam>(g_gameBase + ResolveRva(kRva_AShooterPS_SetTeam));
+    g_fnUpgradeDataStaticClass          = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_UHLLUpgradeData_StaticClass));
+    g_fnHammerWeaponStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterWeapon_Hammer_StaticClass));
+    if (CheckBytes(kRva_SPC_ToggleAdminCam, kSig_SPCToggleAdminCam, sizeof(kSig_SPCToggleAdminCam))) {
+        g_fnSPCToggleAdminCam            = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_SPC_ToggleAdminCam));
+        g_fnSPCIsDeploymentScreenVisible = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_SPC_IsDeploymentScreenVisible));
+        g_fnHUDHideDeploymentScreen      = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_HUD_HideDeploymentScreen));
+        g_fnHUDShowDeploymentScreen      = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_HUD_ShowDeploymentScreen));
+        LogMsg("[OBS-CAM] Native ToggleAdminCam + DeployScreen hooks bound cleanly (F7 / Panel toggle ready).");
+    } else {
+        LogMsg("[OBS-CAM] Warning: ToggleAdminCam signature mismatch; skipping native OBS toggle.");
+    }
+    if (CheckBytes(kRva_ArmourHealth_RepairComponent, kSig_ArmourHealthRepairComponent, sizeof(kSig_ArmourHealthRepairComponent))) {
+        g_fnArmourRepairComponent    = reinterpret_cast<FnArmourRepairComp>(g_gameBase + ResolveRva(kRva_ArmourHealth_RepairComponent));
+        g_fnArmourHealthStaticClass  = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_UHLLArmourHealthComponent_StaticClass));
+        g_fnRepairStationStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLRepairStation_StaticClass));
+        g_fnRepairWeaponStaticClass  = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterWeapon_Repair_StaticClass));
+        LogMsg("[FAST-REPAIR] Native RepairComponent + Blowtorch + RepairStation hooks bound cleanly.");
+    } else {
+        LogMsg("[FAST-REPAIR] Warning: RepairComponent signature mismatch; skipping native instant repair.");
+    }
+    g_fnOrigTimedSatchelSlot630         = reinterpret_cast<FnDispenserUpdatePlacement>(g_gameBase + ResolveRva(kRva_Dispenser_UpdatePlacement));
+    g_fnOrigTimedSatchelSlot638         = reinterpret_cast<FnDispenserApplyPlacement>(g_gameBase + ResolveRva(kRva_Dispenser_ApplyPlacement));
+    g_fnOrigDisp638DynSpawn             = reinterpret_cast<FnDispenserApplyPlacement>(g_gameBase + ResolveRva(kRva_DispenserSlot638_DynSpawn));
+    g_fnOrigDisp638StructBase           = reinterpret_cast<FnDispenserApplyPlacement>(g_gameBase + ResolveRva(kRva_DispenserSlot638_StructBase));
+    g_fnOrigDisp638Node                 = reinterpret_cast<FnDispenserApplyPlacement>(g_gameBase + ResolveRva(kRva_DispenserSlot638_Node));
+    g_fnOrigDisp638Sub6                 = reinterpret_cast<FnDispenserApplyPlacement>(g_gameBase + ResolveRva(kRva_DispenserSlot638_Sub6));
+    g_fnOrigDisp638SupplyOnly           = reinterpret_cast<FnDispenserApplyPlacement>(g_gameBase + ResolveRva(kRva_DispenserSlot638_SupplyOnly));
+    g_fnMidSetScalarParam               = reinterpret_cast<FnMidSetScalarParam>(g_gameBase + ResolveRva(kRva_MID_SetScalarParam));
+    g_fnPrimSetCastShadow        = reinterpret_cast<FnSetCastShadow>(g_gameBase + ResolveRva(kRva_Prim_SetCastShadow));
+    g_fnSceneSetVisibility       = reinterpret_cast<FnSetVisibility>(g_gameBase + ResolveRva(kRva_Scene_SetVisibility));
+    g_fnOrigOffInitSectors       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AOffensiveGM_InitSectors));
+    g_fnOffCollectDefSectors     = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AOffensiveGM_CollectDefSectors));
+    g_fnOrigWarInitSectors       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AWarfareGM_InitSectors));
+    g_fnWarApplyCustomLayout     = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_AWarfareGM_ApplyCustomLayout));
+    g_fnGMMaybeReverseLayout     = reinterpret_cast<FnVoid2>(g_gameBase + ResolveRva(kRva_AShooterGM_MaybeReverseLayout));
+    g_fnGSCaptureSector          = reinterpret_cast<FnCaptureSector>(g_gameBase + ResolveRva(kRva_AShooterGS_CaptureSector));
+    g_fnGSUpdateCapturable       = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterGS_UpdateCapturable));
+    g_fnFTextToString            = reinterpret_cast<FnFTextToString>(g_gameBase + ResolveRva(kRva_FText_ToString));
+    g_fnTArrayFStringResize      = reinterpret_cast<FnTArrayResize>(g_gameBase + ResolveRva(kRva_TArrayFString_Resize));
+    g_fnTArrayWcharResize        = reinterpret_cast<FnTArrayResize>(g_gameBase + ResolveRva(kRva_TArrayWchar_Resize));
+    g_fnOrigGMFinishMatch        = reinterpret_cast<FnGMFinishMatch>(g_gameBase + ResolveRva(kRva_AShooterGameMode_FinishMatch));
+    g_fnOrigGMPreLogin           = reinterpret_cast<FnGMPreLogin>(g_gameBase + ResolveRva(kRva_AShooterGameMode_PreLogin));
+    g_fnWeakPtrGet               = reinterpret_cast<FnWeakPtrGet>(g_gameBase + ResolveRva(kRva_WeakObjectPtr_Get));
+    g_fnOrigGMDefaultTimerBase   = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterGM_DefaultTimer));
+    g_fnOrigGMDefaultTimerOff    = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AOffensiveGM_DefaultTimer));
+    g_fnOrigGMDefaultTimerMultiObj = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AMultiObjGM_DefaultTimer));
+    g_fnOrigGMDefaultTimerConquest = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AConquestGM_DefaultTimer));
+    g_fnGSOnRepRemainingTime     = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterGS_OnRep_RemainingTime));
+    g_fnGMTickPostMatchStages    = reinterpret_cast<FnVoid1>(g_gameBase + ResolveRva(kRva_AShooterGM_TickPostMatchStages));
+    g_fnGSCheckMidMatchDrop      = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_AShooterGS_CheckMidMatchDrop));
+    g_fnGSAddMunitions           = reinterpret_cast<FnAddTeamResource>(g_gameBase + ResolveRva(kRva_AShooterGS_AddMunitions));
+    g_fnGSAddManpower            = reinterpret_cast<FnAddTeamResource>(g_gameBase + ResolveRva(kRva_AShooterGS_AddManpower));
+    g_fnGSAddFuel                = reinterpret_cast<FnAddTeamResource>(g_gameBase + ResolveRva(kRva_AShooterGS_AddFuel));
+    g_fnOrigMountWeaponWidgetUpdate       = reinterpret_cast<FnMountWeaponWidgetUpdate>(g_gameBase + ResolveRva(kRva_UHLLUseContext_MountWeapon_Update));
+    g_fnOrigUseContextContainerNativeTick = reinterpret_cast<FnUseContextContainerNativeTick>(g_gameBase + ResolveRva(kRva_UHLLUseContextContainer_NativeTick));
+    g_fnOrigShooterCharTick               = reinterpret_cast<FnTick>(g_gameBase + ResolveRva(kRva_AShooterCharacter_Tick));
+    g_fnWidgetGetOwningPlayerPawn         = reinterpret_cast<FnPtr1>(g_gameBase + ResolveRva(kRva_UserWidget_GetOwningPlayerPawn));
+    g_fnDispenserWeaponStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterWeapon_Dispenser_StaticClass));
+    g_fnTaskGraphGet                      = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_TaskGraph_Get));
+    g_fnTaskGraphWait                     = reinterpret_cast<FnTaskGraphWait>(g_gameBase + ResolveRva(kRva_TaskGraph_WaitUntilTaskCompletes));
+    g_fnOrigSkelSetSkeletalMesh           = reinterpret_cast<FnSkelSetSkeletalMesh>(g_gameBase + ResolveRva(kRva_USkelMeshComp_SetSkeletalMesh));
+    g_fnOrigSkelAllocateTransform         = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_USkelMeshComp_AllocateTransformData));
+    g_fnOrigSkelCompleteParallelAnim      = reinterpret_cast<FnSkelCompleteParallelAnim>(g_gameBase + ResolveRva(kRva_USkelMeshComp_CompleteParallelAnim));
 
     g_guobjectArrayVerified =
         CheckBytes(kRva_WeakPtrGet_NumElementsCmp, kSig_WeakPtrGet_NumElementsCmp, sizeof(kSig_WeakPtrGet_NumElementsCmp)) &&
@@ -11193,8 +16300,8 @@ bool InstallHooks() {
     // Optional performance helper bindings (strict byte-verified before enabling)
     if (CheckBytes(kRva_Widget_IsVisible, kSig_WidgetIsVisible, sizeof(kSig_WidgetIsVisible)) &&
         CheckBytes(kRva_Widget_GetParent, kSig_WidgetGetParent, sizeof(kSig_WidgetGetParent))) {
-        g_fnWidgetIsVisible = reinterpret_cast<FnBool1>(g_gameBase + kRva_Widget_IsVisible);
-        g_fnWidgetGetParent = reinterpret_cast<FnPtr1>(g_gameBase + kRva_Widget_GetParent);
+        g_fnWidgetIsVisible = reinterpret_cast<FnBool1>(g_gameBase + ResolveRva(kRva_Widget_IsVisible));
+        g_fnWidgetGetParent = reinterpret_cast<FnPtr1>(g_gameBase + ResolveRva(kRva_Widget_GetParent));
         LogMsg("PerfMapIconCull: verified UWidget::IsVisible (0x%llX) & GetParent (0x%llX)",
                static_cast<unsigned long long>(kRva_Widget_IsVisible),
                static_cast<unsigned long long>(kRva_Widget_GetParent));
@@ -11224,7 +16331,7 @@ bool InstallHooks() {
         CheckBytes(kRva_FLoadout_IsUnlockedForPlayer,     kSig_FLoadoutIsUnlocked,          sizeof(kSig_FLoadoutIsUnlocked))      &&
         CheckBytes(kRva_UHLLTeamLoadouts_GetRoleLoadouts, kSig_TeamLoadoutsGetRoleLoadouts, sizeof(kSig_TeamLoadoutsGetRoleLoadouts));
     if (g_loadoutUnlockVerified) {
-        g_fnTeamLoadoutsStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + kRva_UHLLTeamLoadouts_StaticClass);
+        g_fnTeamLoadoutsStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_UHLLTeamLoadouts_StaticClass));
     }
     LogMsg("R20 Issue #4 All-Role Loadout Unlock: verified=%d (UHLLTeamLoadouts=0x%llX FLoadout::IsUnlocked=0x%llX)",
            g_loadoutUnlockVerified ? 1 : 0,
@@ -11246,35 +16353,77 @@ bool InstallHooks() {
         CheckBytes(kRva_AShooterPCM_ClearSeatBlackout,           kSig_ShooterPCMClearBlackout,          sizeof(kSig_ShooterPCMClearBlackout))          &&
         CheckBytes(kRva_AShooterPCM_SetSeatBlackout,             kSig_ShooterPCMSetBlackout,            sizeof(kSig_ShooterPCMSetBlackout));
     if (g_tankOpticGuardVerified) {
-        g_fnTankSeatBaseStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + kRva_ATankSeatBase_StaticClass);
-        g_fnTankGunnerSeatStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + kRva_ATankGunnerSeat_StaticClass);
-        g_fnTankCommanderSeatStaticClass      = reinterpret_cast<FnPtr0>(g_gameBase + kRva_ATankCommanderSeat_StaticClass);
-        g_fnTankDriverSeatStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + kRva_ATankDriverSeat_StaticClass);
-        g_fnTankGunnerSeatUIStaticClass       = reinterpret_cast<FnPtr0>(g_gameBase + kRva_UTankGunnerSeatUI_StaticClass);
-        g_fnHLLScopeWidgetStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + kRva_UHLLScopeWidget_StaticClass);
-        g_fnPlayerCameraMgrStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + kRva_APlayerCameraManager_StaticClass);
-        g_fnShooterPlayerCameraMgrStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + kRva_AShooterPlayerCameraManager_StaticClass);
+        g_fnTankSeatBaseStaticClass           = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ATankSeatBase_StaticClass));
+        g_fnTankGunnerSeatStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ATankGunnerSeat_StaticClass));
+        g_fnTankCommanderSeatStaticClass      = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ATankCommanderSeat_StaticClass));
+        g_fnTankDriverSeatStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_ATankDriverSeat_StaticClass));
+        g_fnTankGunnerSeatUIStaticClass       = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_UTankGunnerSeatUI_StaticClass));
+        g_fnHLLScopeWidgetStaticClass         = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_UHLLScopeWidget_StaticClass));
+        g_fnPlayerCameraMgrStaticClass        = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_APlayerCameraManager_StaticClass));
+        g_fnShooterPlayerCameraMgrStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AShooterPlayerCameraManager_StaticClass));
     }
     LogMsg("R20 Issue #1 Tank Seat Optic & CameraFade Guard: verified=%d (ATankGunnerSeat=0x%llX AShooterPCM=0x%llX)",
            g_tankOpticGuardVerified ? 1 : 0,
            static_cast<unsigned long long>(kRva_ATankGunnerSeat_StaticClass),
            static_cast<unsigned long long>(kRva_AShooterPlayerCameraManager_StaticClass));
 
+    g_waterApiVerified =
+        CheckBytes(kRva_AHLLWaterVolume_ContainsPoint,         kSig_WaterContainsPoint,       sizeof(kSig_WaterContainsPoint))       &&
+        CheckBytes(kRva_AHLLWaterVolume_FindWaterVolume,       kSig_WaterFindVolume,          sizeof(kSig_WaterFindVolume))          &&
+        CheckBytes(kRva_AHLLWaterVolume_GetWaterDepth,         kSig_WaterGetDepth,            sizeof(kSig_WaterGetDepth))            &&
+        CheckBytes(kRva_AHLLWaterVolume_GetWaterPlaneHeightWS, kSig_WaterGetPlaneHeightWS,    sizeof(kSig_WaterGetPlaneHeightWS))    &&
+        CheckBytes(kRva_AHLLWaterVolume_StaticClass,           kSig_WaterVolumeStaticClass,   sizeof(kSig_WaterVolumeStaticClass))   &&
+        CheckBytes(kRva_APhysicsVolume_StaticClass,            kSig_PhysicsVolumeStaticClass, sizeof(kSig_PhysicsVolumeStaticClass)) &&
+        CheckBytes(kRva_UWorld_LineTraceSingleByChannel,       kSig_WorldLineTraceSingle,     sizeof(kSig_WorldLineTraceSingle))     &&
+        (ResolveRva(kRva_CollisionDefaultRespParam) != 0);
+    if (g_waterApiVerified) {
+        g_fnWaterVolumeStaticClass   = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_AHLLWaterVolume_StaticClass));
+        g_fnPhysicsVolumeStaticClass = reinterpret_cast<FnPtr0>(g_gameBase + ResolveRva(kRva_APhysicsVolume_StaticClass));
+        g_fnFindWaterVolume          = reinterpret_cast<FnFindWaterVolume>(g_gameBase + ResolveRva(kRva_AHLLWaterVolume_FindWaterVolume));
+        g_fnWaterContainsPoint       = reinterpret_cast<FnWaterContainsPoint>(g_gameBase + ResolveRva(kRva_AHLLWaterVolume_ContainsPoint));
+        g_fnWaterGetDepth            = reinterpret_cast<FnWaterGetDepth>(g_gameBase + ResolveRva(kRva_AHLLWaterVolume_GetWaterDepth));
+        g_fnWaterGetPlaneHeightWS    = reinterpret_cast<FnWaterGetPlaneHeightWS>(g_gameBase + ResolveRva(kRva_AHLLWaterVolume_GetWaterPlaneHeightWS));
+        g_fnWorldLineTrace           = reinterpret_cast<FnWorldLineTrace>(g_gameBase + ResolveRva(kRva_UWorld_LineTraceSingleByChannel));
+        g_pDefaultRespParam          = reinterpret_cast<const void*>(g_gameBase + ResolveRva(kRva_CollisionDefaultRespParam));
+    }
+    LogMsg("[Water] Native Water API: verified=%d (StaticClass=0x%llX FindWaterVolume=0x%llX GetDepth=0x%llX GetPlaneZ=0x%llX)",
+           g_waterApiVerified ? 1 : 0,
+           static_cast<unsigned long long>(ResolveRva(kRva_AHLLWaterVolume_StaticClass)),
+           static_cast<unsigned long long>(ResolveRva(kRva_AHLLWaterVolume_FindWaterVolume)),
+           static_cast<unsigned long long>(ResolveRva(kRva_AHLLWaterVolume_GetWaterDepth)),
+           static_cast<unsigned long long>(ResolveRva(kRva_AHLLWaterVolume_GetWaterPlaneHeightWS)));
+
     if (!HLLAI::Init(g_gameBase, LogMsg)) {
         LogMsg("ERROR: HLLAI::Init signature check failed. Refusing to patch.");
         return false;
+    }
+    if (g_waterApiVerified) {
+        HLLNav::SetWaterCheckCallback(&NavWaterCheckCallback);
     }
     if (!HLLTank::Init(g_gameBase, LogMsg)) {
         LogMsg("ERROR: HLLTank::Init signature check failed. Refusing to patch.");
         return false;
     }
+    if (g_waterApiVerified) {
+        HLLTank::SetWaterDepthCallback([](void* world, float x, float y, float z, float& outDepthCm) -> bool {
+            const WaterPointEval w = EvaluateWaterAtPointNative(world, x, y, z);
+            outDepthCm = w.depthCm;
+            return w.inWater;
+        });
+    }
+    HLLFaction::Init(g_gameBase);
+    LoadInitialPhase2SettingsFromIni();
 
     bool ok = true;
-    ok = ok && PatchVTableSlot(
-        kRva_VSlot_AShooterBot_Destroyed,
-        kRva_AShooterCharacter_Destroyed,
-        reinterpret_cast<void*>(&Hook_AShooterBot_Destroyed),
-        "AShooterBot::Destroyed");
+    for (size_t i = 0; i < sizeof(kRva_VSlots_ShooterChar_Destroyed) / sizeof(uintptr_t); ++i) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "ShooterChar[%u]::Destroyed", static_cast<unsigned>(i));
+        ok = ok && PatchVTableSlot(
+            kRva_VSlots_ShooterChar_Destroyed[i],
+            kRva_AShooterCharacter_Destroyed,
+            reinterpret_cast<void*>(&Hook_AShooterBot_Destroyed),
+            label);
+    }
 
     ok = ok && PatchVTableSlot(
         kRva_VSlot_AShooterAI_BeginInactiveState,
@@ -11301,6 +16450,37 @@ bool InstallHooks() {
             reinterpret_cast<void*>(&Hook_GameMode_FinishMatch),
             label);
     }
+
+    for (size_t i = 0; i < sizeof(kRva_VSlots_GameMode_PreLogin) / sizeof(uintptr_t); ++i) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "GameMode[%u]::PreLogin", static_cast<unsigned>(i));
+        ok = ok && PatchVTableSlot(
+            kRva_VSlots_GameMode_PreLogin[i],
+            kRva_AShooterGameMode_PreLogin,
+            reinterpret_cast<void*>(&Hook_GameMode_PreLogin),
+            label);
+    }
+
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_CrossplayAuth_Init,
+        kRva_FCrossplayAuth_Initialize,
+        reinterpret_cast<void*>(&Hook_CrossplayAuth_Init),
+        "FCrossplayAuthHandlerComponent::Initialize");
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_CrossplayAuth_Begin,
+        kRva_FCrossplayAuth_NotifyHandshakeBegin,
+        reinterpret_cast<void*>(&Hook_CrossplayAuth_Begin),
+        "FCrossplayAuthHandlerComponent::NotifyHandshakeBegin");
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_SteamAuth_Init,
+        kRva_FSteamAuth_Initialize,
+        reinterpret_cast<void*>(&Hook_SteamAuth_Init),
+        "FSteamAuthHandlerComponent::Initialize");
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_SteamAuth_Begin,
+        kRva_FSteamAuth_NotifyHandshakeBegin,
+        reinterpret_cast<void*>(&Hook_SteamAuth_Begin),
+        "FSteamAuthHandlerComponent::NotifyHandshakeBegin");
 
     for (size_t i = 0; i < sizeof(kRva_VSlots_GMDefaultTimer_Base) / sizeof(uintptr_t); ++i) {
         char label[64];
@@ -11504,10 +16684,22 @@ bool InstallHooks() {
         "AShooterBot::Tick");
 
     ok = ok && PatchVTableSlot(
+        kRva_VSlot_UHLLGoreComp_OnRegister,
+        kRva_UHLLGoreComp_OnRegister,
+        reinterpret_cast<void*>(&Hook_UHLLGoreComponent_OnRegister),
+        "UHLLGoreComponent::OnRegister");
+
+    ok = ok && PatchVTableSlot(
         kRva_VSlot_AShooterBot_TakeDamage,
         kRva_AShooterChar_TakeDamage,
         reinterpret_cast<void*>(&Hook_AShooterBot_TakeDamage),
         "AShooterBot::TakeDamage");
+
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_DispenserBase_BeginPlay,
+        kRva_AActor_BeginPlay,
+        reinterpret_cast<void*>(&Hook_DispenserBase_BeginPlay),
+        "DispenserBase::BeginPlay");
 
     for (size_t i = 0; i < sizeof(kRva_VSlots_DispenserStructure_BeginPlay) / sizeof(uintptr_t); ++i) {
         char label[64];
@@ -11518,6 +16710,57 @@ bool InstallHooks() {
             reinterpret_cast<void*>(&Hook_DispenserStructure_BeginPlay),
             label);
     }
+
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_SPC_ServerSetTeam,
+        kRva_SPC_ServerSetTeam,
+        reinterpret_cast<void*>(&Hook_SPC_ServerSetTeam),
+        "AShooterPlayerController::ServerSetTeam");
+
+    for (size_t i = 0; i < sizeof(kRva_VSlots_Dispenser638_DynSpawn) / sizeof(uintptr_t); ++i) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "DispenserDynSpawn[%u]::Slot638", static_cast<unsigned>(i));
+        ok = ok && PatchVTableSlot(
+            kRva_VSlots_Dispenser638_DynSpawn[i],
+            kRva_DispenserSlot638_DynSpawn,
+            reinterpret_cast<void*>(&Hook_Disp638_DynSpawn),
+            label);
+    }
+    for (size_t i = 0; i < sizeof(kRva_VSlots_Dispenser638_StructBase) / sizeof(uintptr_t); ++i) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "DispenserStructBase[%u]::Slot638", static_cast<unsigned>(i));
+        ok = ok && PatchVTableSlot(
+            kRva_VSlots_Dispenser638_StructBase[i],
+            kRva_DispenserSlot638_StructBase,
+            reinterpret_cast<void*>(&Hook_Disp638_StructBase),
+            label);
+    }
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_Dispenser638_Node,
+        kRva_DispenserSlot638_Node,
+        reinterpret_cast<void*>(&Hook_Disp638_Node),
+        "DispenserNode::Slot638");
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_Dispenser638_Sub6,
+        kRva_DispenserSlot638_Sub6,
+        reinterpret_cast<void*>(&Hook_Disp638_Sub6),
+        "DispenserSub6::Slot638");
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_Dispenser638_SupplyOnly,
+        kRva_DispenserSlot638_SupplyOnly,
+        reinterpret_cast<void*>(&Hook_Disp638_SupplyOnly),
+        "DispenserSupplyOnly::Slot638");
+
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_TimedSatchel_Slot630,
+        kRva_Dispenser_UpdatePlacement,
+        reinterpret_cast<void*>(&Hook_TimedSatchel_Slot630),
+        "TimedSatchel::Slot630");
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_TimedSatchel_Slot638,
+        kRva_Dispenser_ApplyPlacement,
+        reinterpret_cast<void*>(&Hook_TimedSatchel_Slot638),
+        "TimedSatchel::Slot638");
 
     for (size_t i = 0; i < sizeof(kRva_VSlots_DynamicSpawn_BeginPlay) / sizeof(uintptr_t); ++i) {
         char label[64];
@@ -11612,6 +16855,38 @@ bool InstallHooks() {
             reinterpret_cast<void*>(&Hook_BaseTank_TakeDamage),
             label);
     }
+
+    for (size_t i = 0; i < sizeof(kRva_VSlots_WheeledVehicle_TakeDamage) / sizeof(uintptr_t); ++i) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "WheeledVehicle[%u]::TakeDamage", static_cast<unsigned>(i));
+        ok = ok && PatchVTableSlot(
+            kRva_VSlots_WheeledVehicle_TakeDamage[i],
+            kRva_ABaseWheeledVehicle_TakeDamage,
+            reinterpret_cast<void*>(&Hook_BaseWheeledVehicle_TakeDamage),
+            label);
+    }
+
+    for (size_t i = 0; i < sizeof(kRva_VSlots_DynamicSpawn_TakeDamage) / sizeof(uintptr_t); ++i) {
+        char label[64];
+        std::snprintf(label, sizeof(label), "DynamicSpawn[%u]::TakeDamage", static_cast<unsigned>(i));
+        ok = ok && PatchVTableSlot(
+            kRva_VSlots_DynamicSpawn_TakeDamage[i],
+            kRva_AHLLDynamicSpawn_TakeDamage,
+            reinterpret_cast<void*>(&Hook_DynamicSpawn_TakeDamage),
+            label);
+    }
+
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_ArmourWeapProj_FireWeapon,
+        kRva_ArmourWeapProj_FireWeapon,
+        reinterpret_cast<void*>(&Hook_ArmourWeapProj_FireWeapon),
+        "AHLLArmourWeapon_Projectile::FireWeapon");
+
+    ok = ok && PatchVTableSlot(
+        kRva_VSlot_ArmourWeapMountedHow_Fire,
+        kRva_ArmourWeapMountedHow_FireWeapon,
+        reinterpret_cast<void*>(&Hook_ArmourWeapMountedHow_FireWeapon),
+        "AHLLArmourWeapon_MountedHowitzer::FireWeapon");
 
     ok = ok && PatchVTableSlot(
         kRva_VSlot_AShooterBot_SetLifeSpan,
@@ -11749,6 +17024,158 @@ bool InstallHooks() {
             label);
     }
 
+    // Offline Engagement Bypass (Epic + Offline Steam: allow DirectoryService boot setup to complete normally
+    // AND even if 100% offline/blocked still broadcast setup-complete via OnBackendDataRetrieved, then mark
+    // DirectoryService + Xplay Auth READY on Press Any Button so neither offline Steam nor Epic's offline shim
+    // ever triggers "A network error has occurred"!)
+    if (CheckBytes(kRva_UDirSvcSetup_OnBackendRetrieved, kSig_OnBackendRetrieved, sizeof(kSig_OnBackendRetrieved)) &&
+        CheckBytes(kRva_ClientEngage_CustomTick_DirChk,  kSig_CustomTickDirChk,   sizeof(kSig_CustomTickDirChk))   &&
+        CheckBytes(kRva_ClientEngage_PreTravel_T17Guard, kSig_PreTravelT17Guard,  sizeof(kSig_PreTravelT17Guard))  &&
+        CheckBytes(kRva_ClientEngage_SetupXplay,         kSig_SetupXplay,         sizeof(kSig_SetupXplay))         &&
+        CheckBytes(kRva_ClientEngage_OnXplaySetupFailed, kSig_OnXplaySetupFailed, sizeof(kSig_OnXplaySetupFailed))) {
+        static constexpr uint8_t kPatch_Nop2[2]        = { 0x90, 0x90 };
+        static constexpr uint8_t kPatch_Nop16[16]      = {
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        };
+        static constexpr uint8_t kPatch_MovEcx2Nop3[8] = { 0xB9, 0x02, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90 };
+        static constexpr uint8_t kPatch_XplayReady[11] = { 0xC7, 0x81, 0xD8, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xC3 };
+        static constexpr uint8_t kPatch_Status2[1]     = { 0x02 };
+        const bool engOk =
+            PatchCodeBytes(kRva_UDirSvcSetup_OnBackendRetrieved, 2,  kPatch_Nop2,        sizeof(kPatch_Nop2),        "UDirectoryServiceSetupSubsystem::OnBackendDataRetrieved") &&
+            PatchCodeBytes(kRva_ClientEngage_CustomTick_DirChk,  10, kPatch_MovEcx2Nop3, sizeof(kPatch_MovEcx2Nop3), "FClientUserEngagementSubsystemDesktop::CustomTick(DirReady)") &&
+            PatchCodeBytes(kRva_ClientEngage_PreTravel_T17Guard, 0,  kPatch_Nop16,       sizeof(kPatch_Nop16),       "FClientUserEngagementSubsystemDesktop::HandlePreClientTravelModify(EosId)") &&
+            PatchCodeBytes(kRva_ClientEngage_SetupXplay,         0,  kPatch_XplayReady,  sizeof(kPatch_XplayReady),  "FClientUserEngagementSubsystemDesktop::SetupXplay") &&
+            PatchCodeBytes(kRva_ClientEngage_OnXplaySetupFailed, 6,  kPatch_Status2,     sizeof(kPatch_Status2),     "FClientUserEngagementSubsystemDesktop::OnXplaySetupFailed");
+        LogMsg("Offline Engagement Bypass (Epic+Steam): %s (DirRetr=0x%llX DirChk=0x%llX PreTravel=0x%llX SetupXplay=0x%llX)",
+            engOk ? "OK" : "PARTIAL",
+            static_cast<unsigned long long>(ResolveRva(kRva_UDirSvcSetup_OnBackendRetrieved)),
+            static_cast<unsigned long long>(ResolveRva(kRva_ClientEngage_CustomTick_DirChk)),
+            static_cast<unsigned long long>(ResolveRva(kRva_ClientEngage_PreTravel_T17Guard)),
+            static_cast<unsigned long long>(ResolveRva(kRva_ClientEngage_SetupXplay)));
+    } else {
+        LogMsg("WARNING: Offline Engagement Bypass signature mismatch (skipped)");
+    }
+
+    // Full Loadout Deploy + All Cosmetics/DLC Unlock:
+    // Patch ONLY the 7 exact CALL UHLLFunctionLibrary::IsRunningPlaytest sites inside UHLLCosmeticManager
+    // and FLoadout (`E8 rel32` -> `B8 01 00 00 00` = `mov eax, 1`). Unlocks ALL loadouts (all 17 roles,
+    // passes Server_ValidateDeployOptions with zero deploy countdown hang) AND ALL cosmetics (Uniforms,
+    // Helmets, Heads, Weapon/Vehicle Skins, DLCs) while leaving Blueprint/Stats/Achievements callers intact!
+    {
+        struct UnlockCallSite { uintptr_t rva; const uint8_t* sig; const char* name; };
+        const UnlockCallSite kSites[7] = {
+            { kRva_Call_CosmCheckDLC_IsPlaytest,      kSig_CallCosmCheckDLC,      "CosmeticManager::CheckDLCEntitlement" },
+            { kRva_Call_CosmQueryVis1_IsPlaytest,     kSig_CallCosmQueryVis1,     "CosmeticManager::QueryVisibility#1" },
+            { kRva_Call_CosmQueryVis2_IsPlaytest,     kSig_CallCosmQueryVis2,     "CosmeticManager::QueryVisibility#2" },
+            { kRva_Call_CosmMetRoleLvl_IsPlaytest,    kSig_CallCosmMetRoleLvl,    "Cosmetic::MetRoleLevelRequirements" },
+            { kRva_Call_LoadoutCanUse_IsPlaytest,     kSig_CallLoadoutCanUse,     "FLoadout::CanPlayerUseItem" },
+            { kRva_Call_LoadoutMetPlrLvl_IsPlaytest,  kSig_CallLoadoutMetPlrLvl,  "FLoadout::MetPlayerLevelRequirement" },
+            { kRva_Call_LoadoutMetRoleLvl_IsPlaytest, kSig_CallLoadoutMetRoleLvl, "FLoadout::MetRoleLevelRequirement" },
+        };
+        static constexpr uint8_t kPatch_MovEax1[5] = { 0xB8, 0x01, 0x00, 0x00, 0x00 };
+        int matched = 0, patched = 0;
+        for (int i = 0; i < 7; ++i) {
+            if (CheckBytes(kSites[i].rva, kSites[i].sig, 16)) {
+                ++matched;
+                if (PatchCodeBytes(kSites[i].rva, 0, kPatch_MovEax1, sizeof(kPatch_MovEax1), kSites[i].name)) {
+                    ++patched;
+                }
+            } else {
+                LogMsg("WARNING: Unlock call-site signature mismatch: %s (RVA=0x%llX)",
+                    kSites[i].name, static_cast<unsigned long long>(ResolveRva(kSites[i].rva)));
+            }
+        }
+        LogMsg("Full Loadouts & Cosmetics Unlock (7 targeted sites): %d/%d patched", patched, matched);
+    }
+
+    // OBS AdminCam RconLog NULL-pointer crash guard (Steam 0x00B08090 / Epic 0x00B080A0):
+    // Prevents LeaveAdminCamera (on Leave Server / Quit / Death / Map Travel) and Server_AdminCamera (LAN client)
+    // from calling EnterCriticalSection(NULL) when DedicatedServer-only FHLLRconLog is uninitialized on ListenServer!
+    if (CheckBytes(kRva_RconLog_LogAdminCam, kSig_RconLogAdminCam, sizeof(kSig_RconLogAdminCam))) {
+        static constexpr uint8_t kPatch_Ret[1] = { 0xC3 };
+        const bool obsLogSkipOk = PatchCodeBytes(kRva_RconLog_LogAdminCam, 0,
+            kPatch_Ret, sizeof(kPatch_Ret), "FHLLRconLog::LogAdminCamera(ListenServerNullGuard)");
+        LogMsg("[OBS-CAM] RconLog null-crash guard: %s (RVA=0x%llX)",
+            obsLogSkipOk ? "OK" : "FAILED",
+            static_cast<unsigned long long>(ResolveRva(kRva_RconLog_LogAdminCam)));
+    } else {
+        LogMsg("[OBS-CAM] WARNING: FHLLRconLog::LogAdminCamera signature mismatch (skipped)");
+    }
+
+    // Cross-platform Steam<->Epic LAN/PvE ListenServer crash guard (Steam 0x00B30050 / Epic 0x00B30B40):
+    // Prevents FUserManagerEOS::QueryUserInfo from blind-casting a joining Steam client's FUniqueNetIdSteam
+    // as FUniqueNetIdEOS inside AShooterGameMode::CheckPlayerGlobalBanStatus!
+    if (CheckBytes(kRva_AShooterGM_CheckGlobalBanStatus, kSig_GMCheckGlobalBanStatus,
+                   sizeof(kSig_GMCheckGlobalBanStatus))) {
+        static constexpr uint8_t kPatch_Ret[1] = { 0xC3 };
+        const bool banSkipOk = PatchCodeBytes(kRva_AShooterGM_CheckGlobalBanStatus, 0,
+            kPatch_Ret, sizeof(kPatch_Ret), "AShooterGameMode::CheckPlayerGlobalBanStatus(OfflineSkip)");
+        LogMsg("Cross-platform CheckPlayerGlobalBanStatus skip: %s (RVA=0x%llX)",
+            banSkipOk ? "OK" : "FAILED",
+            static_cast<unsigned long long>(ResolveRva(kRva_AShooterGM_CheckGlobalBanStatus)));
+    } else {
+        LogMsg("WARNING: AShooterGameMode::CheckPlayerGlobalBanStatus signature mismatch (skipped)");
+    }
+
+    // ListenServer PlayerMapReplicator Activation (Steam 0x00A96BE6 / Epic 0x00A96BF6):
+    // Vanilla AHLLMapData_Player::SetUsePlayerMapReplicator gates on `GetNetMode() == NM_DedicatedServer (1)`,
+    // preventing remote LAN/PvE clients from receiving any friendly or enemy infantry icons on the tactical map!
+    // Patching `cmp eax, 1; jne +0x83` -> `nop; test al, 3; jpe +0x83` activates PlayerMapReplicator on BOTH
+    // NM_DedicatedServer (1) and NM_ListenServer (2), while skipping NM_Standalone (0) and NM_Client (3).
+    if (CheckBytes(kRva_MapDataPlayer_SetUseMapRep_NetMode, kSig_MapDataPlayer_SetUseMapRep_NetMode,
+                   sizeof(kSig_MapDataPlayer_SetUseMapRep_NetMode))) {
+        static constexpr uint8_t kPatch_AllowListenMapRep[9] = {
+            0x90, 0xA8, 0x03, 0x0F, 0x8A, 0x83, 0x00, 0x00, 0x00,
+        };
+        const bool repOk = PatchCodeBytes(kRva_MapDataPlayer_SetUseMapRep_NetMode, 0,
+            kPatch_AllowListenMapRep, sizeof(kPatch_AllowListenMapRep),
+            "AHLLMapData_Player::SetUsePlayerMapReplicator(ListenServer)");
+        LogMsg("ListenServer PlayerMapReplicator patch: %s (RVA=0x%llX)",
+            repOk ? "OK" : "FAILED",
+            static_cast<unsigned long long>(ResolveRva(kRva_MapDataPlayer_SetUseMapRep_NetMode)));
+    } else {
+        LogMsg("WARNING: PlayerMapReplicator NetMode signature mismatch (skipped)");
+    }
+
+    // UHLLGoreComponent::SetBloodTrailState null DismembermentData (+0xB0) crash guard (Steam 0x00B95A30 / Epic 0x00B966B0):
+    // Eliminates client-join EXCEPTION_ACCESS_VIOLATION (reading 0x00000040) in UpdateTrail_Bleeding,
+    // UpdateTrail_Dismemberment, and SpawnBloodPool on replicated AShooterBot pawns while leaving human gore untouched.
+    if (CheckBytes(kRva_UHLLGoreComp_SetBloodTrailState, kSig_GoreCompSetBloodTrailState,
+                   sizeof(kSig_GoreCompSetBloodTrailState))) {
+        const uintptr_t fnRva = ResolveRva(kRva_UHLLGoreComp_SetBloodTrailState);
+        const uint8_t* fnAddr = reinterpret_cast<const uint8_t*>(g_gameBase + fnRva);
+        void* tramp = VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (tramp) {
+            auto* tb = reinterpret_cast<uint8_t*>(tramp);
+            // Copy first 17 position-independent prologue bytes + absolute jump back to fnAddr + 17
+            std::memcpy(tb, fnAddr, 17);
+            tb[17] = 0xFF; tb[18] = 0x25; tb[19] = 0x00; tb[20] = 0x00; tb[21] = 0x00; tb[22] = 0x00;
+            const uint64_t resumeAddr = reinterpret_cast<uint64_t>(fnAddr + 17);
+            std::memcpy(tb + 23, &resumeAddr, 8);
+            FlushInstructionCache(GetCurrentProcess(), tb, 32);
+            g_trampSetBloodTrail       = tramp;
+            g_fnOrigSetBloodTrailState = reinterpret_cast<FnSetBloodTrailState>(tramp);
+
+            uint8_t detour[17];
+            detour[0] = 0xFF; detour[1] = 0x25; detour[2] = 0x00; detour[3] = 0x00; detour[4] = 0x00; detour[5] = 0x00;
+            const uint64_t hookAddr = reinterpret_cast<uint64_t>(&Hook_UHLLGoreComponent_SetBloodTrailState);
+            std::memcpy(detour + 6, &hookAddr, 8);
+            detour[14] = 0x90; detour[15] = 0x90; detour[16] = 0x90;
+            const bool goreOk = PatchCodeBytes(kRva_UHLLGoreComp_SetBloodTrailState, 0,
+                detour, sizeof(detour), "UHLLGoreComponent::SetBloodTrailState(NullGuard)");
+            if (!goreOk) {
+                g_fnOrigSetBloodTrailState = nullptr;
+                VirtualFree(g_trampSetBloodTrail, 0, MEM_RELEASE);
+                g_trampSetBloodTrail = nullptr;
+            }
+            LogMsg("UHLLGoreComponent::SetBloodTrailState null-data guard: %s (RVA=0x%llX)",
+                goreOk ? "OK" : "FAILED", static_cast<unsigned long long>(fnRva));
+        }
+    } else {
+        LogMsg("WARNING: UHLLGoreComponent::SetBloodTrailState signature mismatch (skipped)");
+    }
+
     if (!ok) {
         LogMsg("ERROR: One or more VTable patches failed; rolling back.");
         RestoreAllPatches();
@@ -11757,7 +17184,8 @@ bool InstallHooks() {
 
     g_installed = true;
     SetFixEnvFlag("1");
-    LogMsg("SUCCESS: Installed %u VTable hooks (HLL_BOTFIX_ACTIVE=1).", static_cast<unsigned>(g_patchCount));
+    LogMsg("SUCCESS: Installed %u VTable hooks + %u code patches (HLL_BOTFIX_ACTIVE=1).",
+        static_cast<unsigned>(g_patchCount), static_cast<unsigned>(g_codePatchCount));
     return true;
 }
 
@@ -11856,7 +17284,7 @@ __declspec(dllexport) void uninstall_mod(void* mod) {
         static_cast<long long>(tk.turretUpdates),
         tk.maxFwdSpeedCms,
         tk.maxEngineRpm);
-    LogMsg("HLLBotFix uninstall summary: botLocalSup=%lld botAudio3P=%lld corpseFast=%lld mapCull=%lld autoLayout=%lld autoAdvance=%lld timerTicks=%lld timerEnds=%lld pinnedAssets=%lld mountUiBlk=%lld mountCtxScrub=%lld mountCharScrub=%lld dispCtxScrub=%lld skelCstRepair=%lld loadoutsUnl=%lld tankFadeClr=%lld vehIgnClamp=%lld clearTk=%lld multiDive=%lld multiStrafe=%lld cmdMax=%d",
+    LogMsg("HLLBotFix uninstall summary: botLocalSup=%lld botAudio3P=%lld corpseFast=%lld mapCull=%lld autoLayout=%lld autoAdvance=%lld timerTicks=%lld timerEnds=%lld pinnedAssets=%lld mountUiBlk=%lld mountCtxScrub=%lld mountCharScrub=%lld dispCtxScrub=%lld skelCstRepair=%lld loadoutsUnl=%lld tankFadeClr=%lld vehIgnClamp=%lld clearTk=%lld multiDive=%lld multiStrafe=%lld cmdMax=%d tkGodBlk=%lld grDmgBlk=%lld grDmgAlw=%lld tkNoRel=%lld teamSw=%lld upgZero=%lld hamFast=%lld disp638=%lld satFree=%lld",
         static_cast<long long>(g_botLocalCtrlSuppressed),
         static_cast<long long>(g_botAudioCache3PForced),
         static_cast<long long>(g_corpseFastCleanups),
@@ -11877,8 +17305,19 @@ __declspec(dllexport) void uninstall_mod(void* mod) {
         static_cast<long long>(g_clearTanksCalls),
         static_cast<long long>(g_multiDiveBombCalls),
         static_cast<long long>(g_multiStrafeCalls),
-        g_cfgCmdMaxStrikes);
+        g_cfgCmdMaxStrikes,
+        static_cast<long long>(g_playerTankGodBlocks),
+        static_cast<long long>(g_grBombTankBlocks),
+        static_cast<long long>(g_grBombTankAllows),
+        static_cast<long long>(g_playerTankAmmoNoReloadShots),
+        static_cast<long long>(g_freeTeamSwitchCalls),
+        static_cast<long long>(g_freeBuildUpgradeDataCount),
+        static_cast<long long>(g_freeBuildHammerFastCount),
+        static_cast<long long>(g_freeBuildSlot638Count),
+        static_cast<long long>(g_freeSatchelPlaceCount));
     UnpinAllMatchAssets("uninstall_mod");
+    HLLNav::SetWaterCheckCallback(nullptr);
+    ResetWaterAndGrSiteState(true);
     HLLNav::FlushDiskCache(true);
     HLLTank::Reset();
     HLLAI::Reset();

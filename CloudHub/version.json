@@ -1,0 +1,11 @@
+{
+    "version": "1.0.2",
+    "releaseDate": "2026-12-30",
+    "title": "《人间地狱》单机离线整合包 v1.0.2 (Steam / Epic 通用)",
+    "notes": "1. 新增防崩溃/强退设置与协议保护（SettingsGuard）：启动前与局内实时原子备份 GameUserSettings.ini / Input.ini / ProgressionData.sav，游戏崩溃或强退清空/重置配置后下次启动自动无损恢复，彻底告别重复弹协议与设置丢失\n2. 修复联机三大核心问题：客机现可正常显示全部友军 Bot 头顶 3D 队友标识；彻底修复客机视角 Bot 空中浮空 ~88cm 问题（CDO + 实机精准落地，保留原生斜坡/蹲伏平滑）；拦截全部 3 处 AShooterCharacter::Destroyed 虚表槽并隔离多玩家部署看门狗，彻底修复客机重新部署导致房主卡死在地图界面的 BUG\n3. 优化坦克会战体验：交战期间（近 18 秒开火/受击/交火状态/锁定敌坦或 350m 交战半径内）严禁自动将坦克刷回防御点；刷车点收紧至黑圈外四格边缘 205–365m 紧凑环形带，杜绝过度分散；启动器支持分别独立调整阵营 1 / 阵营 2 坦克数量（如 6v3 非对称对局）\n4. 精简局域网/云中转联机教程为启动器一键流程，并移除旧版 启动PvE服务器.bat\n5. 完整保留坦克会战 5 车种勾选、遭遇战满编刷兵、AI 奔跑朝向修正、AI 坦克打击软皮载具、取消 Bot 数量上限、观察者视角（F7）、丧尸模式、全解锁与自动检查更新（问题反馈请加群 1127988475）",
+    "downloadUrl": "/download/HLL-Offline-Solo-Release.zip",
+    "fileName": "HLL-Offline-Solo-Release.zip",
+    "sha256": "c7de0e4486579fe53b358260528a0b3571d04adfb22cc1a734e439a7dcaa71cb",
+    "forceUpdate": false,
+    "fileSize": 10026717
+}

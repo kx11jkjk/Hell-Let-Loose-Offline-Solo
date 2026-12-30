@@ -42,6 +42,7 @@ struct TeamAnchorCache {
     bool                            isDefending       = false;
     bool                            seededSpearhead   = false;
     bool                            seededDefense     = false;
+    bool                            seededTankBattle  = false;
     uint8_t                         sectorIdx         = 255;
     FVector                         seedObjPos{};
     bool                            objGroundSnapped  = false;
@@ -94,8 +95,20 @@ struct RedeployEntry {
 };
 constexpr size_t kMaxRedeployQueue = 8;
 
+struct TeamSpgAnchorCache {
+    bool                       initialized  = false;
+    bool                       scanComplete = false;
+    uint8_t                    sectorIdx    = 255;
+    FVector                    seedObjPos{};
+    float                      minRangeCm   = 10000.0f;
+    float                      maxRangeCm   = 60000.0f;
+    size_t                     candIdx      = 0;
+    std::vector<RawAnchorCand> rawCands;
+};
+
 ArmorBlackboard                              g_bb[3]{}; // index 1=Axis, 2=Allies
 TeamAnchorCache                              g_cache[3]{};
+TeamSpgAnchorCache                           g_spgCache[3]{};
 std::unordered_map<void*, TankDirectorRecord> g_records;
 std::vector<RedeployEntry>                   g_redeployQueue;
 
@@ -126,6 +139,45 @@ float    g_sectorJustFellUntil[3]     = { 0.0f, 0.0f, 0.0f };
 float    g_lastTeamRearRedepAt[3]     = { -999.0f, -999.0f, -999.0f };
 FVector  g_teamDefPos[3]{};
 bool     g_teamHasDefPos[3]           = { false, false, false };
+
+// Dedicated Pure Tank Battle Mode Director IPC (tank_battle_plan.txt)
+wchar_t            g_tbPlanPath[MAX_PATH]   = {};
+uint32_t           g_tbPlanSeq              = 0;
+float              g_nextTbPlanAt           = -1.0f;
+float              g_nextTbLogAt            = -1.0f;
+bool               g_prevTankBattleMode     = false;
+int                g_tbLastTarget[3]        = { 0, 5, 5 };
+int                g_tbLastHeavyPct[3]      = { 0, 35, 35 };
+std::vector<float> g_tbTeamKillTimes[3];
+
+void WriteTankBattlePlanFile(const TankBattleTeamPlan plans[3]) {
+    if (g_tbPlanPath[0] == L'\0') return;
+    g_tbPlanSeq++;
+    char buf[384];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "%u|%d|%d|%d|%d|%.0f|%d|%.2f|%d|%d|%d|%d|%.0f|%d|%.2f\n",
+        g_tbPlanSeq,
+        plans[1].targetTanks, plans[1].lightPct, plans[1].medPct, plans[1].heavyPct,
+        plans[1].respawnSec, plans[1].surge ? 1 : 0, plans[1].dominance,
+        plans[2].targetTanks, plans[2].lightPct, plans[2].medPct, plans[2].heavyPct,
+        plans[2].respawnSec, plans[2].surge ? 1 : 0, plans[2].dominance);
+    if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return;
+
+    wchar_t tmpPath[MAX_PATH] = {};
+    std::swprintf(tmpPath, MAX_PATH, L"%ls.tmp", g_tbPlanPath);
+    HANDLE h = CreateFileW(tmpPath, GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    const BOOL ok = WriteFile(h, buf, static_cast<DWORD>(n), &wr, nullptr);
+    CloseHandle(h);
+    if (ok && wr == static_cast<DWORD>(n)) {
+        MoveFileExW(tmpPath, g_tbPlanPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    } else {
+        DeleteFileW(tmpPath);
+    }
+}
 
 void WriteArmorBalanceFile(uint8_t needTeam, const char* reason, float score, const FVector& domPos) {
     if (g_balancePath[0] == L'\0') return;
@@ -251,7 +303,7 @@ void UpdateTeamWatchAxis(uint8_t team,
     float liveX = 0.0f, liveY = 0.0f, liveW = 0.0f;
     if (!tankIgnoreArmor) {
         for (const auto& lt : liveTanks) {
-            if (lt.team != oppTeam || !lt.alive) continue;
+            if (lt.team != oppTeam || !lt.alive || lt.isSpg) continue;
             const float dx = lt.pos.X - refOrigin.X;
             const float dy = lt.pos.Y - refOrigin.Y;
             const float d = std::hypot(dx, dy);
@@ -303,7 +355,7 @@ void EvaluateTankRedeploys(uint8_t team,
                            const HLLAI::TeamBattleIntel& intel,
                            const std::vector<CachedTank>& liveTanks,
                            const std::vector<TankDirectorFeedback>& feedbacks,
-                           float bbDt, float now) {
+                           float bbDt, float now, bool tankBattleMode) {
     const auto& bb = g_bb[team];
     const bool hasDef = intel.valid && (intel.defSector != 255);
     const FVector defPos = hasDef ? FVector{ intel.defPos[0], intel.defPos[1], intel.defPos[2] } : FVector{};
@@ -353,10 +405,11 @@ void EvaluateTankRedeploys(uint8_t team,
     }
 
     const bool canSectorDefRedep   = bb.isDefendingTeam && hasDef;
-    const int   tankSpawnDistM     = std::clamp(HLLAI::GetConfig().tankSpawnDistM, 150, 600);
-    const float rearNoProgThreshCm = std::max(28000.0f, static_cast<float>(tankSpawnDistM + 80) * 100.0f);
-    const float farRearThreshCm    = std::max(52000.0f, static_cast<float>(tankSpawnDistM + 160) * 100.0f);
-    const float hqBackoffDistCm    = std::max(60000.0f, farRearThreshCm + 8000.0f);
+    // Round 4: ANY regular tank stuck >200m from objective for 55s without 40m net progress
+    // (or >420m far rear for 85s) redeploys directly beside the frontline-closest friendly rear GR!
+    const float rearNoProgThreshCm = 20000.0f;
+    const float farRearThreshCm    = 42000.0f;
+    const float hqBackoffDistCm    = 58000.0f;
     auto logFn = PlatformGetLogFn();
 
     for (const auto& fb : feedbacks) {
@@ -382,16 +435,54 @@ void EvaluateTankRedeploys(uint8_t team,
             continue;
         }
 
-        // Never redeploy while engaged with a live enemy tank <= 140m
-        bool duelingClose = false;
-        if (fb.hasEnemyArmorLos && fb.engagedEnemyTank != nullptr) {
-            for (const auto& lt : liveTanks) {
-                if (lt.actor == fb.engagedEnemyTank && lt.alive && Dist2D(fb.pos, lt.pos) <= 14000.0f) {
-                    duelingClose = true;
-                    break;
+        // Dedicated SPG reposition logic: SPGs intentionally stay 78..88% maxRange behind the objective!
+        // Never reposition mid-salvo (fired recently or just took hit); only move when out-of-range, overrun, or wedged!
+        if (fb.isSpg) {
+            const bool spgFighting = (fb.sinceLastShotSec < 18.0f) || fb.tookHitRecently;
+            const float distToObj  = Dist2D(fb.pos, goalPos);
+            const float spgMaxR    = std::max(fb.spgMinRangeCm + 5000.0f, fb.spgMaxRangeCm);
+            const bool  tooFar     = distToObj > (spgMaxR - 2500.0f);
+            const bool  overrun    = distToObj < std::max(4000.0f, fb.spgMinRangeCm - 1500.0f);
+            const bool  wedged     = !spgFighting && (fb.requestRedeploy || fb.consecHops >= kRedeployMinHops) &&
+                                     (!bb.spgAnchor.valid || Dist2D(fb.pos, bb.spgAnchor.pos) > 8000.0f);
+
+            if (tooFar && !spgFighting) {
+                if (rec.rearCheckStartAt < 0.0f || distToObj <= rec.rearCheckStartDist - 3500.0f) {
+                    rec.rearCheckStartAt   = now;
+                    rec.rearCheckStartDist = distToObj;
+                    rec.rearNoProgressSec  = 0.0f;
+                } else {
+                    rec.rearNoProgressSec += bbDt;
+                }
+            } else {
+                rec.rearCheckStartAt   = -1.0f;
+                rec.rearNoProgressSec  = 0.0f;
+            }
+            if (overrun && !spgFighting) rec.strandedSec += bbDt;
+            else                         rec.strandedSec  = 0.0f;
+
+            const bool spgNeedRedep = !spgFighting && ((rec.rearNoProgressSec >= 25.0f) || (rec.strandedSec >= 10.0f) || wedged);
+            if (spgNeedRedep && fb.distToHumanCm > 10000.0f && (now - rec.lastRedeployReqAt) >= kRedeployCooldownSec) {
+                char nameBuf[128] = "unknown";
+                GetActorNameLower(fb.tankActor, nameBuf, sizeof(nameBuf));
+                const char* reason = wedged ? "spg_wedged" : (overrun ? "spg_overrun" : "spg_reposition");
+                WriteArmorRedeployFile(team, nameBuf, goalPos, reason, now);
+                rec.lastRedeployReqAt = now;
+                rec.rearNoProgressSec = 0.0f;
+                rec.rearCheckStartAt  = -1.0f;
+                rec.strandedSec       = 0.0f;
+                if (logFn) {
+                    logFn("HLLTank: SpgRedeploy requested team=%u spg=%s distToObj=%.0fm reason=%s",
+                          static_cast<unsigned>(team), nameBuf, distToObj * 0.01f, reason);
                 }
             }
+            continue;
         }
+
+        // Item 3: NEVER auto-redeploy a tank back to a defense point while actively in combat
+        // (engaging/dueling/evading, has armor LOS, fired within 18s, took a hit, or in Tank Battle
+        // within active engagement proximity of an enemy tank)!
+        const bool inActiveCombat = IsTankInActiveCombat(fb, liveTanks, tankBattleMode);
 
         const float distToGoal   = Dist2D(fb.pos, goalPos);
         const float enemySideDot = (fb.pos.X - goalPos.X) * eax + (fb.pos.Y - goalPos.Y) * eay;
@@ -402,7 +493,9 @@ void EvaluateTankRedeploys(uint8_t team,
         const bool strandedFar    = canSectorDefRedep && (distToGoal > 26000.0f) && (enemySideDot > 8000.0f);
 
         // 2. Rear / HQ straggler (ANY team & ANY mode: Offensive Attack/Defend + Warfare)
-        if (!duelingClose && distToGoal > rearNoProgThreshCm) {
+        //    Skip & pause timer whenever in active combat OR actively Anchored & fighting within 320m!
+        const bool activelyAnchoredNear = (fb.crewState == 1u) && (distToGoal <= 32000.0f) && (fb.noShotSec < 20.0f);
+        if (!inActiveCombat && !activelyAnchoredNear && distToGoal > rearNoProgThreshCm) {
             if (rec.rearCheckStartAt < 0.0f) {
                 rec.rearCheckStartAt   = now;
                 rec.rearCheckStartDist = distToGoal;
@@ -425,14 +518,16 @@ void EvaluateTankRedeploys(uint8_t team,
             rec.rearNoProgressSec  = 0.0f;
             rec.farRearSec         = 0.0f;
         }
-        // Per-team HQ backoff: if a tank is beyond hqBackoffDistCm (HQ fallback) and team already tried rear redeploy <35s ago, let it drive!
-        const bool hqBackoff = (distToGoal > hqBackoffDistCm) && ((now - g_lastTeamRearRedepAt[team]) < 35.0f);
-        const bool rearStraggler = !hqBackoff && ((rec.rearNoProgressSec >= 32.0f) || (rec.farRearSec >= 45.0f));
+        // Per-team HQ backoff & Round 3 lowered ArmorRedeploy frequency (75s/110s/90s cd, >=5 hops):
+        // let AI attempt multiple escape maneuvers before ever requesting a redeploy!
+        const bool hqBackoff = (distToGoal > hqBackoffDistCm) && ((now - g_lastTeamRearRedepAt[team]) < kRedeployCooldownSec);
+        const bool rearStraggler = !hqBackoff &&
+                                   ((rec.rearNoProgressSec >= kRearNoProgressSec) || (rec.farRearSec >= kFarRearSec));
 
-        // 3. Repeatedly wedged / hop-failed while still trying to reach the fight
-        const bool wedgedRedeploy = (fb.requestRedeploy || fb.consecHops >= 2) && (distToGoal > 12000.0f);
+        // 3. Repeatedly wedged / hop-failed while still trying to reach the fight (>=5 hops!)
+        const bool wedgedRedeploy = (fb.requestRedeploy || fb.consecHops >= kRedeployMinHops) && (distToGoal > 12000.0f);
 
-        const bool trigger = !duelingClose && (sectorJustFell || strandedFar || rearStraggler || wedgedRedeploy);
+        const bool trigger = !inActiveCombat && (sectorJustFell || strandedFar || rearStraggler || wedgedRedeploy);
         if (!trigger) {
             rec.strandedSec      = 0.0f;
             rec.fallbackStallSec = 0.0f;
@@ -442,7 +537,7 @@ void EvaluateTankRedeploys(uint8_t team,
             continue;
         }
 
-        const bool onCooldown = (now - rec.lastRedeployReqAt) < 25.0f;
+        const bool onCooldown = (now - rec.lastRedeployReqAt) < kRedeployCooldownSec;
 
         if (fb.distToHumanCm > 10000.0f) {
             rec.fallbackTransit  = false;
@@ -498,7 +593,7 @@ void EvaluateTankRedeploys(uint8_t team,
             } else {
                 rec.fallbackStallSec += bbDt;
             }
-            if (!onCooldown && rec.fallbackStallSec > 10.0f) {
+            if (!onCooldown && rec.fallbackStallSec > 25.0f) {
                 char nameBuf[128] = "unknown";
                 GetActorNameLower(fb.tankActor, nameBuf, sizeof(nameBuf));
                 const char* reason = "fallback_stall";
@@ -527,7 +622,7 @@ int CountValidAnchors(const ArmorBlackboard& bb, float now) {
     return n;
 }
 
-void SeedAnchorCandidates(uint8_t team, const std::vector<CachedTank>& liveTanks) {
+void SeedAnchorCandidates(uint8_t team, const std::vector<CachedTank>& liveTanks, bool tankBattleMode) {
     auto& bb = g_bb[team];
     auto& tc = g_cache[team];
     tc = TeamAnchorCache{};
@@ -535,6 +630,7 @@ void SeedAnchorCandidates(uint8_t team, const std::vector<CachedTank>& liveTanks
     tc.isDefending      = bb.isDefendingTeam;
     tc.seededSpearhead  = bb.wantArmorSpearhead;
     tc.seededDefense    = bb.wantArmorDefense;
+    tc.seededTankBattle = tankBattleMode;
     tc.sectorIdx        = bb.objSector;
     tc.seedObjPos       = bb.objPos;
     tc.objGroundSnapped = false;
@@ -545,6 +641,8 @@ void SeedAnchorCandidates(uint8_t team, const std::vector<CachedTank>& liveTanks
     float baseYaw = 0.0f;
     if (bb.hasWatchPos) {
         baseYaw = WrapDeg(bb.watchYawDeg + 180.0f) * kDegRad;
+    } else if (bb.hasOwnHQ && Dist2D(bb.ownHQPos, bb.objPos) > 1000.0f) {
+        baseYaw = std::atan2(bb.ownHQPos.Y - bb.objPos.Y, bb.ownHQPos.X - bb.objPos.X);
     } else {
         float dx = 0.0f, dy = 0.0f;
         if (bb.hasEscort) {
@@ -566,7 +664,82 @@ void SeedAnchorCandidates(uint8_t team, const std::vector<CachedTank>& liveTanks
         baseYaw = std::atan2(dy, dx);
     }
 
-    const float refZ = bb.hasEscort ? bb.escortPos.Z : bb.objPos.Z;
+    const float refZ = bb.hasEscort ? bb.escortPos.Z : (bb.hasOwnHQ ? bb.ownHQPos.Z : bb.objPos.Z);
+
+    // Tank Battle Mode: seed wide dispersed anchors STRICTLY INSIDE the active blue/red sector strip
+    // (across 4 depth bands inside +-halfDepth along HQ-to-HQ frontAxis x 9 wide lateral lanes across
+    // the playable strip width, >=72m outside black circle center) so BOTH sides drive into the active
+    // blue/red sector territory, clash across a wide 750-820m front, and NEVER clump or park outside!
+    if (tankBattleMode) {
+        float frontX = bb.frontAxis[0];
+        float frontY = bb.frontAxis[1];
+        if (frontX * frontX + frontY * frontY < 0.01f) {
+            const float fwRad = bb.hasWatchPos ? (bb.watchYawDeg * kDegRad) : WrapDeg(baseYaw * kRadDeg + 180.0f) * kDegRad;
+            frontX = std::cos(fwRad);
+            frontY = std::sin(fwRad);
+        }
+        const float fLen = std::hypot(frontX, frontY);
+        if (fLen > 0.01f) { frontX /= fLen; frontY /= fLen; }
+        const float rightX = -frontY;
+        const float rightY =  frontX;
+
+        const FVector stripCenter = bb.hasObjStripBounds
+            ? FVector{ bb.objStripCenter.X, bb.objStripCenter.Y, bb.objPos.Z }
+            : (bb.hasObjGridCenter ? FVector{ bb.objGridCenter.X, bb.objGridCenter.Y, bb.objPos.Z } : bb.objPos);
+        const float halfDepth = ClampF(bb.objSectorHalfCm, 15000.0f, 24000.0f);
+        const float halfWidth = bb.hasObjStripBounds
+            ? ClampF(bb.objStripHalfWidthCm, 22000.0f, 65000.0f) : 48000.0f;
+
+        const float stripFrontProj = stripCenter.X * frontX + stripCenter.Y * frontY;
+        const float stripCrossProj = stripCenter.X * rightX + stripCenter.Y * rightY;
+        const float safeCrossMargin = 7500.0f; // stay >=75m inside playable columns (never out-of-bounds A/B or I/J!)
+        const float minPlayCross = stripCrossProj - std::max(12000.0f, halfWidth - safeCrossMargin);
+        const float maxPlayCross = stripCrossProj + std::max(12000.0f, halfWidth - safeCrossMargin);
+
+        const FVector focusPt = bb.hasObjGridCenter ? bb.objGridCenter : bb.objPos;
+        const float focusCross = ClampF(focusPt.X * rightX + focusPt.Y * rightY, minPlayCross + 8000.0f, maxPlayCross - 8000.0f);
+
+        // All 5 depth bands lie strictly inside [-0.74..+0.58]*halfDepth of the active blue/red sector strip!
+        const float tbDepths[5] = {
+            -0.74f * halfDepth, // rear-friendly line inside sector strip (~-148m)
+            -0.42f * halfDepth, // mid-friendly line inside sector strip (~-84m)
+            -0.08f * halfDepth, // center line inside sector strip (~-16m)
+             0.26f * halfDepth, // forward line inside sector strip (~+52m)
+             0.58f * halfDepth  // forward spearhead inside sector strip (~+116m)
+        };
+        static constexpr float kTbLatOffsets[11] = {
+            0.0f, -9500.0f, 9500.0f, -19000.0f, 19000.0f, -28500.0f, 28500.0f, -38000.0f, 38000.0f, -46000.0f, 46000.0f
+        };
+        tc.rawCands.reserve(55);
+        for (float dOff : tbDepths) {
+            for (float latOff : kTbLatOffsets) {
+                const float targetFront = stripFrontProj + dOff;
+                const float targetCross = ClampF(focusCross + latOff, minPlayCross, maxPlayCross);
+                float gx = targetFront * frontX + targetCross * rightX;
+                float gy = targetFront * frontY + targetCross * rightY;
+                // Keep >=72m outside black circle center so tanks NEVER jam the strongpoint circle!
+                if (std::hypot(gx - bb.objPos.X, gy - bb.objPos.Y) < 7200.0f) continue;
+
+                bool fromNav = false;
+                HLLNav::Vec3 navPt{};
+                if (HLLNav::ProjectToNavMesh({ gx, gy, refZ }, 1800.0f, 1400.0f, navPt)) {
+                    const FVector nv{ navPt.X, navPt.Y, navPt.Z };
+                    const float nvCross = nv.X * rightX + nv.Y * rightY;
+                    if (std::hypot(nv.X - bb.objPos.X, nv.Y - bb.objPos.Y) >= 6800.0f &&
+                        nvCross >= minPlayCross && nvCross <= maxPlayCross &&
+                        IsPointInOrientedSectorStrip(nv, stripCenter, frontX, frontY, halfDepth, halfWidth)) {
+                        gx = nv.X;
+                        gy = nv.Y;
+                        fromNav = true;
+                    }
+                }
+                const float effLat = (gx * rightX + gy * rightY) - focusCross;
+                const float flankDeg = ClampF((effLat / 44000.0f) * 115.0f, -120.0f, 120.0f);
+                tc.rawCands.push_back({ gx, gy, flankDeg, fromNav });
+            }
+        }
+        return;
+    }
 
     // Playbook-aware tactical rings & azimuth arcs:
     //   Defending + ArmorAnchorDefense: flanking arcs ±28..±78 deg outside black circle so infantry screen forward-flanks
@@ -628,13 +801,14 @@ void SeedAnchorCandidates(uint8_t team, const std::vector<CachedTank>& liveTanks
     }
 }
 
-void OrderStageBForFlankDiversity(std::vector<ScreenedAnchorCand>& cands) {
+void OrderStageBForFlankDiversity(std::vector<ScreenedAnchorCand>& cands, bool tankBattleMode) {
     if (cands.size() <= 3) return;
     std::sort(cands.begin(), cands.end(), [](const ScreenedAnchorCand& a, const ScreenedAnchorCand& b) {
         return a.roughScore > b.roughScore;
     });
+    const size_t maxKeep = tankBattleMode ? 48 : 14;
     std::vector<ScreenedAnchorCand> ordered;
-    ordered.reserve(std::min<size_t>(14, cands.size()));
+    ordered.reserve(std::min<size_t>(maxKeep, cands.size()));
     std::vector<bool> used(cands.size(), false);
 
     auto pickFirst = [&](auto pred) {
@@ -647,23 +821,218 @@ void OrderStageBForFlankDiversity(std::vector<ScreenedAnchorCand>& cands) {
         }
     };
 
-    // Ensure first 3 verified anchors naturally cover center/rear ridge + left flank + right flank!
-    pickFirst([](const ScreenedAnchorCand& c) { return std::fabs(c.flankAngleDeg) <= 20.0f; });
-    pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg < -20.0f; });
-    pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg >  20.0f; });
+    // Ensure first verified anchors naturally cover center/rear ridge + left flank + right flank (+ deep flanks in Tank Battle Mode!)
+    if (tankBattleMode) {
+        // Interleave 5 wide lateral bands twice so the very first 5..10 cached anchors span the ENTIRE 800m front!
+        for (int pass = 0; pass < 2; ++pass) {
+            pickFirst([](const ScreenedAnchorCand& c) { return std::fabs(c.flankAngleDeg) <= 22.0f; });
+            pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg < -22.0f && c.flankAngleDeg >= -62.0f; });
+            pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg >  22.0f && c.flankAngleDeg <=  62.0f; });
+            pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg < -62.0f; });
+            pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg >  62.0f; });
+        }
+    } else {
+        pickFirst([](const ScreenedAnchorCand& c) { return std::fabs(c.flankAngleDeg) <= 25.0f; });
+        pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg < -25.0f && c.flankAngleDeg >= -70.0f; });
+        pickFirst([](const ScreenedAnchorCand& c) { return c.flankAngleDeg >  25.0f && c.flankAngleDeg <=  70.0f; });
+    }
 
-    for (size_t i = 0; i < cands.size() && ordered.size() < 14; ++i) {
+    for (size_t i = 0; i < cands.size() && ordered.size() < maxKeep; ++i) {
         if (!used[i]) ordered.push_back(cands[i]);
     }
     cands.swap(ordered);
 }
 
+void SeedSpgAnchorCandidates(uint8_t team, float minRangeCm, float maxRangeCm) {
+    auto& bb = g_bb[team];
+    auto& sc = g_spgCache[team];
+    sc = TeamSpgAnchorCache{};
+    sc.initialized = true;
+    sc.sectorIdx   = bb.objSector;
+    sc.seedObjPos  = bb.objPos;
+    sc.minRangeCm  = minRangeCm;
+    sc.maxRangeCm  = maxRangeCm;
+    bb.spgAnchor   = TacticalAnchor{};
+
+    // Round 3: Strictly orient SPG rear axis from objPos -> friendly HQ (NEVER drift onto flanks!)
+    const float rearYaw = ComputeSpgRearYawRad(bb.objPos, bb.hasOwnHQ, bb.ownHQPos,
+                                               bb.hasWatchPos, bb.watchYawDeg, team);
+
+    const float ideal  = ComputeIdealSpgStandoffCm(minRangeCm, maxRangeCm, bb.isDefendingTeam);
+    const float lo     = std::max(5000.0f, minRangeCm);
+    const float hi     = std::max(lo + 2000.0f, maxRangeCm);
+    const float safeHi = std::max(lo + 1500.0f, hi * 0.90f);
+    const float atkFloor = std::min(34000.0f, hi * 0.72f);
+    const float safeLo = std::min(safeHi, std::max(lo + 8000.0f, bb.isDefendingTeam ? (lo + 4500.0f) : atkFloor));
+
+    const float rawRings[5] = {
+        ideal,
+        ClampF(ideal + 3000.0f, safeLo, safeHi),
+        ClampF(ideal - 3000.0f, safeLo, safeHi),
+        ClampF(ideal + 5000.0f, safeLo, safeHi),
+        ClampF(ideal - 6000.0f, safeLo, safeHi),
+    };
+    static constexpr float kSpgAzDeg[7] = { 0.0f, 14.0f, -14.0f, 28.0f, -28.0f, 42.0f, -42.0f };
+    const float refZ = bb.hasOwnHQ ? bb.ownHQPos.Z : (bb.hasEscort ? bb.escortPos.Z : bb.objPos.Z);
+    sc.rawCands.reserve(35);
+
+    for (float r : rawRings) {
+        for (float az : kSpgAzDeg) {
+            const float ang = rearYaw + az * kDegRad;
+            float gx = bb.objPos.X + std::cos(ang) * r;
+            float gy = bb.objPos.Y + std::sin(ang) * r;
+            bool fromNav = false;
+            HLLNav::Vec3 navPt{};
+            if (HLLNav::ProjectToNavMesh({ gx, gy, refZ }, 1800.0f, 1400.0f, navPt)) {
+                const float dn = std::hypot(navPt.X - bb.objPos.X, navPt.Y - bb.objPos.Y);
+                if (dn >= safeLo && dn <= safeHi) {
+                    gx = navPt.X;
+                    gy = navPt.Y;
+                    fromNav = true;
+                }
+            }
+            sc.rawCands.push_back({ gx, gy, az, fromNav });
+        }
+    }
+}
+
+void StepSpgAnchorCacheIncremental(void* world,
+                                   const std::vector<CachedTank>& liveTanks,
+                                   const std::vector<TankDirectorFeedback>& feedbacks,
+                                   bool spgEnabled, float now, int& raysLeft) {
+    if (!world || !spgEnabled || raysLeft <= 0) return;
+
+    for (uint8_t team = 1; team <= 2 && raysLeft >= 6; ++team) {
+        auto& bb = g_bb[team];
+        auto& sc = g_spgCache[team];
+        if (!bb.hasObj) continue;
+
+        // Read live SPG range profile for this team (if an SPG is active)
+        bool  hasTeamSpg = false;
+        float minR = 10000.0f, maxR = 60000.0f;
+        for (const auto& fb : feedbacks) {
+            if (fb.team == team && fb.isSpg && fb.hasCrew) {
+                hasTeamSpg = true;
+                minR = fb.spgMinRangeCm;
+                maxR = fb.spgMaxRangeCm;
+                break;
+            }
+        }
+        if (!hasTeamSpg) continue;
+
+        const bool anchorValidNow = bb.spgAnchor.valid && (now >= bb.spgAnchor.invalidatedUntil);
+        const bool rangeChanged   = std::fabs(minR - sc.minRangeCm) > 2000.0f || std::fabs(maxR - sc.maxRangeCm) > 3000.0f;
+        const bool needReseed     = !sc.initialized || rangeChanged ||
+                                    (bb.objSector != 255 && sc.sectorIdx != bb.objSector) ||
+                                    (Dist2D(bb.objPos, sc.seedObjPos) > 4000.0f);
+        if (needReseed) {
+            SeedSpgAnchorCandidates(team, minR, maxR);
+        }
+        if (anchorValidNow) {
+            sc.scanComplete = true;
+            continue;
+        }
+        if (sc.scanComplete && sc.candIdx >= sc.rawCands.size()) continue;
+
+        const float refZ     = bb.hasOwnHQ ? bb.ownHQPos.Z : (bb.hasEscort ? bb.escortPos.Z : bb.objPos.Z);
+        const float traceTop = std::max(refZ, bb.objPos.Z) + 3500.0f;
+        const float traceBot = std::min(refZ, bb.objPos.Z) - 3500.0f;
+        const uint8_t oppTeam = (team == 1) ? 2 : 1;
+
+        // Verify 1 candidate per step (6..7 rays: enemy-tank >=350m hard filter + ground + 4 flatness + overhead exit + defilade bonus)
+        while (sc.candIdx < sc.rawCands.size() && raysLeft >= 6) {
+            const auto& rc = sc.rawCands[sc.candIdx++];
+
+            // Round 3 HARD EXCLUSION: reject any SPG anchor within 350m of known live enemy tanks!
+            if (!IsSpgCandidateSafeFromEnemyTanks({ rc.cx, rc.cy, refZ }, team, liveTanks, kSpgEnemyTankMinDistCm)) {
+                continue;
+            }
+
+            FHitResult_UE425 gh{};
+            raysLeft--;
+            // Strict flatness (normZ >= 0.94 => <= ~20 deg slope, satisfying MountedHowitzer MaxFiringTerrainGradient!)
+            if (!LineTraceSimple(world, { rc.cx, rc.cy, traceTop }, { rc.cx, rc.cy, traceBot }, nullptr, nullptr, &gh) ||
+                (gh.Flags & 1u) == 0 || gh.ImpactNormal.Z < 0.94f) {
+                continue;
+            }
+            const float gz = gh.ImpactPoint.Z;
+
+            static constexpr float kF4[4][2] = { { 220.0f, 0.0f }, { -220.0f, 0.0f }, { 0.0f, 220.0f }, { 0.0f, -220.0f } };
+            float minZ = gz, maxZ = gz;
+            bool flatOk = true;
+            for (int k = 0; k < 4; ++k) {
+                FHitResult_UE425 fh{};
+                raysLeft--;
+                if (!LineTraceSimple(world, { rc.cx + kF4[k][0], rc.cy + kF4[k][1], gz + 320.0f },
+                                     { rc.cx + kF4[k][0], rc.cy + kF4[k][1], gz - 320.0f }, nullptr, nullptr, &fh) ||
+                    (fh.Flags & 1u) == 0 || fh.ImpactNormal.Z < 0.92f) {
+                    flatOk = false; break;
+                }
+                if (fh.ImpactPoint.Z < minZ) minZ = fh.ImpactPoint.Z;
+                if (fh.ImpactPoint.Z > maxZ) maxZ = fh.ImpactPoint.Z;
+            }
+            if (!flatOk || (maxZ - minZ) > 65.0f) continue;
+
+            // 16m overhead muzzle-exit clearance at ~25 deg elevation toward objective (avoids trees/roofs right in front!)
+            const float dx = bb.objPos.X - rc.cx;
+            const float dy = bb.objPos.Y - rc.cy;
+            const float dl = std::max(100.0f, std::hypot(dx, dy));
+            const float ux = dx / dl, uy = dy / dl;
+            const FVector muzPt{ rc.cx, rc.cy, gz + 205.0f };
+            const FVector clrEnd{ rc.cx + ux * 1450.0f, rc.cy + uy * 1450.0f, gz + 205.0f + 680.0f };
+            raysLeft--;
+            if (LineTraceSimple(world, muzPt, clrEnd, nullptr, nullptr)) continue;
+
+            // Bonus for concealed reverse-slope (no direct LOS from nearest enemy tank within 600m)
+            float concealBonus = 0.0f;
+            if (raysLeft >= 1) {
+                float bestEtD = 60000.0f;
+                const CachedTank* nearEt = nullptr;
+                for (const auto& lt : liveTanks) {
+                    if (lt.team != oppTeam || !lt.alive || lt.isSpg) continue;
+                    const float d = Dist2D({ rc.cx, rc.cy, gz }, lt.pos);
+                    if (d < bestEtD) { bestEtD = d; nearEt = &lt; }
+                }
+                if (nearEt) {
+                    raysLeft--;
+                    if (LineTraceSimple(world, { nearEt->pos.X, nearEt->pos.Y, nearEt->pos.Z + 220.0f },
+                                        { rc.cx, rc.cy, gz + 200.0f }, nearEt->actor, nullptr)) {
+                        concealBonus = 3500.0f; // Terrain/building screens SPG from enemy heavy tank!
+                    }
+                }
+            }
+
+            TacticalAnchor anc{};
+            anc.pos              = { rc.cx, rc.cy, gz };
+            anc.groundNormalZ    = gh.ImpactNormal.Z;
+            anc.ridgeAdvCm       = gz - bb.objPos.Z;
+            anc.flankAngleDeg    = rc.flankAngleDeg;
+            anc.hasObjArc        = true;
+            anc.score            = 10000.0f + concealBonus + (gh.ImpactNormal.Z - 0.92f) * 20000.0f + (rc.fromNav ? 1000.0f : 0.0f);
+            anc.valid            = true;
+            anc.invalidatedUntil = 0.0f;
+            bb.spgAnchor         = anc;
+            sc.scanComplete      = true;
+            break;
+        }
+        if (sc.candIdx >= sc.rawCands.size()) {
+            sc.scanComplete = true;
+        }
+    }
+}
+
 // Strict <= 12 raycasts/frame incremental anchor builder across both teams.
 // Stops completely (0 raycasts/frame!) once >= wantAnchors (3..5) are cached for the sector!
-void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& liveTanks, float now) {
+void StepAnchorCacheIncremental(void* world,
+                                const std::vector<CachedTank>& liveTanks,
+                                const std::vector<TankDirectorFeedback>& feedbacks,
+                                bool tanksEnabled, bool spgEnabled, bool tankBattleMode, float now) {
     if (!world) return;
-    int raysLeft = 12;
+    int raysLeft = tankBattleMode ? 20 : 12;
     g_anchorTeamTurn = 1 - g_anchorTeamTurn;
+
+    StepSpgAnchorCacheIncremental(world, liveTanks, feedbacks, spgEnabled, now, raysLeft);
+    if (!tanksEnabled || raysLeft <= 0) return;
 
     for (int t = 0; t < 2 && raysLeft > 0; ++t) {
         const uint8_t team = static_cast<uint8_t>(((t + g_anchorTeamTurn) & 1) + 1);
@@ -671,19 +1040,22 @@ void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& live
         auto& tc = g_cache[team];
         if (!bb.hasObj) continue;
 
-        // Re-seed if sector flipped, attack/defend mode flipped, playbook armor posture changed, or objective moved >40m
+        // Re-seed if sector flipped, attack/defend mode flipped, playbook/TankBattleMode changed, or objective moved >40m
         const bool needReseed = !tc.initialized ||
                                 (tc.isDefending != bb.isDefendingTeam) ||
                                 (tc.seededSpearhead != bb.wantArmorSpearhead) ||
                                 (tc.seededDefense != bb.wantArmorDefense) ||
+                                (tc.seededTankBattle != tankBattleMode) ||
                                 (bb.objSector != 255 && tc.sectorIdx != bb.objSector) ||
                                 (Dist2D(bb.objPos, tc.seedObjPos) > 4000.0f);
         if (needReseed) {
-            SeedAnchorCandidates(team, liveTanks);
+            SeedAnchorCandidates(team, liveTanks, tankBattleMode);
         }
 
         const int validCnt    = CountValidAnchors(bb, now);
-        const int wantAnchors = std::min(kMaxAnchorsPerSector, std::max(3, bb.activeFriendlyTanks + 1));
+        const int wantAnchors = tankBattleMode
+            ? std::min(kMaxAnchorsPerSector, std::max(7, bb.activeFriendlyTanks + 2))
+            : std::min(5, std::max(3, bb.activeFriendlyTanks + 1));
         if (validCnt >= wantAnchors) {
             tc.scanComplete = true;
             continue;
@@ -737,13 +1109,27 @@ void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& live
                 const bool defAnchor = bb.isDefendingTeam &&
                     (bb.wantArmorDefense || bb.defPlaybook == static_cast<uint8_t>(HLLAI::DefPlaybook::ArmorAnchorDefense));
                 const bool infReached = bb.atkCharge || (bb.hasEscort && Dist2D(bb.escortPos, bb.objPos) <= 12000.0f);
-                const float idealStandoff = bb.isDefendingTeam
-                    ? (defAnchor ? 6600.0f : 6000.0f)
-                    : (spearhead ? 6400.0f : (infReached ? 7000.0f : 13200.0f));
+                const float idealStandoff = tankBattleMode
+                    ? 14500.0f
+                    : (bb.isDefendingTeam
+                        ? (defAnchor ? 6600.0f : 6000.0f)
+                        : (spearhead ? 6400.0f : (infReached ? 7000.0f : 13200.0f)));
+                const bool inSectorZone = tankBattleMode && (
+                    bb.hasObjStripBounds
+                        ? IsPointInOrientedSectorStrip({ rc.cx, rc.cy, gz }, bb.objStripCenter,
+                                                       bb.frontAxis[0], bb.frontAxis[1],
+                                                       bb.objSectorHalfCm, bb.objStripHalfWidthCm)
+                        : IsPointInSectorCaptureZone({ rc.cx, rc.cy, gz }, bb.hasObjGridCenter,
+                                                     bb.objGridCenter, bb.objPos, bb.objSectorHalfCm));
+                // In Tank Battle Mode, do NOT penalize wide lateral flanks by distance to black circle!
+                const float distPenalty = tankBattleMode
+                    ? std::max(0.0f, dObj - 46000.0f) * 0.12f
+                    : std::fabs(dObj - idealStandoff) * 0.14f;
                 const float rScore  = (roughLos ? 5500.0f : 0.0f) +
+                                      (inSectorZone ? 4500.0f : -2500.0f) +
                                       ClampF(ridge * 1.15f, -1000.0f, 2400.0f) +
                                       (gh.ImpactNormal.Z - 0.85f) * 10000.0f -
-                                      std::fabs(dObj - idealStandoff) * 0.14f +
+                                      distPenalty +
                                       (rc.fromNav ? 900.0f : 0.0f);
                 const ScreenedAnchorCand cand{ rc.cx, rc.cy, gz, gh.ImpactNormal.Z, ridge, rc.flankAngleDeg, roughLos, rScore };
                 if (!tc.hasStageAFallback || cand.normZ > tc.stageAFallback.normZ + 0.02f ||
@@ -759,7 +1145,7 @@ void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& live
                 if (tc.stageBCands.empty() && tc.hasStageAFallback) {
                     tc.stageBCands.push_back(tc.stageAFallback);
                 }
-                OrderStageBForFlankDiversity(tc.stageBCands);
+                OrderStageBForFlankDiversity(tc.stageBCands, tankBattleMode);
                 tc.stage         = 1;
                 tc.stageBIdx     = 0;
                 tc.stageBSubstep = 0;
@@ -768,6 +1154,9 @@ void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& live
 
         // Stage B: Deep verify top candidates (2 micro-steps, strictly <= 10 rays each!)
         if (tc.stage == 1) {
+            const float minAnchorSepCm = tankBattleMode
+                ? ((bb.activeFriendlyTanks > 12) ? 5500.0f : 8500.0f)
+                : 3000.0f;
             while (tc.stageBIdx < tc.stageBCands.size() && bb.anchorCount < kMaxAnchorsPerSector) {
                 if (CountValidAnchors(bb, now) >= wantAnchors) {
                     tc.scanComplete = true;
@@ -775,10 +1164,10 @@ void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& live
                 }
                 const auto& sc = tc.stageBCands[tc.stageBIdx];
 
-                // Enforce >= 30m separation from existing accepted anchors (0 rays)
+                // Enforce >= 30m (55m in Tank Battle Mode!) separation from existing accepted anchors (0 rays)
                 bool tooClose = false;
                 for (int k = 0; k < bb.anchorCount; ++k) {
-                    if (bb.anchors[k].valid && Dist2D(bb.anchors[k].pos, { sc.cx, sc.cy, sc.groundZ }) < 3000.0f) {
+                    if (bb.anchors[k].valid && Dist2D(bb.anchors[k].pos, { sc.cx, sc.cy, sc.groundZ }) < minAnchorSepCm) {
                         tooClose = true;
                         break;
                     }
@@ -871,15 +1260,15 @@ void StepAnchorCacheIncremental(void* world, const std::vector<CachedTank>& live
                     const float pitchToObj = std::atan2(objTarget.Z - candMuz.Z, dObj) * kRadDeg;
                     const float slopeDeg   = std::acos(ClampF(sc.normZ, 0.0f, 1.0f)) * kRadDeg;
 
-                    // Zero-ray NavMesh connectivity check: prefer anchors reachable from friendly infantry/approach,
-                    // penalize isolated cliff mesas disconnected from built NavMesh (allowVaultLinks=false for tanks!).
+                    // Zero-ray NavMesh connectivity check: strongly prefer anchors reachable from friendly infantry/approach,
+                    // heavily penalize isolated cliff mesas/enclosed yards disconnected from built NavMesh!
                     float reachBonus = 0.0f;
                     HLLNav::Vec3 ancNav{}, refNav{};
                     const FVector reachRef = bb.hasEscort ? bb.escortPos : bb.objPos;
-                    if (Dist2D({ sc.cx, sc.cy, sc.groundZ }, reachRef) <= 25000.0f &&
+                    if (Dist2D({ sc.cx, sc.cy, sc.groundZ }, reachRef) <= 30000.0f &&
                         HLLNav::ProjectToNavMesh({ sc.cx, sc.cy, sc.groundZ }, 900.0f, 800.0f, ancNav) &&
                         HLLNav::ProjectToNavMesh({ reachRef.X, reachRef.Y, reachRef.Z }, 1000.0f, 1000.0f, refNav)) {
-                        reachBonus = HLLNav::HasConnectedPath(refNav, ancNav, false) ? 1200.0f : -3500.0f;
+                        reachBonus = HLLNav::HasConnectedPath(refNav, ancNav, false) ? 2500.0f : -12000.0f;
                     }
 
                     TacticalAnchor anc{};
@@ -987,7 +1376,7 @@ void UpdateArmorBalance(const std::vector<CachedTank>& liveTanks,
     float   bestDomScore[3] = { 0.0f, 0.0f, 0.0f };
 
     auto isCombatTank = [&](const CachedTank& lt) -> bool {
-        if (!lt.alive || !IsValidUObject(lt.actor)) return false;
+        if (!lt.alive || lt.isSpg || !IsValidUObject(lt.actor)) return false;
         if (HasAnyLivingOccupant(lt.actor)) return true;
         auto it = g_records.find(lt.actor);
         return (it != g_records.end() && it->second.spawnedAt > 0.0f && (now - it->second.spawnedAt) < 5.0f);
@@ -1061,17 +1450,201 @@ void UpdateArmorBalance(const std::vector<CachedTank>& liveTanks,
     }
 }
 
+void UpdateTankBattleDirector(const std::vector<CachedTank>& liveTanks,
+                              const std::vector<TankDirectorFeedback>& feedbacks,
+                              int baseTanksPerTeam, int maxTanksPerTeam,
+                              int baseTanksTeam1, int baseTanksTeam2, float now) {
+    // Prune rolling 180s team tank kill timestamps
+    for (int t = 1; t <= 2; ++t) {
+        auto& kv = g_tbTeamKillTimes[t];
+        kv.erase(std::remove_if(kv.begin(), kv.end(), [&](float ts) { return (now - ts) > 180.0f || now < ts; }), kv.end());
+    }
+
+    if (now < g_nextTbPlanAt) return;
+    g_nextTbPlanAt = now + 4.0f;
+
+    TankBattleInputs in{};
+    in.baseTanksPerTeam = std::clamp(baseTanksPerTeam, 1, 999);
+    in.baseTanksTeam[1] = (baseTanksTeam1 > 0) ? std::clamp(baseTanksTeam1, 1, 999) : in.baseTanksPerTeam;
+    in.baseTanksTeam[2] = (baseTanksTeam2 > 0) ? std::clamp(baseTanksTeam2, 1, 999) : in.baseTanksPerTeam;
+    in.maxTanksPerTeam  = std::clamp(maxTanksPerTeam, 0, 999);
+    // Prefer Team 1's blackboard sector counts (identical map-wide snapshot)
+    in.sectorsOwned[1] = g_bb[1].sectorsOwned[1];
+    in.sectorsOwned[2] = g_bb[1].sectorsOwned[2];
+    if (in.sectorsOwned[1] == 0 && in.sectorsOwned[2] == 0) {
+        in.sectorsOwned[1] = g_bb[2].sectorsOwned[1];
+        in.sectorsOwned[2] = g_bb[2].sectorsOwned[2];
+    }
+    in.recentTankKills[1] = static_cast<int>(g_tbTeamKillTimes[1].size());
+    in.recentTankKills[2] = static_cast<int>(g_tbTeamKillTimes[2].size());
+    in.enemyCapProg[1]    = g_bb[1].activeEnemyCapProg;
+    in.enemyCapProg[2]    = g_bb[2].activeEnemyCapProg;
+
+    // Weight ONLY active combat tanks (crewed OR freshly spawned <5s) so empty parked HQ props never inflate liveCnt/livePower!
+    std::unordered_map<void*, TankWeightClass> wcMap;
+    for (const auto& fb : feedbacks) {
+        if (fb.tankActor && !fb.isSpg) wcMap[fb.tankActor] = fb.weightClass;
+    }
+    auto isCombatTank = [&](const CachedTank& lt) -> bool {
+        if (!lt.alive || lt.isSpg || !IsValidUObject(lt.actor)) return false;
+        if (HasAnyLivingOccupant(lt.actor)) return true;
+        auto it = g_records.find(lt.actor);
+        return (it != g_records.end() && it->second.spawnedAt > 0.0f && (now - it->second.spawnedAt) < 5.0f);
+    };
+    int liveCnt[3] = { 0, 0, 0 };
+    for (const auto& lt : liveTanks) {
+        if ((lt.team != 1 && lt.team != 2) || !isCombatTank(lt)) continue;
+        liveCnt[lt.team]++;
+        TankWeightClass wc = TankWeightClass::Medium;
+        auto it = wcMap.find(lt.actor);
+        if (it != wcMap.end()) wc = it->second;
+        const int w = (wc == TankWeightClass::Heavy) ? 3 : ((wc == TankWeightClass::ReconLight) ? 1 : 2);
+        in.livePower[lt.team] += w;
+    }
+
+    TankBattleTeamPlan plans[3]{};
+    ComputeTankBattlePlans(in, plans);
+    WriteTankBattlePlanFile(plans);
+
+    const bool changed = (plans[1].targetTanks != g_tbLastTarget[1]) ||
+                         (plans[2].targetTanks != g_tbLastTarget[2]) ||
+                         (plans[1].heavyPct != g_tbLastHeavyPct[1]) ||
+                         (plans[2].heavyPct != g_tbLastHeavyPct[2]);
+    if (changed || now >= g_nextTbLogAt) {
+        g_tbLastTarget[1]   = plans[1].targetTanks;
+        g_tbLastTarget[2]   = plans[2].targetTanks;
+        g_tbLastHeavyPct[1] = plans[1].heavyPct;
+        g_tbLastHeavyPct[2] = plans[2].heavyPct;
+        g_nextTbLogAt       = now + 18.0f;
+        if (auto logFn = PlatformGetLogFn()) {
+            logFn("[TANK-BATTLE-DIR] T1(live=%d/tgt=%d dom=%+.2f L/M/H=%d/%d/%d%% cd=%.0fs surge=%d) T2(live=%d/tgt=%d dom=%+.2f L/M/H=%d/%d/%d%% cd=%.0fs surge=%d) sec=(%d:%d) kills=(%d:%d) pwr=(%d:%d)",
+                  liveCnt[1], plans[1].targetTanks, plans[1].dominance, plans[1].lightPct, plans[1].medPct, plans[1].heavyPct, plans[1].respawnSec, plans[1].surge ? 1 : 0,
+                  liveCnt[2], plans[2].targetTanks, plans[2].dominance, plans[2].lightPct, plans[2].medPct, plans[2].heavyPct, plans[2].respawnSec, plans[2].surge ? 1 : 0,
+                  in.sectorsOwned[1], in.sectorsOwned[2], in.recentTankKills[1], in.recentTankKills[2], in.livePower[1], in.livePower[2]);
+        }
+    }
+}
+
 void AssignTeamOrders(uint8_t team,
                       const std::vector<CachedTank>& liveTanks,
                       const std::vector<TankDirectorFeedback>& feedbacks,
-                      float tankRangeCm, bool tankIgnoreArmor, float now) {
+                      float tankRangeCm, bool tanksEnabled, bool spgEnabled,
+                      bool tankIgnoreArmor, bool tankBattleMode, float now) {
     auto& bb = g_bb[team];
     const uint8_t oppTeam = (team == 1) ? 2 : 1;
+
+    // Pull latest bidirectional Infantry->Tank HE fire support request from HLLAI blackboard
+    const HLLAI::InfantryFireRequest infReq = HLLAI::GetInfantryFireRequest(team, now);
+    bb.hasInfFireReq = infReq.active;
+    if (infReq.active) {
+        bb.infFireReqPos = { infReq.pos[0], infReq.pos[1], infReq.pos[2] };
+    }
+
+    // Dedicated SPG Order Assignment (excluded from regular tank anchor slots & Duel/Hunter roles)
+    if (spgEnabled) {
+        const auto& friendlyClusterBb = DirectorGetBlackboard(oppTeam); // oppTeam's enemyClusters == our friendly clusters
+        for (const auto& fb : feedbacks) {
+            if (fb.team != team || !fb.hasCrew || !fb.isSpg) continue;
+            auto& rec = g_records[fb.tankActor];
+            rec.team         = team;
+            rec.isHunter     = false;
+            rec.hunterTarget = nullptr;
+
+            if (fb.tookHitRecently && now >= rec.evadeCooldownUntil) {
+                rec.evadeOrderUntil    = now + 2.4f;
+                rec.evadeCooldownUntil = now + 12.0f;
+            }
+            if (fb.stuckAtAnchor || fb.laneBlockedCount >= 2 ||
+                (bb.spgAnchor.valid && !IsSpgCandidateSafeFromEnemyTanks(bb.spgAnchor.pos, team, liveTanks, kSpgRetreatTankDistCm))) {
+                DirectorInvalidateSpgAnchor(team, now, 45.0f);
+            }
+
+            // Pick best enemy InfantryCluster within [spgMinRange, spgMaxRange] and >= 22m from friendly clusters
+            int bestCluster = -1;
+            if (bb.enemyClusterCount > 0) {
+                const FVector refPt = bb.spgAnchor.valid ? bb.spgAnchor.pos : fb.pos;
+                float bestCScore = -1e30f;
+                for (int c = 0; c < bb.enemyClusterCount; ++c) {
+                    const auto& cl = bb.enemyClusters[c];
+                    if (cl.count <= 0) continue;
+                    const FVector cp{ cl.x, cl.y, cl.z };
+                    const float d = Dist2D(refPt, cp);
+                    if (d < fb.spgMinRangeCm || d > fb.spgMaxRangeCm) continue;
+                    bool nearFriendly = false;
+                    for (int fc = 0; fc < friendlyClusterBb.enemyClusterCount && fc < kMaxEnemyClusters; ++fc) {
+                        const auto& fcl = friendlyClusterBb.enemyClusters[fc];
+                        if (Dist2D(cp, { fcl.x, fcl.y, fcl.z }) < 2200.0f) { nearFriendly = true; break; }
+                    }
+                    if (nearFriendly) continue;
+                    const float objProx = bb.hasObj ? std::max(0.0f, 15000.0f - Dist2D(cp, bb.objPos)) * 0.25f : 0.0f;
+                    const float cs = static_cast<float>(cl.count) * 4500.0f + objProx - d * 0.05f;
+                    if (cs > bestCScore) { bestCScore = cs; bestCluster = c; }
+                }
+            }
+
+            ArmorOrder ord = rec.order;
+            ord.isSpgOrder        = true;
+            ord.squadSlot         = ArmorSquadSlot::MainSupport;
+            ord.role              = (now < rec.evadeOrderUntil) ? ArmorRole::Evade : ArmorRole::Support;
+            ord.isHunter          = false;
+            ord.hunterTarget      = nullptr;
+            ord.priorityEnemyTank = nullptr;
+            ord.fallbackTransit   = false;
+            ord.preferredCluster  = bestCluster;
+            ord.anchorIdx         = -1;
+            ord.hasInfFireReq     = bb.hasInfFireReq;
+            ord.infFireReqPos     = bb.infFireReqPos;
+
+            const FVector watchTarget = (bestCluster >= 0)
+                ? FVector{ bb.enemyClusters[bestCluster].x, bb.enemyClusters[bestCluster].y, bb.enemyClusters[bestCluster].z }
+                : (bb.hasInfFireReq ? bb.infFireReqPos
+                   : (bb.hasObj ? bb.objPos : (bb.hasWatchPos ? bb.watchPos : fb.pos)));
+            ord.priorityThreatPos = watchTarget;
+            ord.hasThreatPos      = bb.hasObj || bb.hasWatchPos || (bestCluster >= 0);
+            ord.watchPos          = watchTarget;
+            ord.watchYawDeg       = (Dist2D(fb.pos, watchTarget) > 500.0f)
+                ? (std::atan2(watchTarget.Y - fb.pos.Y, watchTarget.X - fb.pos.X) * kRadDeg)
+                : bb.watchYawDeg;
+            ord.hasWatchPos       = ord.hasThreatPos;
+
+            bool anchorChanged = false;
+            if (bb.spgAnchor.valid && now >= bb.spgAnchor.invalidatedUntil) {
+                anchorChanged    = !ord.hasAnchorPos || (Dist2D(ord.anchorPos, bb.spgAnchor.pos) > 1500.0f);
+                ord.anchorPos    = bb.spgAnchor.pos;
+                ord.hasAnchorPos = true;
+            } else if (bb.hasObj) {
+                const float standoff = ComputeIdealSpgStandoffCm(fb.spgMinRangeCm, fb.spgMaxRangeCm, bb.isDefendingTeam);
+                const float rearRad  = ComputeSpgRearYawRad(bb.objPos, bb.hasOwnHQ, bb.ownHQPos,
+                                                            bb.hasWatchPos, bb.watchYawDeg, team);
+                const FVector fallback{
+                    bb.objPos.X + std::cos(rearRad) * standoff,
+                    bb.objPos.Y + std::sin(rearRad) * standoff,
+                    bb.hasOwnHQ ? bb.ownHQPos.Z : bb.objPos.Z
+                };
+                const bool stale = !ord.hasAnchorPos ||
+                                   Dist2D(ord.anchorPos, bb.objPos) > fb.spgMaxRangeCm - 3000.0f ||
+                                   Dist2D(ord.anchorPos, bb.objPos) < fb.spgMinRangeCm + 1500.0f ||
+                                   !IsSpgCandidateSafeFromEnemyTanks(ord.anchorPos, team, liveTanks, kSpgRetreatTankDistCm);
+                if (stale) {
+                    ord.anchorPos    = fallback;
+                    ord.hasAnchorPos = true;
+                    anchorChanged    = true;
+                }
+            }
+
+            if (anchorChanged || ord.role != rec.order.role || !rec.order.isSpgOrder || ord.orderRevision == 0) {
+                ord.orderRevision++;
+            }
+            rec.order = ord;
+        }
+    }
+
+    if (!tanksEnabled) return;
 
     // Invalidate stale previous-sector anchor claims immediately on sector advance so tanks never stay parked at HQ!
     if (bb.objSector != 255) {
         for (const auto& fb : feedbacks) {
-            if (fb.team != team || !fb.hasCrew) continue;
+            if (fb.team != team || !fb.hasCrew || fb.isSpg) continue;
             auto it = g_records.find(fb.tankActor);
             if (it == g_records.end()) continue;
             auto& rec = it->second;
@@ -1085,12 +1658,14 @@ void AssignTeamOrders(uint8_t team,
         }
     }
 
-    // Track exclusive anchor claims for this team (prevents friendly tanks stacking!)
+    // Track exclusive anchor claims for this team (prevents friendly tanks stacking;
+    // when Tank Battle armies exceed kMaxAnchorsPerSector, overflow tanks distribute evenly across least-claimed anchors!)
     void* claimedBy[kMaxAnchorsPerSector] = {};
+    int   claimCounts[kMaxAnchorsPerSector] = {};
 
     // First pass: preserve valid non-flanking claims to avoid churn
     for (const auto& fb : feedbacks) {
-        if (fb.team != team || !fb.hasCrew) continue;
+        if (fb.team != team || !fb.hasCrew || fb.isSpg) continue;
         auto it = g_records.find(fb.tankActor);
         if (it == g_records.end()) continue;
         const auto& rec = it->second;
@@ -1101,16 +1676,24 @@ void AssignTeamOrders(uint8_t team,
             fb.noShotSec <= 22.0f && fb.laneBlockedCount < 2 && !fb.stuckAtAnchor) {
             if (claimedBy[idx] == nullptr) {
                 claimedBy[idx] = fb.tankActor;
+                claimCounts[idx]++;
             }
         }
     }
 
-    // Second pass: assign role + best exclusive anchor + cluster/threat for each friendly tank
+    // Second pass: assign dynamic role split + best exclusive anchor + cluster/threat for each regular tank.
+    // In Tank Battle Mode: spread targeting across multiple enemy tanks (targetClaims) + weight-class aware wide
+    // blue/red sector anchoring (Heavies spearhead inside sector, Mediums crossfire flanks, Lights wide-flank)!
     int fallbackSlotIdx = 0;
+    int regularSlotIdx  = 0;
+    std::unordered_map<void*, int> tbEnemyTargetClaims;
+    const float effTankRangeCm = tankBattleMode ? std::max(tankRangeCm, 55000.0f) : tankRangeCm;
     for (const auto& fb : feedbacks) {
-        if (fb.team != team || !fb.hasCrew) continue;
+        if (fb.team != team || !fb.hasCrew || fb.isSpg) continue;
         auto& rec = g_records[fb.tankActor];
         rec.team = team;
+        const ArmorSquadSlot squadSlot = static_cast<ArmorSquadSlot>(regularSlotIdx % 3);
+        regularSlotIdx++;
 
         // Clear hunter flag if target died OR if TankIgnoreArmor mode is active
         if (rec.isHunter && (tankIgnoreArmor || !IsValidUObject(rec.hunterTarget) || !IsTankAlive(rec.hunterTarget))) {
@@ -1122,11 +1705,11 @@ void AssignTeamOrders(uint8_t team,
             }
         }
 
-        // Find nearest / hunter enemy tank within TankRange (completely skipped when tankIgnoreArmor == true)
+        // Find nearest / distributed enemy tank within effTankRangeCm (skipped when tankIgnoreArmor == true)
         void*   prioEnemy = nullptr;
         FVector prioPos{};
         if (!tankIgnoreArmor) {
-            float bestEDist = tankRangeCm;
+            float bestEScore = 1e30f;
             for (const auto& lt : liveTanks) {
                 if (lt.team != oppTeam || !lt.alive) continue;
                 const float d = Dist2D(fb.pos, lt.pos);
@@ -1135,11 +1718,18 @@ void AssignTeamOrders(uint8_t team,
                     prioPos   = lt.pos;
                     break;
                 }
-                if (d >= 3000.0f && d <= bestEDist) {
-                    bestEDist = d;
-                    prioEnemy = lt.actor;
-                    prioPos   = lt.pos;
+                if (d >= 2500.0f && d <= effTankRangeCm) {
+                    const int claims = tankBattleMode ? tbEnemyTargetClaims[lt.actor] : 0;
+                    const float sc = d + static_cast<float>(claims) * 12000.0f;
+                    if (sc < bestEScore) {
+                        bestEScore = sc;
+                        prioEnemy  = lt.actor;
+                        prioPos    = lt.pos;
+                    }
                 }
+            }
+            if (tankBattleMode && prioEnemy != nullptr) {
+                tbEnemyTargetClaims[prioEnemy]++;
             }
         }
 
@@ -1166,19 +1756,35 @@ void AssignTeamOrders(uint8_t team,
             rec.evadeCooldownUntil = now + 10.0f;
         }
 
-        // Determine tactical role
+        // Determine tactical role with dynamic 3-tank split:
+        //   TankIgnoreArmor=0: Slot 0 stays InfantrySupport unless directly facing enemy armor (<140m / LOS);
+        //                      Slot 1 is dedicated Anti-Armor Duelist; Slot 2 is Mobile Flank Reserve.
+        //   TankIgnoreArmor=1: ZERO Duel/armor targeting; Slot 0=Main HE Support, Slot 1=Flank HE Support, Slot 2=Reserve HE!
         ArmorRole newRole = ArmorRole::Support;
         if (rec.fallbackTransit) {
             newRole = ArmorRole::Support;
         } else if (now < rec.evadeOrderUntil) {
             newRole = ArmorRole::Evade;
-        } else if (!tankIgnoreArmor && (fb.hasEnemyArmorLos || prioEnemy != nullptr || rec.isHunter)) {
-            newRole = ArmorRole::Duel;
-        } else if (wantFlank || now < rec.flankOrderUntil) {
-            newRole = ArmorRole::Flank;
+        } else if (!tankIgnoreArmor) {
+            const bool closeArmorThreat = (prioEnemy != nullptr) && (Dist2D(fb.pos, prioPos) < 14000.0f);
+            if (rec.isHunter || fb.hasEnemyArmorLos ||
+                (prioEnemy != nullptr && (squadSlot == ArmorSquadSlot::AntiArmorOrFlank ||
+                                          closeArmorThreat ||
+                                          (squadSlot == ArmorSquadSlot::MobileReserve && !bb.hasInfFireReq)))) {
+                newRole = ArmorRole::Duel;
+            } else if (wantFlank || now < rec.flankOrderUntil || squadSlot == ArmorSquadSlot::MobileReserve) {
+                newRole = ArmorRole::Flank;
+            }
+        } else {
+            // Infantry-only HE synergy mode: Slot 1 takes Flank Support wing while Slot 0 holds main axis!
+            if (wantFlank || now < rec.flankOrderUntil || squadSlot == ArmorSquadSlot::AntiArmorOrFlank) {
+                newRole = ArmorRole::Flank;
+            } else {
+                newRole = ArmorRole::Support;
+            }
         }
 
-        // Select exclusive tactical anchor matched to gun depression & flank diversity
+        // Select exclusive tactical anchor matched to gun depression, 3-tank role split & flank diversity
         int bestIdx = -1;
         float bestScore = -1e30f;
         const float curAnchorFlank = (rec.avoidAnchorIdx >= 0 && rec.avoidAnchorIdx < bb.anchorCount)
@@ -1201,15 +1807,42 @@ void AssignTeamOrders(uint8_t team,
             }
 
             if (newRole == ArmorRole::Flank) {
-                // Strongly prefer opposite flank when rotating!
-                if ((curAnchorFlank >= 0.0f && anc.flankAngleDeg < -15.0f) ||
-                    (curAnchorFlank <  0.0f && anc.flankAngleDeg >  15.0f)) {
+                // Strongly prefer opposite / lateral flank when rotating or assigned FlankSupport!
+                if (wantFlank &&
+                    ((curAnchorFlank >= 0.0f && anc.flankAngleDeg < -15.0f) ||
+                     (curAnchorFlank <  0.0f && anc.flankAngleDeg >  15.0f))) {
                     sc += 4500.0f;
+                } else if (std::fabs(anc.flankAngleDeg) >= 20.0f) {
+                    sc += 3000.0f;
                 }
             } else if (newRole == ArmorRole::Duel && prioEnemy != nullptr) {
                 const float dToEnemy = Dist2D(anc.pos, prioPos);
-                if (dToEnemy <= tankRangeCm && dToEnemy >= 4500.0f) sc += 3000.0f;
+                if (dToEnemy <= effTankRangeCm && dToEnemy >= 4500.0f) sc += 3000.0f;
                 else sc -= 3000.0f;
+            } else if (squadSlot == ArmorSquadSlot::MainSupport && !tankBattleMode) {
+                // Main Infantry Support tank prefers central axis & range to active InfantryFireRequest!
+                if (std::fabs(anc.flankAngleDeg) < 25.0f) sc += 2200.0f;
+                if (bb.hasInfFireReq) {
+                    const float dReq = Dist2D(anc.pos, bb.infFireReqPos);
+                    if (dReq >= 3500.0f && dReq <= 22000.0f) sc += 2800.0f;
+                }
+            }
+
+            if (tankBattleMode) {
+                const bool inZone = bb.hasObjStripBounds
+                    ? IsPointInOrientedSectorStrip(anc.pos, bb.objStripCenter,
+                                                   bb.frontAxis[0], bb.frontAxis[1],
+                                                   bb.objSectorHalfCm, bb.objStripHalfWidthCm)
+                    : IsPointInSectorCaptureZone(anc.pos, bb.hasObjGridCenter,
+                                                 bb.objGridCenter, bb.objPos, bb.objSectorHalfCm);
+                const bool inFourGrid = IsPointInSectorCaptureZone(
+                    anc.pos, bb.hasObjGridCenter, bb.objGridCenter, bb.objPos, bb.objSectorHalfCm);
+                sc += ComputeTankBattleAnchorBonus(fb.weightClass, anc.flankAngleDeg, inZone, inFourGrid);
+            }
+
+            // Req C: bias anchor/approach selection toward nose-first entry facing the frontline watch axis
+            if (bb.hasWatchPos) {
+                sc += ComputeNoseFirstAnchorBias(fb.pos, anc.pos, bb.watchYawDeg);
             }
 
             // Distance & hysteresis bonus for staying at a working anchor
@@ -1224,9 +1857,30 @@ void AssignTeamOrders(uint8_t team,
 
         if (bestIdx >= 0) {
             claimedBy[bestIdx] = fb.tankActor;
+            claimCounts[bestIdx]++;
+        } else if (tankBattleMode && bb.anchorCount > 0) {
+            // Massive Tank Battle army (> kMaxAnchorsPerSector): spread extra tanks evenly onto least-claimed valid anchors!
+            int   bestSharedIdx   = -1;
+            int   minClaims       = 999999;
+            float bestSharedScore = -1e30f;
+            for (int i = 0; i < bb.anchorCount; ++i) {
+                const auto& anc = bb.anchors[i];
+                if (!anc.valid || now < anc.invalidatedUntil) continue;
+                if (i == rec.avoidAnchorIdx && now < rec.avoidAnchorUntil) continue;
+                const float sc = anc.score - Dist2D(fb.pos, anc.pos) * 0.14f;
+                if (claimCounts[i] < minClaims || (claimCounts[i] == minClaims && sc > bestSharedScore)) {
+                    minClaims       = claimCounts[i];
+                    bestSharedScore = sc;
+                    bestSharedIdx   = i;
+                }
+            }
+            if (bestSharedIdx >= 0) {
+                bestIdx = bestSharedIdx;
+                claimCounts[bestIdx]++;
+            }
         }
 
-        // Pre-select best enemy InfantryCluster from Blackboard for Support role
+        // Pre-select best enemy InfantryCluster from Blackboard (boosting clusters near InfantryFireRequest!)
         int bestCluster = -1;
         if (bb.enemyClusterCount > 0) {
             const FVector refPt = (bestIdx >= 0) ? bb.anchors[bestIdx].pos : fb.pos;
@@ -1235,7 +1889,10 @@ void AssignTeamOrders(uint8_t team,
                 const auto& cl = bb.enemyClusters[c];
                 const float d  = Dist2D(refPt, { cl.x, cl.y, cl.z });
                 if (d < 800.0f || d > 24000.0f) continue;
-                const float cs = static_cast<float>(cl.count) * 3500.0f - d;
+                float cs = static_cast<float>(cl.count) * 3500.0f - d;
+                if (bb.hasInfFireReq && Dist2D({ cl.x, cl.y, cl.z }, bb.infFireReqPos) < 4500.0f) {
+                    cs += 4500.0f;
+                }
                 if (cs > bestCScore) { bestCScore = cs; bestCluster = c; }
             }
         }
@@ -1243,18 +1900,27 @@ void AssignTeamOrders(uint8_t team,
         // Build final ArmorOrder
         ArmorOrder ord = rec.order;
         ord.role              = newRole;
+        ord.squadSlot         = squadSlot;
         ord.isHunter          = rec.isHunter;
         ord.hunterTarget      = rec.hunterTarget;
         ord.priorityEnemyTank = prioEnemy;
-        ord.priorityThreatPos = prioEnemy ? prioPos : (bb.hasWatchPos ? bb.watchPos : (bb.hasObj ? bb.objPos : bb.escortPos));
-        ord.hasThreatPos      = (prioEnemy != nullptr) || bb.hasWatchPos || bb.hasObj || bb.hasEscort;
+        ord.hasInfFireReq     = bb.hasInfFireReq && (newRole != ArmorRole::Duel);
+        ord.infFireReqPos     = bb.infFireReqPos;
+        ord.priorityThreatPos = prioEnemy ? prioPos
+            : (ord.hasInfFireReq ? bb.infFireReqPos
+               : (bb.hasWatchPos ? bb.watchPos : (bb.hasObj ? bb.objPos : bb.escortPos)));
+        ord.hasThreatPos      = (prioEnemy != nullptr) || ord.hasInfFireReq || bb.hasWatchPos || bb.hasObj || bb.hasEscort;
         ord.fallbackTransit   = rec.fallbackTransit;
         ord.preferredCluster  = bestCluster;
 
-        // Populate watchPos/watchYawDeg (enemy approach axis or active priority enemy tank — NEVER own rear!)
+        // Populate watchPos/watchYawDeg (priority enemy tank -> InfantryFireRequest -> enemy approach axis)
         if (prioEnemy != nullptr) {
             ord.watchPos    = prioPos;
             ord.watchYawDeg = std::atan2(prioPos.Y - fb.pos.Y, prioPos.X - fb.pos.X) * kRadDeg;
+            ord.hasWatchPos = true;
+        } else if (ord.hasInfFireReq && Dist2D(fb.pos, bb.infFireReqPos) <= 24000.0f) {
+            ord.watchPos    = bb.infFireReqPos;
+            ord.watchYawDeg = std::atan2(bb.infFireReqPos.Y - fb.pos.Y, bb.infFireReqPos.X - fb.pos.X) * kRadDeg;
             ord.hasWatchPos = true;
         } else if (bb.hasWatchPos) {
             ord.watchPos = bb.watchPos;
@@ -1285,24 +1951,46 @@ void AssignTeamOrders(uint8_t team,
             // Smooth interim standoff fallback anchored to CURRENT objective (never stale Sector 0 or far-rear HQ!)
             const FVector obj = bb.hasObj    ? bb.objPos    : bb.escortPos;
             const FVector esc = bb.hasEscort ? bb.escortPos : bb.objPos;
-            float ux = 0.0f, uy = 0.0f;
-            if (bb.hasWatchPos) {
-                const float rearRad = WrapDeg(bb.watchYawDeg + 180.0f) * kDegRad;
-                ux = std::cos(rearRad);
-                uy = std::sin(rearRad);
+            FVector fallback{};
+            if (tankBattleMode) {
+                // Place interim Tank Battle waypoints STRICTLY INSIDE the active blue/red sector strip across wide lanes!
+                float frontX = bb.frontAxis[0], frontY = bb.frontAxis[1];
+                if (frontX * frontX + frontY * frontY < 0.01f) {
+                    const float fwRad = bb.hasWatchPos ? (bb.watchYawDeg * kDegRad) : ((team == 1) ? kPi : 0.0f);
+                    frontX = std::cos(fwRad); frontY = std::sin(fwRad);
+                }
+                const float rightX = -frontY, rightY = frontX;
+                const FVector stripC = bb.hasObjStripBounds ? bb.objStripCenter
+                                                            : (bb.hasObjGridCenter ? bb.objGridCenter : obj);
+                const float halfD = ClampF(bb.objSectorHalfCm, 15000.0f, 24000.0f);
+                const float halfW = bb.hasObjStripBounds ? ClampF(bb.objStripHalfWidthCm, 22000.0f, 65000.0f) : 45000.0f;
+                static constexpr float kTbFallbackLats[7] = { 0.0f, -14000.0f, 14000.0f, -26000.0f, 26000.0f, -37000.0f, 37000.0f };
+                const float depthOff = -0.35f * halfD + static_cast<float>(fallbackSlotIdx % 2) * (0.28f * halfD);
+                const float latOff   = ClampF(kTbFallbackLats[fallbackSlotIdx % 7], -(halfW - 8000.0f), (halfW - 8000.0f));
+                fallbackSlotIdx++;
+                fallback = { stripC.X + frontX * depthOff + rightX * latOff,
+                             stripC.Y + frontY * depthOff + rightY * latOff,
+                             obj.Z };
             } else {
-                const float d = std::max(100.0f, std::hypot(esc.X - obj.X, esc.Y - obj.Y));
-                ux = (esc.X - obj.X) / d;
-                uy = (esc.Y - obj.Y) / d;
+                float ux = 0.0f, uy = 0.0f;
+                if (bb.hasWatchPos) {
+                    const float rearRad = WrapDeg(bb.watchYawDeg + 180.0f) * kDegRad;
+                    ux = std::cos(rearRad);
+                    uy = std::sin(rearRad);
+                } else {
+                    const float d = std::max(100.0f, std::hypot(esc.X - obj.X, esc.Y - obj.Y));
+                    ux = (esc.X - obj.X) / d;
+                    uy = (esc.Y - obj.Y) / d;
+                }
+                const float standoff = bb.isDefendingTeam ? 5500.0f : 9500.0f;
+                const float latOff   = static_cast<float>((fallbackSlotIdx % 3) - 1) * 2800.0f;
+                fallbackSlotIdx++;
+                fallback = { obj.X + ux * standoff - uy * latOff,
+                             obj.Y + uy * standoff + ux * latOff,
+                             obj.Z };
             }
-            const float standoff = bb.isDefendingTeam ? 5500.0f : 9500.0f;
-            const float latOff   = static_cast<float>((fallbackSlotIdx % 3) - 1) * 2800.0f;
-            fallbackSlotIdx++;
-            const FVector fallback{ obj.X + ux * standoff - uy * latOff,
-                                    obj.Y + uy * standoff + ux * latOff,
-                                    obj.Z };
             const bool staleAnchor = !ord.hasAnchorPos ||
-                                     (bb.hasObj && Dist2D(ord.anchorPos, bb.objPos) > 18000.0f) ||
+                                     (bb.hasObj && Dist2D(ord.anchorPos, bb.objPos) > (tankBattleMode ? 52000.0f : 18000.0f)) ||
                                      (ord.anchorIdx < 0 && Dist2D(ord.anchorPos, fallback) > 3500.0f);
             if (staleAnchor) {
                 ord.anchorIdx    = -1;
@@ -1322,6 +2010,287 @@ void AssignTeamOrders(uint8_t team,
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Pure Offline-Testable Director Helpers (Req 1)
+// ---------------------------------------------------------------------------
+ArmorCapCounts ComputeArmorCapCounts(const std::vector<CachedTank>& liveTanks) {
+    ArmorCapCounts c{};
+    for (const auto& lt : liveTanks) {
+        if (!lt.alive || (lt.team != 1 && lt.team != 2)) continue;
+        if (lt.isSpg) {
+            c.spgTeam[lt.team]++;
+            c.spgGlobal++;
+        } else {
+            c.regularTeam[lt.team]++;
+            c.regularGlobal++;
+        }
+    }
+    return c;
+}
+
+bool CanTeamActivateSpg(bool spgEnabled, int activeTeamSpgs) {
+    return spgEnabled && (activeTeamSpgs < 1);
+}
+
+float ComputeIdealSpgStandoffCm(float minRangeCm, float maxRangeCm, bool isDefending) {
+    // Round 3: Keep attacking SPGs deep in the friendly rear (78..88% of maxRange, ~460..530m for 600m SPGs;
+    // ~180..210m for short-range AVRE) so they bombard safely instead of pushing into enemy heavy tanks!
+    const float lo       = std::max(5000.0f, minRangeCm);
+    const float hi       = std::max(lo + 2000.0f, maxRangeCm);
+    const float safeHi   = std::max(lo + 1500.0f, hi * 0.90f);
+    const float atkFloor = std::min(34000.0f, hi * 0.72f);
+    const float safeLo   = std::min(safeHi, std::max(lo + 8000.0f, isDefending ? (lo + 4500.0f) : atkFloor));
+    const float desired  = isDefending ? (hi * 0.76f) : (hi * 0.83f);
+    return ClampF(desired, safeLo, safeHi);
+}
+
+float ComputeSpgRearYawRad(const FVector& objPos, bool hasOwnHQ, const FVector& ownHQPos,
+                           bool hasWatchPos, float watchYawDeg, uint8_t team) {
+    if (hasOwnHQ && Dist2D(ownHQPos, objPos) > 1000.0f) {
+        return std::atan2(ownHQPos.Y - objPos.Y, ownHQPos.X - objPos.X);
+    }
+    if (hasWatchPos) {
+        return WrapDeg(watchYawDeg + 180.0f) * kDegRad;
+    }
+    return (team == 1) ? 0.0f : kPi;
+}
+
+bool IsSpgCandidateSafeFromEnemyTanks(const FVector& candPos, uint8_t team,
+                                      const std::vector<CachedTank>& liveTanks,
+                                      float minEnemyTankDistCm) {
+    if (team != 1 && team != 2) return true;
+    const uint8_t oppTeam = (team == 1) ? 2 : 1;
+    const float minSq = minEnemyTankDistCm * minEnemyTankDistCm;
+    for (const auto& lt : liveTanks) {
+        if (lt.team != oppTeam || !lt.alive || lt.isSpg) continue;
+        const float dx = candPos.X - lt.pos.X;
+        const float dy = candPos.Y - lt.pos.Y;
+        if (dx * dx + dy * dy < minSq) return false;
+    }
+    return true;
+}
+
+float ComputeNoseFirstAnchorBias(const FVector& tankPos, const FVector& anchorPos, float watchYawDeg) {
+    const float dx = anchorPos.X - tankPos.X;
+    const float dy = anchorPos.Y - tankPos.Y;
+    const float d  = std::hypot(dx, dy);
+    if (d <= 1500.0f) return 0.0f;
+    const float ax = dx / d;
+    const float ay = dy / d;
+    const float wrad = watchYawDeg * kDegRad;
+    const float alignDot = ax * std::cos(wrad) + ay * std::sin(wrad);
+    return (alignDot >= 0.0f) ? (alignDot * 2200.0f) : (alignDot * 1800.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Pure Tank Battle Mode Helpers (100% Offline-Testable)
+// ---------------------------------------------------------------------------
+bool IsTankInActiveCombat(const TankDirectorFeedback& fb,
+                          const std::vector<CachedTank>& liveTanks,
+                          bool tankBattleMode) {
+    if (fb.tookHitRecently) return true;
+    if (fb.sinceLastShotSec < 18.0f) return true;
+    if (fb.crewState == 2u || fb.crewState == 3u) return true; // Engaging / Evading
+    if (fb.hasEnemyArmorLos) return true;
+    if (fb.engagedEnemyTank != nullptr) {
+        for (const auto& lt : liveTanks) {
+            if (lt.actor == fb.engagedEnemyTank && lt.alive) {
+                return true;
+            }
+        }
+    }
+    if (tankBattleMode && (fb.team == 1u || fb.team == 2u)) {
+        const uint8_t oppTeam = (fb.team == 1u) ? 2u : 1u;
+        const float proxCm = fb.hasEnemyInArc ? 48000.0f : 35000.0f;
+        const float proxSq = proxCm * proxCm;
+        for (const auto& lt : liveTanks) {
+            if (lt.team != oppTeam || !lt.alive) continue;
+            const float dx = fb.pos.X - lt.pos.X;
+            const float dy = fb.pos.Y - lt.pos.Y;
+            if (dx * dx + dy * dy <= proxSq) return true;
+        }
+    }
+    return false;
+}
+
+void ComputeTankBattlePlans(const TankBattleInputs& in, TankBattleTeamPlan outPlans[3]) {
+    const int fallbackBase = std::clamp(in.baseTanksPerTeam, 1, 999);
+    const int baseTeam[3]  = {
+        0,
+        (in.baseTanksTeam[1] > 0) ? std::clamp(in.baseTanksTeam[1], 1, 999) : fallbackBase,
+        (in.baseTanksTeam[2] > 0) ? std::clamp(in.baseTanksTeam[2], 1, 999) : fallbackBase,
+    };
+    const int maxCap = (in.maxTanksPerTeam > 0) ? std::clamp(in.maxTanksPerTeam, 1, 999) : 999;
+    auto clampCap = [&](int v) -> int { return std::clamp(v, 1, maxCap); };
+    outPlans[0] = TankBattleTeamPlan{};
+
+    const float sectorDiff = static_cast<float>(in.sectorsOwned[1] - in.sectorsOwned[2]);
+    const float killDiff   = static_cast<float>(in.recentTankKills[1] - in.recentTankKills[2]);
+    // Normalize livePower relative to each team's configured base count so intentional asymmetric
+    // setups (e.g., Team1=8 vs Team2=3) don't falsely treat the larger team as dominating at 0:0!
+    const float normScale = static_cast<float>(std::max(1, (baseTeam[1] + baseTeam[2]) / 2));
+    const float normPwr1  = static_cast<float>(in.livePower[1]) * (normScale / static_cast<float>(baseTeam[1]));
+    const float normPwr2  = static_cast<float>(in.livePower[2]) * (normScale / static_cast<float>(baseTeam[2]));
+    const float powerDiff = (baseTeam[1] == baseTeam[2])
+        ? static_cast<float>(in.livePower[1] - in.livePower[2])
+        : (normPwr1 - normPwr2);
+
+    for (uint8_t team = 1; team <= 2; ++team) {
+        const int baseCap    = baseTeam[team];
+        const int step1      = std::max(1, (baseCap * 15 + 50) / 100);
+        const int step2      = std::max(2, (baseCap * 30 + 50) / 100);
+        const int step3      = std::max(3, (baseCap * 45 + 50) / 100);
+        const int domDrop    = std::max(1, (baseCap * 15 + 50) / 100);
+        const float sgn      = (team == 1) ? 1.0f : -1.0f;
+        const uint8_t opp    = (team == 1) ? 2 : 1;
+        const float secTerm  = ClampF(sgn * sectorDiff * 0.30f, -0.60f, 0.60f);
+        const float killTerm = ClampF(sgn * killDiff   * 0.10f, -0.35f, 0.35f);
+        const float pwrTerm  = ClampF(sgn * powerDiff  * 0.04f, -0.25f, 0.25f);
+        float capTerm = 0.0f;
+        if (in.enemyCapProg[team] >= 0.35f) capTerm -= 0.15f;
+        if (in.enemyCapProg[opp]  >= 0.35f) capTerm += 0.10f;
+        const float dom = ClampF(secTerm + killTerm + pwrTerm + capTerm, -1.0f, 1.0f);
+
+        TankBattleTeamPlan pl{};
+        pl.dominance = dom;
+        if (dom < -0.75f) {
+            // Desperate underdog -> Heavy Tank Armored Counteroffensive Surge!
+            pl.targetTanks = clampCap(baseCap + step3);
+            pl.lightPct    = 0;
+            pl.medPct      = 10;
+            pl.heavyPct    = 90;
+            pl.respawnSec  = 5.0f;
+            pl.surge       = true;
+        } else if (dom < -0.45f) {
+            // Heavily pressured -> +2..30% tanks, 80% Heavy armor
+            pl.targetTanks = clampCap(baseCap + step2);
+            pl.lightPct    = 0;
+            pl.medPct      = 20;
+            pl.heavyPct    = 80;
+            pl.respawnSec  = 8.0f;
+            pl.surge       = false;
+        } else if (dom < -0.20f) {
+            // Mildly behind -> +1..15% tank, 60% Heavy armor
+            pl.targetTanks = clampCap(baseCap + step1);
+            pl.lightPct    = 5;
+            pl.medPct      = 35;
+            pl.heavyPct    = 60;
+            pl.respawnSec  = 12.0f;
+            pl.surge       = false;
+        } else if (dom <= 0.20f) {
+            // Balanced armored battle -> mixed Light/Medium/Heavy division
+            pl.targetTanks = clampCap(baseCap);
+            pl.lightPct    = 20;
+            pl.medPct      = 45;
+            pl.heavyPct    = 35;
+            pl.respawnSec  = 18.0f;
+            pl.surge       = false;
+        } else if (dom <= 0.50f) {
+            // Mildly dominating -> shift toward Light/Medium so underdog can fight back
+            pl.targetTanks = clampCap(baseCap);
+            pl.lightPct    = 30;
+            pl.medPct      = 50;
+            pl.heavyPct    = 20;
+            pl.respawnSec  = 24.0f;
+            pl.surge       = false;
+        } else {
+            // Strongly dominating -> reduce count & heavy ratio, longer respawn
+            pl.targetTanks = clampCap(std::max(1, baseCap - domDrop));
+            pl.lightPct    = 40;
+            pl.medPct      = 45;
+            pl.heavyPct    = 15;
+            pl.respawnSec  = 32.0f;
+            pl.surge       = false;
+        }
+        outPlans[team] = pl;
+    }
+}
+
+bool IsPointInSectorCaptureZone(const FVector& pos, bool hasGridCenter, const FVector& gridCenter,
+                                const FVector& strongpointPos, float halfExtentCm) {
+    const float h = ClampF(halfExtentCm, 12000.0f, 30000.0f);
+    if (hasGridCenter && (gridCenter.X != 0.0f || gridCenter.Y != 0.0f)) {
+        if (std::fabs(pos.X - gridCenter.X) <= h && std::fabs(pos.Y - gridCenter.Y) <= h) {
+            return true;
+        }
+    }
+    return Dist2D(pos, strongpointPos) <= h;
+}
+
+bool IsPointInOrientedSectorStrip(const FVector& pos, const FVector& stripCenter,
+                                  float frontX, float frontY, float halfDepthCm, float halfWidthCm) {
+    const float fLen = std::hypot(frontX, frontY);
+    const float fx   = (fLen > 0.01f) ? (frontX / fLen) : 1.0f;
+    const float fy   = (fLen > 0.01f) ? (frontY / fLen) : 0.0f;
+    const float rx   = -fy;
+    const float ry   =  fx;
+    const float dx   = pos.X - stripCenter.X;
+    const float dy   = pos.Y - stripCenter.Y;
+    const float depth = dx * fx + dy * fy;
+    const float lat   = dx * rx + dy * ry;
+    const float hd = ClampF(halfDepthCm, 12000.0f, 30000.0f);
+    const float hw = ClampF(halfWidthCm, hd, 72000.0f);
+    return (std::fabs(depth) <= hd) && (std::fabs(lat) <= hw);
+}
+
+int ComputeTankBattleCaptureWeight(const FVector& pos, const FVector& fourGridCenter,
+                                   const FVector& stripCenter, float frontX, float frontY,
+                                   float halfDepthCm, float stripHalfWidthCm) {
+    const float fLen = std::hypot(frontX, frontY);
+    const float fx   = (fLen > 0.01f) ? (frontX / fLen) : 1.0f;
+    const float fy   = (fLen > 0.01f) ? (frontY / fLen) : 0.0f;
+    const float rx   = -fy;
+    const float ry   =  fx;
+    const float hd   = ClampF(halfDepthCm, 12000.0f, 30000.0f);
+    const float hw   = ClampF(stripHalfWidthCm, hd, 72000.0f);
+
+    // 1. Inside the black-circle sector's 4-grid block (2x2 grid squares = 400m x 400m):
+    //    boosted strongpoint weight (3x, matching vanilla HLL black-circle strongpoint dominance!)
+    const float fgDx = pos.X - fourGridCenter.X;
+    const float fgDy = pos.Y - fourGridCenter.Y;
+    const float fgDepth = fgDx * fx + fgDy * fy;
+    const float fgCross = fgDx * rx + fgDy * ry;
+    if (std::fabs(fgDepth) <= hd && std::fabs(fgCross) <= hd) {
+        return kTankBattleFourGridWeight;
+    }
+
+    // 2. Inside the 2-column / 2-row active sector strip outside the 4-grid block:
+    //    still pulls capture at 1x base weight (less than inside the 4-grid block!)
+    const float stDx = pos.X - stripCenter.X;
+    const float stDy = pos.Y - stripCenter.Y;
+    const float stDepth = stDx * fx + stDy * fy;
+    const float stCross = stDx * rx + stDy * ry;
+    if (std::fabs(stDepth) <= hd && std::fabs(stCross) <= hw) {
+        return kTankBattleStripWeight;
+    }
+    return 0;
+}
+
+float ComputeTankBattleAnchorBonus(TankWeightClass weightClass, float flankAngleDeg, bool inSectorZone,
+                                   bool inFourGrid) {
+    const float absAng = std::fabs(flankAngleDeg);
+    float bonus = inSectorZone ? 4200.0f : -1500.0f;
+    if (inFourGrid) {
+        if (weightClass == TankWeightClass::Heavy)       bonus += 3800.0f;
+        else if (weightClass == TankWeightClass::Medium) bonus += 2400.0f;
+        else                                             bonus += 1000.0f;
+    }
+    if (weightClass == TankWeightClass::Heavy) {
+        // Heavy tanks spearhead into the 4-grid strongpoint block for 3x capture weight!
+        if (absAng <= 45.0f) bonus += 3200.0f;
+        else if (absAng <= 80.0f) bonus += 1200.0f;
+    } else if (weightClass == TankWeightClass::ReconLight) {
+        // Light / Recon tanks swing wide across the 2-col/2-row strip to flank enemy heavies' side/rear armor!
+        if (absAng >= 70.0f) bonus += 3400.0f;
+        else if (absAng >= 40.0f) bonus += 1400.0f;
+    } else {
+        // Medium tanks form crossfire wings across inner flanks & 4-grid approaches
+        if (absAng >= 28.0f && absAng <= 88.0f) bonus += 2600.0f;
+        else if (absAng < 28.0f) bonus += 1200.0f;
+    }
+    return bonus;
+}
+
+// ---------------------------------------------------------------------------
 // Public Director API
 // ---------------------------------------------------------------------------
 void DirectorInit() {
@@ -1332,7 +2301,8 @@ void DirectorReset() {
     for (int i = 0; i < 3; ++i) {
         g_bb[i]    = ArmorBlackboard{};
         g_bb[i].team = static_cast<uint8_t>(i);
-        g_cache[i] = TeamAnchorCache{};
+        g_cache[i]    = TeamAnchorCache{};
+        g_spgCache[i] = TeamSpgAnchorCache{};
         g_balanceCooldownUntil[i]  = 0.0f;
         g_tankAdvSince[i]          = -1.0f;
         g_pendingHunterTarget[i]   = nullptr;
@@ -1356,14 +2326,27 @@ void DirectorReset() {
     g_prevArmorBalance       = true;
     g_prevBalanceScoreThresh = 6.0f;
     g_redeploySeq            = 0;
+    g_tbPlanSeq              = 0;
+    g_nextTbPlanAt           = -1.0f;
+    g_nextTbLogAt            = -1.0f;
+    g_prevTankBattleMode     = false;
+    for (int i = 0; i < 3; ++i) {
+        g_tbLastTarget[i]   = 5;
+        g_tbLastHeavyPct[i] = 35;
+        g_tbTeamKillTimes[i].clear();
+    }
     DirectorClearBalanceFile();
     DirectorClearRedeployFile();
+    DirectorClearTankBattlePlanFile();
 }
 
 void DirectorClearAllTanks() {
     for (int i = 0; i < 3; ++i) {
         g_bb[i].activeFriendlyTanks = 0;
         g_bb[i].activeEnemyTanks    = 0;
+        g_bb[i].activeFriendlySpgs  = 0;
+        g_bb[i].activeEnemySpgs     = 0;
+        g_bb[i].spgAnchor.invalidatedUntil = 0.0f;
         for (int a = 0; a < kMaxAnchorsPerSector; ++a) {
             g_bb[i].anchors[a].invalidatedUntil = 0.0f;
         }
@@ -1379,16 +2362,21 @@ void DirectorClearAllTanks() {
     g_redeployQueue.clear();
     g_nextBlackboardAt = -1.0f;
     g_nextBalanceAt    = -1.0f;
+    g_nextTbPlanAt     = -1.0f;
+    for (int i = 0; i < 3; ++i) g_tbTeamKillTimes[i].clear();
     DirectorClearBalanceFile();
     DirectorClearRedeployFile();
+    DirectorClearTankBattlePlanFile();
 }
 
 void DirectorSetModDir(const wchar_t* modDirW) {
     if (!modDirW || !modDirW[0]) return;
     std::swprintf(g_balancePath, MAX_PATH, L"%ls\\armor_balance.txt", modDirW);
     std::swprintf(g_redeployPath, MAX_PATH, L"%ls\\armor_redeploy.txt", modDirW);
+    std::swprintf(g_tbPlanPath, MAX_PATH, L"%ls\\tank_battle_plan.txt", modDirW);
     DirectorClearBalanceFile();
     DirectorClearRedeployFile();
+    DirectorClearTankBattlePlanFile();
 }
 
 void DirectorClearBalanceFile() {
@@ -1398,6 +2386,10 @@ void DirectorClearBalanceFile() {
 void DirectorClearRedeployFile() {
     g_redeployQueue.clear();
     if (g_redeployPath[0] != L'\0') DeleteFileW(g_redeployPath);
+}
+
+void DirectorClearTankBattlePlanFile() {
+    if (g_tbPlanPath[0] != L'\0') DeleteFileW(g_tbPlanPath);
 }
 
 void DirectorOnTanksDisabled() {
@@ -1411,18 +2403,21 @@ void DirectorRegisterTank(void* tankActor, uint8_t team, float now) {
     rec.team = team;
     if (rec.spawnedAt < 0.0f) {
         rec.spawnedAt = now;
-        if (g_balanceVerifyPending[team]) {
-            g_balanceVerifyPending[team]  = false;
-            g_balanceVerifyDeadline[team] = 0.0f;
-        }
-        if (g_prevArmorBalance && g_pendingHunterTarget[team] != nullptr && now <= g_pendingHunterUntil[team]) {
-            rec.isHunter     = true;
-            rec.hunterTarget = g_pendingHunterTarget[team];
-            g_pendingHunterTarget[team] = nullptr;
-            g_pendingHunterUntil[team]  = 0.0f;
-            if (auto logFn = PlatformGetLogFn()) {
-                logFn("HLLTank hunter bound: team=%u counterHeavy=0x%p -> target=0x%p",
-                      team, tankActor, rec.hunterTarget);
+        const bool isSpg = IsTankSpg(tankActor);
+        if (!isSpg) {
+            if (g_balanceVerifyPending[team]) {
+                g_balanceVerifyPending[team]  = false;
+                g_balanceVerifyDeadline[team] = 0.0f;
+            }
+            if (g_prevArmorBalance && g_pendingHunterTarget[team] != nullptr && now <= g_pendingHunterUntil[team]) {
+                rec.isHunter     = true;
+                rec.hunterTarget = g_pendingHunterTarget[team];
+                g_pendingHunterTarget[team] = nullptr;
+                g_pendingHunterUntil[team]  = 0.0f;
+                if (auto logFn = PlatformGetLogFn()) {
+                    logFn("HLLTank hunter bound: team=%u counterHeavy=0x%p -> target=0x%p",
+                          team, tankActor, rec.hunterTarget);
+                }
             }
         }
     }
@@ -1435,20 +2430,47 @@ void DirectorTick(void* world,
                   bool enableArmorBalance,
                   float balanceScoreThresh,
                   bool tanksEnabled,
+                  bool spgEnabled,
                   bool tankIgnoreArmor,
                   float now,
-                  int64_t& outBalanceTriggers) {
-    // Prune destroyed tanks from director records
+                  int64_t& outBalanceTriggers,
+                  bool tankBattleMode,
+                  int tankBattleBaseTanks,
+                  int tankBattleMaxTanks,
+                  int tankBattleBaseTanksTeam1,
+                  int tankBattleBaseTanksTeam2) {
+    // Prune destroyed tanks from director records (and credit team-level tank loss in Tank Battle Mode!)
     for (auto it = g_records.begin(); it != g_records.end(); ) {
         bool found = false;
         for (const auto& lt : liveTanks) {
             if (lt.actor == it->first) { found = true; break; }
         }
-        if (!found) it = g_records.erase(it);
-        else ++it;
+        if (!found) {
+            if (tankBattleMode && !it->second.order.isSpgOrder &&
+                (it->second.team == 1 || it->second.team == 2) &&
+                (now - it->second.lastRedeployReqAt) > 6.0f &&
+                it->second.spawnedAt > 0.0f && (now - it->second.spawnedAt) > 5.0f) {
+                const uint8_t killerTeam = (it->second.team == 1) ? 2 : 1;
+                g_tbTeamKillTimes[killerTeam].push_back(now);
+            }
+            it = g_records.erase(it);
+        } else {
+            ++it;
+        }
     }
 
-    if (!tanksEnabled) return;
+    if (tankBattleMode != g_prevTankBattleMode) {
+        g_prevTankBattleMode = tankBattleMode;
+        if (!tankBattleMode) {
+            DirectorClearTankBattlePlanFile();
+        } else {
+            g_nextTbPlanAt = now;
+            g_nextTbLogAt  = now;
+        }
+        for (int t = 1; t <= 2; ++t) g_cache[t].initialized = false;
+    }
+
+    if (!tanksEnabled && !spgEnabled) return;
 
     bool urgentOrder = false;
     auto logFn = PlatformGetLogFn();
@@ -1574,35 +2596,66 @@ void DirectorTick(void* world,
             if (bb.hasEscort) {
                 bb.escortPos = { escArr[0], escArr[1], escArr[2] };
             }
+            bb.hasOwnHQ = intel.valid && intel.hasOwnHQ;
+            if (bb.hasOwnHQ) {
+                bb.ownHQPos = { intel.ownHQPos[0], intel.ownHQPos[1], intel.ownHQPos[2] };
+            }
+            bb.hasObjGridCenter = intel.valid && intel.hasObjGridCenter;
+            if (bb.hasObjGridCenter) {
+                bb.objGridCenter = { intel.objGridCenter[0], intel.objGridCenter[1], bb.objPos.Z };
+            }
+            bb.objSectorHalfCm    = (intel.valid && intel.objSectorHalfCm >= 12000.0f) ? intel.objSectorHalfCm : 20000.0f;
+            bb.hasObjStripBounds  = intel.valid && intel.hasObjStripBounds;
+            if (intel.valid) {
+                bb.frontAxis[0]        = intel.frontAxis[0];
+                bb.frontAxis[1]        = intel.frontAxis[1];
+                bb.objStripCenter      = { intel.objStripCenter[0], intel.objStripCenter[1], bb.objPos.Z };
+                bb.objStripHalfWidthCm = (intel.objStripHalfWidthCm >= 15000.0f) ? intel.objStripHalfWidthCm : 56000.0f;
+            } else {
+                bb.frontAxis[0] = (team == 1) ? -1.0f : 1.0f;
+                bb.frontAxis[1] = 0.0f;
+                bb.objStripCenter = bb.objPos;
+                bb.objStripHalfWidthCm = 56000.0f;
+            }
+            bb.sectorsOwned[0]    = intel.valid ? intel.sectorsOwned[0] : 0;
+            bb.sectorsOwned[1]    = intel.valid ? intel.sectorsOwned[1] : 0;
+            bb.sectorsOwned[2]    = intel.valid ? intel.sectorsOwned[2] : 0;
+            bb.activeEnemyCapProg = intel.valid ? intel.activeEnemyCapProg : 0.0f;
+            bb.activeMyCapProg    = intel.valid ? intel.activeMyCapProg : 0.0f;
 
             // Query enemy infantry clusters directly from HLLAI SpatialGrid (ZERO duplicate scans!)
-            bb.enemyClusterCount = HLLAI::GetInfantryClusters(oppTeam, bb.enemyClusters, kMaxEnemyClusters);
+            bb.enemyClusterCount = tankBattleMode ? 0 : HLLAI::GetInfantryClusters(oppTeam, bb.enemyClusters, kMaxEnemyClusters);
 
-            int fCnt = 0, eCnt = 0;
-            for (const auto& lt : liveTanks) {
-                if (!lt.alive) continue;
-                if (lt.team == team) fCnt++;
-                else if (lt.team == oppTeam) eCnt++;
-            }
-            bb.activeFriendlyTanks = fCnt;
-            bb.activeEnemyTanks    = eCnt;
+            // Count regular tanks & SPGs strictly separately (SPGs never count toward tank caps!)
+            const ArmorCapCounts caps = ComputeArmorCapCounts(liveTanks);
+            bb.activeFriendlyTanks = caps.regularTeam[team];
+            bb.activeEnemyTanks    = caps.regularTeam[oppTeam];
+            bb.activeFriendlySpgs  = caps.spgTeam[team];
+            bb.activeEnemySpgs     = caps.spgTeam[oppTeam];
 
             UpdateTeamWatchAxis(team, intel, liveTanks, tankIgnoreArmor);
             if (isScheduled2Hz) {
-                EvaluateTankRedeploys(team, intel, liveTanks, feedbacks, bbDt, now);
+                EvaluateTankRedeploys(team, intel, liveTanks, feedbacks, bbDt, now, tankBattleMode);
             }
         }
 
-        AssignTeamOrders(1, liveTanks, feedbacks, tankRangeCm, tankIgnoreArmor, now);
-        AssignTeamOrders(2, liveTanks, feedbacks, tankRangeCm, tankIgnoreArmor, now);
+        AssignTeamOrders(1, liveTanks, feedbacks, tankRangeCm, tanksEnabled, spgEnabled, tankIgnoreArmor, tankBattleMode, now);
+        AssignTeamOrders(2, liveTanks, feedbacks, tankRangeCm, tanksEnabled, spgEnabled, tankIgnoreArmor, tankBattleMode, now);
     }
 
-    // 2. Async Incremental Hull-Down Anchor Cache (strictly <= 12 raycasts/frame; 0/frame once >=3 cached!)
-    StepAnchorCacheIncremental(world, liveTanks, now);
+    // 2. Async Incremental Hull-Down & SPG Anchor Cache (strictly <= 12..16 raycasts/frame; 0/frame once cached!)
+    StepAnchorCacheIncremental(world, liveTanks, feedbacks, tanksEnabled, spgEnabled, tankBattleMode, now);
 
-    // 3. Bidirectional Armor Balance Director (10s interval)
-    if (g_nextBalanceAt < 0.0f) g_nextBalanceAt = now + 20.0f;
-    UpdateArmorBalance(liveTanks, enableArmorBalance, balanceScoreThresh, tankIgnoreArmor, now, outBalanceTriggers);
+    // 3. Dedicated Tank Battle Director OR standard Infantry-Mode Armor Balance Director
+    if (tanksEnabled) {
+        if (tankBattleMode) {
+            UpdateTankBattleDirector(liveTanks, feedbacks, tankBattleBaseTanks, tankBattleMaxTanks,
+                                     tankBattleBaseTanksTeam1, tankBattleBaseTanksTeam2, now);
+        } else {
+            if (g_nextBalanceAt < 0.0f) g_nextBalanceAt = now + 20.0f;
+            UpdateArmorBalance(liveTanks, enableArmorBalance, balanceScoreThresh, tankIgnoreArmor, now, outBalanceTriggers);
+        }
+    }
 }
 
 const ArmorBlackboard& DirectorGetBlackboard(uint8_t team) {
@@ -1633,6 +2686,13 @@ void DirectorInvalidateAnchor(uint8_t team, int anchorIdx, float now, float dura
     if (anchorIdx < 0 || anchorIdx >= bb.anchorCount) return;
     bb.anchors[anchorIdx].invalidatedUntil = now + durationSec;
     g_cache[team].scanComplete = false;
+}
+
+void DirectorInvalidateSpgAnchor(uint8_t team, float now, float durationSec) {
+    if (team != 1 && team != 2) return;
+    g_bb[team].spgAnchor.valid            = false;
+    g_bb[team].spgAnchor.invalidatedUntil = now + durationSec;
+    g_spgCache[team].scanComplete         = false;
 }
 
 void DirectorRequestFlankRotation(void* tankActor, uint8_t team, int curAnchorIdx, float now) {

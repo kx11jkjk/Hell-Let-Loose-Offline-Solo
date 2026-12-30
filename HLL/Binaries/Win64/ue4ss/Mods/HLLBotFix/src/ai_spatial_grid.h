@@ -19,12 +19,12 @@ class SpatialGrid {
 public:
     static constexpr float   kCellSizeCm   = 1600.0f; // 16m cells
     static constexpr float   kInvCellSize  = 1.0f / kCellSizeCm;
-    static constexpr int32_t kMaxEntries   = 320;
-    static constexpr int32_t kHashBuckets  = 512;     // power of two
+    static constexpr int32_t kMaxEntries   = 4096;    // Unlimited bot armies (scales smoothly to 4000+ actors)
+    static constexpr int32_t kHashBuckets  = 8192;    // power of two
     static constexpr int32_t kHashMask     = kHashBuckets - 1;
-    static constexpr int32_t kPawnBuckets  = 512;     // power of two
+    static constexpr int32_t kPawnBuckets  = 8192;    // power of two
     static constexpr int32_t kPawnMask     = kPawnBuckets - 1;
-    static constexpr int32_t kMaxOccCells  = 320;
+    static constexpr int32_t kMaxOccCells  = 2048;
 
     struct Entry {
         int16_t actorIdx = -1;

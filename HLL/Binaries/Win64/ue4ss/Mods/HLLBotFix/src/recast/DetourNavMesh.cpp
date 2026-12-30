@@ -676,7 +676,41 @@ void closestPointOnDetailEdges(const dtMeshTile* tile, const dtPoly* poly, const
 		}
 	}
 
-	dtVlerp(closest, pmin, pmax, tmin);
+	if (pmin && pmax)
+	{
+		dtVlerp(closest, pmin, pmax, tmin);
+		return;
+	}
+
+	// Fallback when detail mesh has 0 triangles or no boundary edges (e.g. narrow sliver polys):
+	// project onto base polygon edges instead of dereferencing null pmin/pmax.
+	const int nv = poly->vertCount;
+	for (int k = 0, j = nv - 1; k < nv; j = k++)
+	{
+		const float* vj = &tile->verts[poly->verts[j] * 3];
+		const float* vk = &tile->verts[poly->verts[k] * 3];
+		float t = 0.0f;
+		const float d = dtDistancePtSegSqr2D(pos, vj, vk, t);
+		if (d < dmin)
+		{
+			dmin = d;
+			tmin = t;
+			pmin = vj;
+			pmax = vk;
+		}
+	}
+	if (pmin && pmax)
+	{
+		dtVlerp(closest, pmin, pmax, tmin);
+	}
+	else if (nv > 0)
+	{
+		dtVcopy(closest, &tile->verts[poly->verts[0] * 3]);
+	}
+	else
+	{
+		dtVcopy(closest, pos);
+	}
 }
 }
 

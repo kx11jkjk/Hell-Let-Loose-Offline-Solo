@@ -1,8 +1,10 @@
 // =============================================================================
 // HLLTank Platform Adapter Implementation
 //
-// Preserves all 20 verified HLL-Win64-Shipping.exe (76,779,008 bytes) RVAs and
-// 16-byte entry signatures, plus native ScopedSuppressBotLocalCtrl audio fix.
+// Supports both Steam (HLL-Win64-Shipping.exe, 76,779,008 bytes) and Epic Games
+// Store (HLLEpicGamesStore-Win64-Shipping.exe, 76,773,376 bytes) via verified
+// dual-build RVA tables + 27 atomic 16-byte entry signatures, plus native
+// ScopedSuppressBotLocalCtrl audio fix.
 // =============================================================================
 
 #include "tank_platform.h"
@@ -18,60 +20,273 @@ namespace HLLTank {
 namespace {
 
 // ---------------------------------------------------------------------------
-// Verified RVAs in HLL-Win64-Shipping.exe (UE 4.25 Shipping, 76,779,008 bytes)
+// Dual-Build Verified RVAs & StaticClass Entry Signatures (UE 4.25 Shipping)
 // ---------------------------------------------------------------------------
-constexpr uintptr_t kRva_ABaseTank_StaticClass      = 0x00E98AD0;
-constexpr uintptr_t kRva_ArmourWeapProj_StaticClass = 0x00EC2300;
-constexpr uintptr_t kRva_BotStaticClass             = 0x00F4F830;
-constexpr uintptr_t kRva_CharStaticClass            = 0x00F51CF0;
-constexpr uintptr_t kRva_PSStaticClass              = 0x00F746B0;
-constexpr uintptr_t kRva_ServerUpdateState_Impl     = 0x006A9840; // UTankMovementComponent::ServerUpdateState_Impl
-constexpr uintptr_t kRva_GetForwardSpeed            = 0x006A0940; // UWheeledVehicleMovementComponent::GetForwardSpeed
-constexpr uintptr_t kRva_GetEngineRotSpeed          = 0x006A0890; // UWheeledVehicleMovementComponent::GetEngineRotationSpeed
-constexpr uintptr_t kRva_Turret2_UpdateRotation     = 0x00A55420; // UTurretControllerComponent2::UpdateTurretRotation
-constexpr uintptr_t kRva_Turret2_InterpTurret       = 0x00A56560; // UTurretControllerComponent2::InterpTurret
-constexpr uintptr_t kRva_ArmourWeap_Load            = 0x00DD8560; // AHLLArmourWeapon::Server_LoadWeapon_Impl
-constexpr uintptr_t kRva_ArmourWeap_Unload          = 0x00DD85F0; // AHLLArmourWeapon::Server_UnloadWeapon_Impl
-constexpr uintptr_t kRva_ArmourWeap_SimFire         = 0x00DD8660; // AHLLArmourWeapon::SimulateWeaponFire
-constexpr uintptr_t kRva_ArmourWeap_Fire            = 0x00DDF7E0; // AHLLArmourWeapon_Projectile::Server_FireWeapon_Impl
-constexpr uintptr_t kRva_ABaseTank_OnRepEngine      = 0x00DE9580; // ABaseTank::OnRep_EngineStarted
-constexpr uintptr_t kRva_ABaseTank_OnRepSeat        = 0x00DE95D0; // ABaseTank::OnRep_Seat
-constexpr uintptr_t kRva_AHLLSeat_EnterSeat         = 0x00C27E10; // AHLLSeat::EnterSeat
-constexpr uintptr_t kRva_LineTrace                  = 0x024096B0; // UWorld::LineTraceSingleByChannel
-constexpr uintptr_t kRva_DefaultRespParam           = 0x0472C160;
-constexpr uintptr_t kRva_K2_SetActorLocation        = 0x02303350;
-constexpr uintptr_t kRva_AActor_GetActorBounds      = 0x022F8D90; // AActor::GetActorBounds
-constexpr uintptr_t kRva_AShooterProj_StaticClass   = 0x00F774E0; // AShooterProjectile::StaticClass
-constexpr uintptr_t kRva_ProjMoveComp_StaticClass   = 0x02AE9140; // UProjectileMovementComponent::StaticClass
-constexpr uintptr_t kRva_USkelMeshComp_StaticClass  = 0x02AF97A0; // USkeletalMeshComponent::StaticClass
-constexpr uintptr_t kRva_AudioSetVolume             = 0x0243ABE0; // UAudioComponent::SetVolumeMultiplier
-constexpr uintptr_t kRva_AudioSetUISound            = 0x0243A560; // UAudioComponent::SetUISound
-constexpr uintptr_t kRva_GUObjectArray              = 0x0460F740;
-constexpr uintptr_t kRva_GUObjectCount              = 0x0460F754;
-constexpr uintptr_t kRva_bNamePoolInitialized       = 0x045E3730;
-constexpr uintptr_t kRva_NamePoolData               = 0x045E3740;
+struct TankRvaProfile {
+    HLLBuild::Target target;
 
-// Exact 16-byte entry signatures
-constexpr uint8_t kSig_ABaseTankStaticClass[]  = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x1F, 0x15, 0x63 };
-constexpr uint8_t kSig_ArmourWeapProjClass[]   = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0xB1, 0x60 };
-constexpr uint8_t kSig_ServerUpdateState[]     = { 0x8B, 0x91, 0xE8, 0x02, 0x00, 0x00, 0x45, 0x33, 0xC0, 0x0F, 0xB6, 0x44, 0x24, 0x38, 0x83, 0xE2 };
-constexpr uint8_t kSig_GetForwardSpeed[]       = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x83, 0xB9, 0xF8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x57 };
-constexpr uint8_t kSig_GetEngineRotSpeed[]     = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x81, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8B, 0xD9 };
-constexpr uint8_t kSig_Turret2UpdateRot[]      = { 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x01 };
-constexpr uint8_t kSig_Turret2Interp[]         = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x0F };
-constexpr uint8_t kSig_ArmourWeapLoad[]        = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
-constexpr uint8_t kSig_ArmourWeapUnload[]      = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
-constexpr uint8_t kSig_ArmourWeapSimFire[]     = { 0x40, 0x55, 0x53, 0x48, 0x8D, 0x6C, 0x24, 0x88, 0x48, 0x81, 0xEC, 0x78, 0x01, 0x00, 0x00, 0x48 };
-constexpr uint8_t kSig_ArmourWeapFire[]        = { 0x40, 0x55, 0x53, 0x56, 0x41, 0x56, 0x48, 0x8D, 0xAC, 0x24, 0x28, 0xFF, 0xFF, 0xFF, 0x48, 0x81 };
-constexpr uint8_t kSig_ABaseTankOnRepEngine[]  = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x30, 0x04, 0x00, 0x00, 0x48, 0x8B, 0xD9, 0xA8 };
-constexpr uint8_t kSig_ABaseTankOnRepSeat[]    = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x89, 0x70, 0x04, 0x00, 0x00 };
-constexpr uint8_t kSig_SeatEnterSeat[]         = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
-constexpr uint8_t kSig_AudioSetVolume[]        = { 0x40, 0x53, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0xF6, 0x81, 0x8A, 0x00, 0x00, 0x00, 0x01 };
-constexpr uint8_t kSig_AudioSetUISound[]       = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0F, 0xB6 };
-constexpr uint8_t kSig_AActorGetActorBounds[]  = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x01, 0x80, 0xF2, 0x01 };
-constexpr uint8_t kSig_AShooterProjClass[]     = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDF, 0x58, 0x56 };
-constexpr uint8_t kSig_ProjMoveCompClass[]     = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x17, 0x55, 0xC7 };
-constexpr uint8_t kSig_USkelMeshCompClass[]    = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xBF, 0x63, 0xC6 };
+    uintptr_t aBaseTankStaticClass;
+    uintptr_t aBaseVehicleStaticClass;
+    uintptr_t aBaseReconStaticClass;
+    uintptr_t aBaseHalftrackStaticClass;
+    uintptr_t aBaseTruckStaticClass;
+    uintptr_t aBaseJeepStaticClass;
+    uintptr_t aSpgStaticClass;
+    uintptr_t aOutpostStaticClass;
+    uintptr_t armourWeapProjStaticClass;
+    uintptr_t armourWeapHowitzerStaticClass;
+    uintptr_t armourWeapBallisticStaticClass;
+    uintptr_t vehicleMgCtrlStaticClass;
+    uintptr_t aSpaProjStaticClass;
+    uintptr_t botStaticClass;
+    uintptr_t charStaticClass;
+    uintptr_t psStaticClass;
+    uintptr_t serverUpdateStateImpl;
+    uintptr_t getForwardSpeed;
+    uintptr_t getEngineRotSpeed;
+    uintptr_t turret2UpdateRotation;
+    uintptr_t turret2InterpTurret;
+    uintptr_t armourWeapLoad;
+    uintptr_t armourWeapUnload;
+    uintptr_t armourWeapSimFire;
+    uintptr_t armourWeapStopSimFire;
+    uintptr_t armourWeapFire;
+    uintptr_t armourWeapHowitzerFire;
+    uintptr_t armourWeapBallisticFire;
+    uintptr_t driverSeatUpdateHullMg;
+    uintptr_t primSetPhysLinVel;
+    uintptr_t primSetPhysAngVelRad;
+    uintptr_t primGetPhysLinVel;
+    uintptr_t primGetPhysAngVelRad;
+    uintptr_t primWakeAllBodies;
+    uintptr_t aBaseTankOnRepEngine;
+    uintptr_t aBaseVehicleOnRepEngine;
+    uintptr_t aBaseTankOnRepSeat;
+    uintptr_t aHllSeatEnterSeat;
+    uintptr_t armourHealthForceKill;
+    uintptr_t lineTrace;
+    uintptr_t defaultRespParam;
+    uintptr_t k2SetActorLocation;
+    uintptr_t k2SetActorLocationAndRot;
+    uintptr_t aActorGetActorBounds;
+    uintptr_t aShooterProjStaticClass;
+    uintptr_t projMoveCompStaticClass;
+    uintptr_t uSkelMeshCompStaticClass;
+    uintptr_t audioSetVolume;
+    uintptr_t audioSetUISound;
+    uintptr_t guObjectArray;
+    uintptr_t guObjectCount;
+    uintptr_t bNamePoolInitialized;
+    uintptr_t namePoolData;
+
+    // Profile-specific 16-byte StaticClass signatures (RIP-relative displacement differs by build)
+    uint8_t sigABaseTankStaticClass[16];
+    uint8_t sigABaseVehicleStaticClass[16];
+    uint8_t sigABaseReconStaticClass[16];
+    uint8_t sigABaseHalftrackStaticClass[16];
+    uint8_t sigABaseTruckStaticClass[16];
+    uint8_t sigABaseJeepStaticClass[16];
+    uint8_t sigASpgStaticClass[16];
+    uint8_t sigAOutpostStaticClass[16];
+    uint8_t sigArmourWeapProjClass[16];
+    uint8_t sigArmourWeapHowitzerClass[16];
+    uint8_t sigArmourWeapBallisticClass[16];
+    uint8_t sigVehicleMgCtrlClass[16];
+    uint8_t sigASpaProjStaticClass[16];
+    uint8_t sigBotStaticClass[16];
+    uint8_t sigCharStaticClass[16];
+    uint8_t sigPSStaticClass[16];
+    uint8_t sigAShooterProjClass[16];
+    uint8_t sigProjMoveCompClass[16];
+    uint8_t sigUSkelMeshCompClass[16];
+    uint8_t sigArmourForceKill[16];
+};
+
+constexpr TankRvaProfile kProfileSteam = {
+    HLLBuild::Target::Steam,
+    0x00E98AD0, // ABaseTank::GetPrivateStaticClass
+    0x00E99A30, // ABaseVehicle::GetPrivateStaticClass
+    0x00E986E0, // ABaseReconVehicle::GetPrivateStaticClass
+    0x00E980F0, // ABaseHalftrack::GetPrivateStaticClass
+    0x00E99640, // ABaseTruck::GetPrivateStaticClass
+    0x00E983D0, // ABaseJeep::GetPrivateStaticClass
+    0x00F4B8D0, // ASelfPropelledArtillery::GetPrivateStaticClass
+    0x00F36260, // AOutpost::GetPrivateStaticClass
+    0x00EC2300, // AHLLArmourWeapon_Projectile::GetPrivateStaticClass
+    0x00EC1DE0, // AHLLArmourWeapon_MountedHowitzer::GetPrivateStaticClass
+    0x00EC09F0, // AHLLArmourWeapon_Ballistic::GetPrivateStaticClass
+    0x00F8E920, // UVehicleMGController::GetPrivateStaticClass
+    0x00F4BE20, // ASelfPropelledArtilleryProjectile::GetPrivateStaticClass
+    0x00F4F830, // AShooterBot::GetPrivateStaticClass
+    0x00F51CF0, // AShooterCharacter::GetPrivateStaticClass
+    0x00F746B0, // AShooterPlayerState::GetPrivateStaticClass
+    0x006A9840, // UWheeledVehicleMovementComponent::ServerUpdateState_Implementation
+    0x006A0940, // UWheeledVehicleMovementComponent::GetForwardSpeed
+    0x006A0890, // UWheeledVehicleMovementComponent::GetEngineRotationSpeed
+    0x00A55420, // UPitchYawControllerComponent::ServerUpdateRotation_Implementation
+    0x00A56560, // UPitchYawControllerComponent::TickRotation
+    0x00DD8560, // AHLLArmourWeapon::Server_LoadWeapon_Implementation
+    0x00DD85F0, // AHLLArmourWeapon::Server_UnloadWeapon_Implementation
+    0x00DD8660, // AHLLArmourWeapon::SimulateWeaponFire
+    0x00DD9280, // AHLLArmourWeapon::StopSimulatingWeaponFire
+    0x00DDF7E0, // AHLLArmourWeapon_Projectile::Server_FireWeapon_Implementation
+    0x00DDEDC0, // AHLLArmourWeapon_MountedHowitzer::Server_FireWeapon_Implementation
+    0x00DDB5C0, // AHLLArmourWeapon_Ballistic::Server_FireWeapon_Implementation
+    0x00C23AC0, // ATankDriverSeat::Server_UpdateHullMGRotation_Implementation
+    0x027F7780, // UPrimitiveComponent::SetPhysicsLinearVelocity
+    0x027F7730, // UPrimitiveComponent::SetPhysicsAngularVelocityInRadians
+    0x027EB7E0, // UPrimitiveComponent::GetPhysicsLinearVelocity
+    0x027EB790, // UPrimitiveComponent::GetPhysicsAngularVelocityInRadians
+    0x027FA1F0, // UPrimitiveComponent::WakeAllRigidBodies
+    0x00DE9580, // ABaseTank::OnRep_EngineStarted
+    0x00DEF630, // ABaseVehicle::OnRep_EngineStarted
+    0x00DE95D0, // ABaseTank::OnRep_Seat
+    0x00C27E10, // AHLLSeat::AddOccupant
+    0x00DB9900, // UHLLArmourHealthComponent::ForceKill
+    0x024096B0, // UWorld::LineTraceSingleByChannel
+    0x0472C160, // FCollisionResponseParams::DefaultResponseParam
+    0x02303350, // AActor::K2_SetActorLocation
+    0x023034C0, // AActor::K2_SetActorLocationAndRotation
+    0x022F8D90, // AActor::GetActorBounds
+    0x00F774E0, // AShooterProjectile::GetPrivateStaticClass
+    0x02AE9140, // UProjectileMovementComponent::GetPrivateStaticClass
+    0x02AF97A0, // USkeletalMeshComponent::GetPrivateStaticClass
+    0x0243ABE0, // UAudioComponent::SetVolumeMultiplier
+    0x0243A560, // UAudioComponent::SetUISound
+    0x0460F740, // GUObjectArray.ObjObjects.Objects
+    0x0460F754, // GUObjectArray.ObjObjects.NumElements
+    0x045E3730, // bNamePoolInitialized
+    0x045E3740, // NamePoolData
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x1F, 0x15, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xE7, 0x06, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xF7, 0x17, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0x1D, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x3F, 0x0A, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xC7, 0x1A, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x27, 0xDE, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x47, 0xFF, 0x59 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0xB1, 0x60 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x8F, 0xB5, 0x60 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xFF, 0xC7, 0x60 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0x0D, 0x55 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xD7, 0xD9, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x4F, 0xA4, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xE7, 0x85, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xA7, 0x84, 0x56 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDF, 0x58, 0x56 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x17, 0x55, 0xC7 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xBF, 0x63, 0xC6 },
+    { 0x40, 0x53, 0x56, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x67, 0x9F, 0x6D }
+};
+
+constexpr TankRvaProfile kProfileEpic = {
+    HLLBuild::Target::Epic,
+    0x00E98010, // ABaseTank::GetPrivateStaticClass (-0xAC0)
+    0x00E98F70, // ABaseVehicle::GetPrivateStaticClass (-0xAC0)
+    0x00E97C20, // ABaseReconVehicle::GetPrivateStaticClass (-0xAC0)
+    0x00E97630, // ABaseHalftrack::GetPrivateStaticClass (-0xAC0)
+    0x00E98B80, // ABaseTruck::GetPrivateStaticClass (-0xAC0)
+    0x00E97910, // ABaseJeep::GetPrivateStaticClass (-0xAC0)
+    0x00F4AC80, // ASelfPropelledArtillery::GetPrivateStaticClass (-0xC50)
+    0x00F35610, // AOutpost::GetPrivateStaticClass (-0xC50)
+    0x00EC1840, // AHLLArmourWeapon_Projectile::GetPrivateStaticClass (-0xAC0)
+    0x00EC1320, // AHLLArmourWeapon_MountedHowitzer::GetPrivateStaticClass (-0xAC0)
+    0x00EBFF30, // AHLLArmourWeapon_Ballistic::GetPrivateStaticClass (-0xAC0)
+    0x00F8DCD0, // UVehicleMGController::GetPrivateStaticClass (-0xC50)
+    0x00F4B1D0, // ASelfPropelledArtilleryProjectile::GetPrivateStaticClass (-0xC50)
+    0x00F4EBE0, // AShooterBot::GetPrivateStaticClass (-0xC50)
+    0x00F510A0, // AShooterCharacter::GetPrivateStaticClass (-0xC50)
+    0x00F73A60, // AShooterPlayerState::GetPrivateStaticClass (-0xC50)
+    0x006A9840, // UWheeledVehicleMovementComponent::ServerUpdateState_Implementation (+0x0)
+    0x006A0940, // UWheeledVehicleMovementComponent::GetForwardSpeed (+0x0)
+    0x006A0890, // UWheeledVehicleMovementComponent::GetEngineRotationSpeed (+0x0)
+    0x00A55430, // UPitchYawControllerComponent::ServerUpdateRotation_Implementation (+0x10)
+    0x00A56570, // UPitchYawControllerComponent::TickRotation (+0x10)
+    0x00DD7BF0, // AHLLArmourWeapon::Server_LoadWeapon_Implementation (-0x970)
+    0x00DD7C80, // AHLLArmourWeapon::Server_UnloadWeapon_Implementation (-0x970)
+    0x00DD7CF0, // AHLLArmourWeapon::SimulateWeaponFire (-0x970)
+    0x00DD8910, // AHLLArmourWeapon::StopSimulatingWeaponFire (-0x970)
+    0x00DDEE70, // AHLLArmourWeapon_Projectile::Server_FireWeapon_Implementation (-0x970)
+    0x00DDE450, // AHLLArmourWeapon_MountedHowitzer::Server_FireWeapon_Implementation (-0x970)
+    0x00DDAC50, // AHLLArmourWeapon_Ballistic::Server_FireWeapon_Implementation (-0x970)
+    0x00C24740, // ATankDriverSeat::Server_UpdateHullMGRotation_Implementation (+0xC80)
+    0x027F6AC0, // UPrimitiveComponent::SetPhysicsLinearVelocity (-0xCC0)
+    0x027F6A70, // UPrimitiveComponent::SetPhysicsAngularVelocityInRadians (-0xCC0)
+    0x027EAB20, // UPrimitiveComponent::GetPhysicsLinearVelocity (-0xCC0)
+    0x027EAAD0, // UPrimitiveComponent::GetPhysicsAngularVelocityInRadians (-0xCC0)
+    0x027F9530, // UPrimitiveComponent::WakeAllRigidBodies (-0xCC0)
+    0x00DE8C10, // ABaseTank::OnRep_EngineStarted (-0x970)
+    0x00DEECC0, // ABaseVehicle::OnRep_EngineStarted (-0x970)
+    0x00DE8C60, // ABaseTank::OnRep_Seat (-0x970)
+    0x00C28A90, // AHLLSeat::AddOccupant (+0xC80)
+    0x00DB8F90, // UHLLArmourHealthComponent::ForceKill (-0x970)
+    0x02408A20, // UWorld::LineTraceSingleByChannel (-0xC90)
+    0x0472AFA0, // FCollisionResponseParams::DefaultResponseParam (-0x11C0)
+    0x023026C0, // AActor::K2_SetActorLocation (-0xC90)
+    0x02302830, // AActor::K2_SetActorLocationAndRotation (-0xC90)
+    0x022F8100, // AActor::GetActorBounds (-0xC90)
+    0x00F76890, // AShooterProjectile::GetPrivateStaticClass (-0xC50)
+    0x02AE8480, // UProjectileMovementComponent::GetPrivateStaticClass (-0xCC0)
+    0x02AF8AE0, // USkeletalMeshComponent::GetPrivateStaticClass (-0xCC0)
+    0x02439F50, // UAudioComponent::SetVolumeMultiplier (-0xC90)
+    0x024398D0, // UAudioComponent::SetUISound (-0xC90)
+    0x0460E580, // GUObjectArray.ObjObjects.Objects (-0x11C0)
+    0x0460E594, // GUObjectArray.ObjObjects.NumElements (-0x11C0)
+    0x045E2570, // bNamePoolInitialized (-0x11C0)
+    0x045E2580, // NamePoolData (-0x11C0)
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x1F, 0x0E, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xE7, 0xFF, 0x62 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xF7, 0x10, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0x16, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x3F, 0x03, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xC7, 0x13, 0x63 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xB7, 0xD8, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xD7, 0xF9, 0x59 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x0F, 0xAA, 0x60 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x8F, 0xAE, 0x60 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xFF, 0xC0, 0x60 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x07, 0x08, 0x55 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x67, 0xD4, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xDF, 0x9E, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x77, 0x80, 0x58 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x37, 0x7F, 0x56 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x6F, 0x53, 0x56 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x17, 0x50, 0xC7 },
+    { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xBF, 0x5E, 0xC6 },
+    { 0x40, 0x53, 0x56, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x27, 0x97, 0x6D }
+};
+
+const TankRvaProfile* SelectProfile(HLLBuild::Target target) {
+    if (target == HLLBuild::Target::Steam) return &kProfileSteam;
+    if (target == HLLBuild::Target::Epic)  return &kProfileEpic;
+    return nullptr;
+}
+
+// Exact 16-byte entry signatures (byte-identical across Steam & Epic)
+constexpr uint8_t kSig_ServerUpdateState[]       = { 0x8B, 0x91, 0xE8, 0x02, 0x00, 0x00, 0x45, 0x33, 0xC0, 0x0F, 0xB6, 0x44, 0x24, 0x38, 0x83, 0xE2 };
+constexpr uint8_t kSig_GetForwardSpeed[]         = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x83, 0xB9, 0xF8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x57 };
+constexpr uint8_t kSig_GetEngineRotSpeed[]       = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x81, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8B, 0xD9 };
+constexpr uint8_t kSig_Turret2UpdateRot[]        = { 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x01 };
+constexpr uint8_t kSig_Turret2Interp[]           = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x0F };
+constexpr uint8_t kSig_ArmourWeapLoad[]          = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
+constexpr uint8_t kSig_ArmourWeapUnload[]        = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
+constexpr uint8_t kSig_ArmourWeapSimFire[]       = { 0x40, 0x55, 0x53, 0x48, 0x8D, 0x6C, 0x24, 0x88, 0x48, 0x81, 0xEC, 0x78, 0x01, 0x00, 0x00, 0x48 };
+constexpr uint8_t kSig_ArmourWeapStopSimFire[]   = { 0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xF9, 0x48, 0x89, 0x5C, 0x24, 0x48, 0x8B, 0x99 };
+constexpr uint8_t kSig_ArmourWeapFire[]          = { 0x40, 0x55, 0x53, 0x56, 0x41, 0x56, 0x48, 0x8D, 0xAC, 0x24, 0x28, 0xFF, 0xFF, 0xFF, 0x48, 0x81 };
+constexpr uint8_t kSig_ArmourWeapHowitzerFire[]  = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
+constexpr uint8_t kSig_ArmourWeapBallisticFire[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48 };
+constexpr uint8_t kSig_DriverSeatUpdateHullMg[]  = { 0x48, 0x8B, 0x89, 0x10, 0x0A, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x08, 0x0F, 0x57, 0xD2, 0xE9 };
+constexpr uint8_t kSig_PrimSetPhysVel[]          = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x01, 0x41, 0x0F, 0xB6 };
+constexpr uint8_t kSig_PrimGetPhysVel[]          = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B, 0x09, 0x49, 0x8B, 0xC0, 0x48, 0x8B, 0xDA, 0x41 };
+constexpr uint8_t kSig_PrimWakeAllBodies[]       = { 0x48, 0x83, 0xEC, 0x28, 0x33, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x8B, 0x01, 0x48, 0x8B };
+constexpr uint8_t kSig_ABaseTankOnRepEngine[]    = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x30, 0x04, 0x00, 0x00, 0x48, 0x8B, 0xD9, 0xA8 };
+constexpr uint8_t kSig_ABaseVehOnRepEngine[]     = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xF6, 0x81, 0xFC, 0x02, 0x00, 0x00, 0x01, 0x48, 0x8B, 0xD9 };
+constexpr uint8_t kSig_ABaseTankOnRepSeat[]      = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x89, 0x70, 0x04, 0x00, 0x00 };
+constexpr uint8_t kSig_SeatEnterSeat[]           = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 };
+constexpr uint8_t kSig_AudioSetVolume[]          = { 0x40, 0x53, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0xF6, 0x81, 0x8A, 0x00, 0x00, 0x00, 0x01 };
+constexpr uint8_t kSig_AudioSetUISound[]         = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0F, 0xB6 };
+constexpr uint8_t kSig_AActorGetActorBounds[]    = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x01, 0x80, 0xF2, 0x01 };
+constexpr uint8_t kSig_K2SetActorLocAndRot[]     = { 0x48, 0x83, 0xEC, 0x58, 0xF2, 0x41, 0x0F, 0x10, 0x00, 0x41, 0x8B, 0x40, 0x08, 0x4C, 0x8D, 0x44 };
 
 using FnStaticClass       = void*(*)();
 using FnVoid1             = void(*)(void*);
@@ -84,15 +299,21 @@ using FnServerUpdateState = void(*)(void* tm, float steer, float throttle, float
 using FnTurretUpdateRot   = void(*)(void* turretComp, const FTurretUpdate24* upd);
 using FnTurretInterp      = uint8_t(*)(void* turretComp, float dt);
 using FnCanApplyTurretRot = uint8_t(*)(void* turretComp, float newPitch, float newYaw);
-using FnArmourWeapLoad    = void(*)(void* weap, uint8_t ammoId);
-using FnArmourWeapFire    = void(*)(void* weap, const FVector* origin, const FVector* dir);
-using FnGetMuzzleXform    = FTransform_UE425*(*)(void* weap, FTransform_UE425* outXform);
+using FnArmourWeapLoad         = void(*)(void* weap, uint8_t ammoId);
+using FnArmourWeapFire         = void(*)(void* weap, const FVector* origin, const FVector* dir);
+using FnArmourWeapBallisticFire= void(*)(void* weap, uint8_t shotId, const FVector* origin, const FVector* dir);
+using FnUpdateHullMgRot        = void(*)(void* driverSeat, uint16_t packedPitchYaw);
+using FnPrimSetPhysVel         = void(*)(void* primComp, const FVector* newVel, uint8_t bAddToCurrent, uint64_t boneName);
+using FnPrimGetPhysVel         = FVector*(*)(void* primComp, FVector* outVel, uint64_t boneName);
+using FnGetMuzzleXform         = FTransform_UE425*(*)(void* weap, FTransform_UE425* outXform);
 using FnLineTrace         = bool(*)(void* world, FHitResult_UE425* outHit, const FVector* start, const FVector* end,
                                     uint8_t channel, const FCollisionQueryParams_UE425* params, const void* respParams);
 using FnK2SetActorLoc     = bool(*)(void* actor, const FVector* newLoc, bool bSweep, FHitResult_UE425* outHit, bool bTeleport);
+using FnK2SetActorLocRot  = bool(*)(void* actor, const FVector* newLoc, const FRotator* newRot, bool bSweep, FHitResult_UE425* outHit, bool bTeleport);
 using FnGetActorBounds    = void(*)(const void* actor, bool bOnlyColliding, FVector* outOrigin, FVector* outBoxExtent, bool bIncludeFromChildActors);
 using FnAudioSetVolume    = void(*)(void* audioComp, float newVolume);
 using FnAudioSetUISound   = void(*)(void* audioComp, bool bInUISound);
+using FnArmourForceKill   = void(*)(void* healthComp, void* damageTypeClass, void* instigatorCtrl);
 
 struct VelocitySample {
     FVector lastPos{};
@@ -100,38 +321,63 @@ struct VelocitySample {
     float   lastTime = -1.0f;
 };
 
-uintptr_t           g_base               = 0;
-void              (*g_log)(const char*, ...) = nullptr;
-bool                g_ready              = false;
+uintptr_t               g_base               = 0;
+const TankRvaProfile*   g_activeProfile      = nullptr;
+void                  (*g_log)(const char*, ...) = nullptr;
+bool                    g_ready              = false;
 uint32_t            g_rngState           = 0x51A7F9B3u;
 float               g_lastEnterFailLog   = -10.0f;
 
-FnStaticClass       g_fnTankClass        = nullptr;
-FnStaticClass       g_fnWeapProjClass    = nullptr;
-FnStaticClass       g_fnBotClass         = nullptr;
-FnStaticClass       g_fnCharClass        = nullptr;
-FnStaticClass       g_fnPSClass          = nullptr;
-FnServerUpdateState g_fnServerUpdate     = nullptr;
-FnFloat1            g_fnGetFwdSpeed      = nullptr;
-FnFloat1            g_fnGetEngineRpm     = nullptr;
-FnTurretUpdateRot   g_fnTurretUpdate     = nullptr;
-FnTurretInterp      g_fnTurretInterp     = nullptr;
-FnArmourWeapLoad    g_fnWeapLoad         = nullptr;
-FnArmourWeapLoad    g_fnWeapUnload       = nullptr;
-FnVoid1             g_fnWeapSimFire      = nullptr;
-FnArmourWeapFire    g_fnWeapFire         = nullptr;
-FnVoid1             g_fnOnRepEngine      = nullptr;
+FnStaticClass             g_fnTankClass           = nullptr;
+FnStaticClass             g_fnBaseVehicleClass    = nullptr;
+FnStaticClass             g_fnReconClass          = nullptr;
+FnStaticClass             g_fnHalftrackClass      = nullptr;
+FnStaticClass             g_fnTruckClass          = nullptr;
+FnStaticClass             g_fnJeepClass           = nullptr;
+FnStaticClass             g_fnSpgClass            = nullptr;
+FnStaticClass             g_fnOutpostClass        = nullptr;
+FnStaticClass             g_fnWeapProjClass       = nullptr;
+FnStaticClass             g_fnWeapHowitzerClass   = nullptr;
+FnStaticClass             g_fnWeapBallisticClass  = nullptr;
+FnStaticClass             g_fnVehicleMgCtrlClass  = nullptr;
+FnStaticClass             g_fnSpaProjClass        = nullptr;
+FnStaticClass             g_fnBotClass            = nullptr;
+FnStaticClass             g_fnCharClass           = nullptr;
+FnStaticClass             g_fnPSClass             = nullptr;
+FnServerUpdateState       g_fnServerUpdate        = nullptr;
+FnFloat1                  g_fnGetFwdSpeed         = nullptr;
+FnFloat1                  g_fnGetEngineRpm        = nullptr;
+FnTurretUpdateRot         g_fnTurretUpdate        = nullptr;
+FnTurretInterp            g_fnTurretInterp        = nullptr;
+FnArmourWeapLoad          g_fnWeapLoad            = nullptr;
+FnArmourWeapLoad          g_fnWeapUnload          = nullptr;
+FnVoid1                   g_fnWeapSimFire         = nullptr;
+FnVoid1                   g_fnWeapStopSimFire     = nullptr;
+FnArmourWeapFire          g_fnWeapFire            = nullptr;
+FnArmourWeapFire          g_fnWeapHowitzerFire    = nullptr;
+FnArmourWeapBallisticFire g_fnWeapBallisticFire   = nullptr;
+FnUpdateHullMgRot         g_fnUpdateHullMgRot     = nullptr;
+FnPrimSetPhysVel          g_fnPrimSetPhysLinVel   = nullptr;
+FnPrimSetPhysVel          g_fnPrimSetPhysAngVel   = nullptr;
+FnPrimGetPhysVel          g_fnPrimGetPhysLinVel   = nullptr;
+FnPrimGetPhysVel          g_fnPrimGetPhysAngVel   = nullptr;
+FnVoid1                   g_fnPrimWakeAllBodies   = nullptr;
+FnVoid1                   g_fnOnRepEngine         = nullptr;
+FnVoid1                   g_fnVehOnRepEngine      = nullptr;
 FnVoid1             g_fnOnRepSeat        = nullptr;
 FnEnterSeat         g_fnEnterSeat        = nullptr;
 FnLineTrace         g_fnLineTrace        = nullptr;
 const void*         g_defaultRespParam   = nullptr;
 FnK2SetActorLoc     g_fnSetActorLoc      = nullptr;
+FnK2SetActorLocRot  g_fnSetActorLocRot   = nullptr;
 FnGetActorBounds    g_fnGetActorBounds   = nullptr;
 FnStaticClass       g_fnShooterProjClass = nullptr;
 FnStaticClass       g_fnProjMoveCompClass= nullptr;
 FnStaticClass       g_fnSkelMeshClass    = nullptr;
 FnAudioSetVolume    g_fnAudioSetVol      = nullptr;
 FnAudioSetUISound   g_fnAudioSetUI       = nullptr;
+FnArmourForceKill   g_fnArmourForceKill  = nullptr;
+FnTankWaterDepth    g_fnTankWaterDepth   = nullptr;
 
 std::unordered_map<void*, VelocitySample> g_velMap;
 
@@ -220,63 +466,131 @@ float ReadAudioCompVol(const uint8_t* tankBytes, uintptr_t fieldOff) {
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
-bool PlatformInit(uintptr_t gameBase, void (*logFn)(const char*, ...)) {
-    g_base  = gameBase;
-    g_log   = logFn;
-    g_ready = false;
+bool PlatformSupportsTarget(HLLBuild::Target target) {
+    return SelectProfile(target) != nullptr;
+}
 
-    if (!CheckSig(kRva_ABaseTank_StaticClass,      kSig_ABaseTankStaticClass, sizeof(kSig_ABaseTankStaticClass)) ||
-        !CheckSig(kRva_ArmourWeapProj_StaticClass, kSig_ArmourWeapProjClass,  sizeof(kSig_ArmourWeapProjClass))  ||
-        !CheckSig(kRva_ServerUpdateState_Impl,     kSig_ServerUpdateState,    sizeof(kSig_ServerUpdateState))    ||
-        !CheckSig(kRva_GetForwardSpeed,            kSig_GetForwardSpeed,      sizeof(kSig_GetForwardSpeed))      ||
-        !CheckSig(kRva_GetEngineRotSpeed,          kSig_GetEngineRotSpeed,    sizeof(kSig_GetEngineRotSpeed))    ||
-        !CheckSig(kRva_Turret2_UpdateRotation,     kSig_Turret2UpdateRot,     sizeof(kSig_Turret2UpdateRot))     ||
-        !CheckSig(kRva_Turret2_InterpTurret,       kSig_Turret2Interp,        sizeof(kSig_Turret2Interp))        ||
-        !CheckSig(kRva_ArmourWeap_Load,            kSig_ArmourWeapLoad,       sizeof(kSig_ArmourWeapLoad))       ||
-        !CheckSig(kRva_ArmourWeap_Unload,          kSig_ArmourWeapUnload,     sizeof(kSig_ArmourWeapUnload))     ||
-        !CheckSig(kRva_ArmourWeap_SimFire,         kSig_ArmourWeapSimFire,    sizeof(kSig_ArmourWeapSimFire))    ||
-        !CheckSig(kRva_ArmourWeap_Fire,            kSig_ArmourWeapFire,       sizeof(kSig_ArmourWeapFire))       ||
-        !CheckSig(kRva_ABaseTank_OnRepEngine,      kSig_ABaseTankOnRepEngine, sizeof(kSig_ABaseTankOnRepEngine)) ||
-        !CheckSig(kRva_ABaseTank_OnRepSeat,        kSig_ABaseTankOnRepSeat,   sizeof(kSig_ABaseTankOnRepSeat))   ||
-        !CheckSig(kRva_AHLLSeat_EnterSeat,         kSig_SeatEnterSeat,        sizeof(kSig_SeatEnterSeat))        ||
-        !CheckSig(kRva_AudioSetVolume,             kSig_AudioSetVolume,       sizeof(kSig_AudioSetVolume))       ||
-        !CheckSig(kRva_AudioSetUISound,            kSig_AudioSetUISound,      sizeof(kSig_AudioSetUISound))      ||
-        !CheckSig(kRva_AActor_GetActorBounds,      kSig_AActorGetActorBounds, sizeof(kSig_AActorGetActorBounds)) ||
-        !CheckSig(kRva_AShooterProj_StaticClass,   kSig_AShooterProjClass,    sizeof(kSig_AShooterProjClass))    ||
-        !CheckSig(kRva_ProjMoveComp_StaticClass,   kSig_ProjMoveCompClass,    sizeof(kSig_ProjMoveCompClass))    ||
-        !CheckSig(kRva_USkelMeshComp_StaticClass,  kSig_USkelMeshCompClass,   sizeof(kSig_USkelMeshCompClass))) {
-        if (g_log) g_log("HLLTank: ERROR signature mismatch.");
+HLLBuild::Target PlatformGetActiveTarget() {
+    return (g_ready && g_activeProfile) ? g_activeProfile->target : HLLBuild::Target::Unknown;
+}
+
+bool PlatformInit(uintptr_t gameBase, void (*logFn)(const char*, ...)) {
+    g_base          = gameBase;
+    g_log           = logFn;
+    g_ready         = false;
+    g_activeProfile = nullptr;
+
+    const HLLBuild::Target target = HLLBuild::DetectModuleTarget(gameBase);
+    const TankRvaProfile* prof = SelectProfile(target);
+    if (!prof) {
+        if (g_log) g_log("HLLTank: ERROR unsupported build target (%s).", HLLBuild::TargetName(target));
         return false;
     }
 
-    g_fnTankClass         = reinterpret_cast<FnStaticClass>(g_base + kRva_ABaseTank_StaticClass);
-    g_fnWeapProjClass     = reinterpret_cast<FnStaticClass>(g_base + kRva_ArmourWeapProj_StaticClass);
-    g_fnBotClass          = reinterpret_cast<FnStaticClass>(g_base + kRva_BotStaticClass);
-    g_fnCharClass         = reinterpret_cast<FnStaticClass>(g_base + kRva_CharStaticClass);
-    g_fnPSClass           = reinterpret_cast<FnStaticClass>(g_base + kRva_PSStaticClass);
-    g_fnServerUpdate      = reinterpret_cast<FnServerUpdateState>(g_base + kRva_ServerUpdateState_Impl);
-    g_fnGetFwdSpeed       = reinterpret_cast<FnFloat1>(g_base + kRva_GetForwardSpeed);
-    g_fnGetEngineRpm      = reinterpret_cast<FnFloat1>(g_base + kRva_GetEngineRotSpeed);
-    g_fnTurretUpdate      = reinterpret_cast<FnTurretUpdateRot>(g_base + kRva_Turret2_UpdateRotation);
-    g_fnTurretInterp      = reinterpret_cast<FnTurretInterp>(g_base + kRva_Turret2_InterpTurret);
-    g_fnWeapLoad          = reinterpret_cast<FnArmourWeapLoad>(g_base + kRva_ArmourWeap_Load);
-    g_fnWeapUnload        = reinterpret_cast<FnArmourWeapLoad>(g_base + kRva_ArmourWeap_Unload);
-    g_fnWeapSimFire       = reinterpret_cast<FnVoid1>(g_base + kRva_ArmourWeap_SimFire);
-    g_fnWeapFire          = reinterpret_cast<FnArmourWeapFire>(g_base + kRva_ArmourWeap_Fire);
-    g_fnOnRepEngine       = reinterpret_cast<FnVoid1>(g_base + kRva_ABaseTank_OnRepEngine);
-    g_fnOnRepSeat         = reinterpret_cast<FnVoid1>(g_base + kRva_ABaseTank_OnRepSeat);
-    g_fnEnterSeat         = reinterpret_cast<FnEnterSeat>(g_base + kRva_AHLLSeat_EnterSeat);
-    g_fnLineTrace         = reinterpret_cast<FnLineTrace>(g_base + kRva_LineTrace);
-    g_defaultRespParam    = reinterpret_cast<const void*>(g_base + kRva_DefaultRespParam);
-    g_fnSetActorLoc       = reinterpret_cast<FnK2SetActorLoc>(g_base + kRva_K2_SetActorLocation);
-    g_fnGetActorBounds    = reinterpret_cast<FnGetActorBounds>(g_base + kRva_AActor_GetActorBounds);
-    g_fnShooterProjClass  = reinterpret_cast<FnStaticClass>(g_base + kRva_AShooterProj_StaticClass);
-    g_fnProjMoveCompClass = reinterpret_cast<FnStaticClass>(g_base + kRva_ProjMoveComp_StaticClass);
-    g_fnSkelMeshClass     = reinterpret_cast<FnStaticClass>(g_base + kRva_USkelMeshComp_StaticClass);
-    g_fnAudioSetVol       = reinterpret_cast<FnAudioSetVolume>(g_base + kRva_AudioSetVolume);
-    g_fnAudioSetUI        = reinterpret_cast<FnAudioSetUISound>(g_base + kRva_AudioSetUISound);
+    if (!CheckSig(prof->aBaseTankStaticClass,          prof->sigABaseTankStaticClass,     sizeof(prof->sigABaseTankStaticClass))     ||
+        !CheckSig(prof->aBaseVehicleStaticClass,       prof->sigABaseVehicleStaticClass,  sizeof(prof->sigABaseVehicleStaticClass))  ||
+        !CheckSig(prof->aBaseReconStaticClass,         prof->sigABaseReconStaticClass,    sizeof(prof->sigABaseReconStaticClass))    ||
+        !CheckSig(prof->aBaseHalftrackStaticClass,     prof->sigABaseHalftrackStaticClass,sizeof(prof->sigABaseHalftrackStaticClass))||
+        !CheckSig(prof->aBaseTruckStaticClass,         prof->sigABaseTruckStaticClass,    sizeof(prof->sigABaseTruckStaticClass))    ||
+        !CheckSig(prof->aBaseJeepStaticClass,          prof->sigABaseJeepStaticClass,     sizeof(prof->sigABaseJeepStaticClass))     ||
+        !CheckSig(prof->aSpgStaticClass,               prof->sigASpgStaticClass,          sizeof(prof->sigASpgStaticClass))          ||
+        !CheckSig(prof->aOutpostStaticClass,           prof->sigAOutpostStaticClass,      sizeof(prof->sigAOutpostStaticClass))      ||
+        !CheckSig(prof->armourWeapProjStaticClass,     prof->sigArmourWeapProjClass,      sizeof(prof->sigArmourWeapProjClass))      ||
+        !CheckSig(prof->armourWeapHowitzerStaticClass, prof->sigArmourWeapHowitzerClass,  sizeof(prof->sigArmourWeapHowitzerClass))  ||
+        !CheckSig(prof->armourWeapBallisticStaticClass,prof->sigArmourWeapBallisticClass, sizeof(prof->sigArmourWeapBallisticClass)) ||
+        !CheckSig(prof->vehicleMgCtrlStaticClass,      prof->sigVehicleMgCtrlClass,       sizeof(prof->sigVehicleMgCtrlClass))       ||
+        !CheckSig(prof->aSpaProjStaticClass,           prof->sigASpaProjStaticClass,      sizeof(prof->sigASpaProjStaticClass))      ||
+        !CheckSig(prof->botStaticClass,                prof->sigBotStaticClass,           sizeof(prof->sigBotStaticClass))           ||
+        !CheckSig(prof->charStaticClass,               prof->sigCharStaticClass,          sizeof(prof->sigCharStaticClass))          ||
+        !CheckSig(prof->psStaticClass,                 prof->sigPSStaticClass,            sizeof(prof->sigPSStaticClass))            ||
+        !CheckSig(prof->serverUpdateStateImpl,         kSig_ServerUpdateState,            sizeof(kSig_ServerUpdateState))            ||
+        !CheckSig(prof->getForwardSpeed,               kSig_GetForwardSpeed,              sizeof(kSig_GetForwardSpeed))              ||
+        !CheckSig(prof->getEngineRotSpeed,             kSig_GetEngineRotSpeed,            sizeof(kSig_GetEngineRotSpeed))            ||
+        !CheckSig(prof->turret2UpdateRotation,         kSig_Turret2UpdateRot,             sizeof(kSig_Turret2UpdateRot))             ||
+        !CheckSig(prof->turret2InterpTurret,           kSig_Turret2Interp,                sizeof(kSig_Turret2Interp))                ||
+        !CheckSig(prof->armourWeapLoad,                kSig_ArmourWeapLoad,               sizeof(kSig_ArmourWeapLoad))               ||
+        !CheckSig(prof->armourWeapUnload,              kSig_ArmourWeapUnload,             sizeof(kSig_ArmourWeapUnload))             ||
+        !CheckSig(prof->armourWeapSimFire,             kSig_ArmourWeapSimFire,            sizeof(kSig_ArmourWeapSimFire))            ||
+        !CheckSig(prof->armourWeapStopSimFire,         kSig_ArmourWeapStopSimFire,        sizeof(kSig_ArmourWeapStopSimFire))        ||
+        !CheckSig(prof->armourWeapFire,                kSig_ArmourWeapFire,               sizeof(kSig_ArmourWeapFire))               ||
+        !CheckSig(prof->armourWeapHowitzerFire,        kSig_ArmourWeapHowitzerFire,       sizeof(kSig_ArmourWeapHowitzerFire))       ||
+        !CheckSig(prof->armourWeapBallisticFire,       kSig_ArmourWeapBallisticFire,      sizeof(kSig_ArmourWeapBallisticFire))      ||
+        !CheckSig(prof->driverSeatUpdateHullMg,        kSig_DriverSeatUpdateHullMg,       sizeof(kSig_DriverSeatUpdateHullMg))       ||
+        !CheckSig(prof->primSetPhysLinVel,             kSig_PrimSetPhysVel,               sizeof(kSig_PrimSetPhysVel))               ||
+        !CheckSig(prof->primSetPhysAngVelRad,          kSig_PrimSetPhysVel,               sizeof(kSig_PrimSetPhysVel))               ||
+        !CheckSig(prof->primGetPhysLinVel,             kSig_PrimGetPhysVel,               sizeof(kSig_PrimGetPhysVel))               ||
+        !CheckSig(prof->primGetPhysAngVelRad,          kSig_PrimGetPhysVel,               sizeof(kSig_PrimGetPhysVel))               ||
+        !CheckSig(prof->primWakeAllBodies,             kSig_PrimWakeAllBodies,            sizeof(kSig_PrimWakeAllBodies))            ||
+        !CheckSig(prof->aBaseTankOnRepEngine,          kSig_ABaseTankOnRepEngine,         sizeof(kSig_ABaseTankOnRepEngine))         ||
+        !CheckSig(prof->aBaseVehicleOnRepEngine,       kSig_ABaseVehOnRepEngine,          sizeof(kSig_ABaseVehOnRepEngine))          ||
+        !CheckSig(prof->aBaseTankOnRepSeat,            kSig_ABaseTankOnRepSeat,           sizeof(kSig_ABaseTankOnRepSeat))           ||
+        !CheckSig(prof->aHllSeatEnterSeat,             kSig_SeatEnterSeat,                sizeof(kSig_SeatEnterSeat))                ||
+        !CheckSig(prof->armourHealthForceKill,         prof->sigArmourForceKill,          sizeof(prof->sigArmourForceKill))          ||
+        !CheckSig(prof->audioSetVolume,                kSig_AudioSetVolume,               sizeof(kSig_AudioSetVolume))               ||
+        !CheckSig(prof->audioSetUISound,               kSig_AudioSetUISound,              sizeof(kSig_AudioSetUISound))              ||
+        !CheckSig(prof->aActorGetActorBounds,          kSig_AActorGetActorBounds,         sizeof(kSig_AActorGetActorBounds))         ||
+        !CheckSig(prof->aShooterProjStaticClass,       prof->sigAShooterProjClass,        sizeof(prof->sigAShooterProjClass))        ||
+        !CheckSig(prof->projMoveCompStaticClass,       prof->sigProjMoveCompClass,        sizeof(prof->sigProjMoveCompClass))        ||
+        !CheckSig(prof->uSkelMeshCompStaticClass,      prof->sigUSkelMeshCompClass,       sizeof(prof->sigUSkelMeshCompClass))) {
+        if (g_log) g_log("HLLTank: ERROR signature mismatch (target=%s).", HLLBuild::TargetName(target));
+        return false;
+    }
+
+    g_activeProfile        = prof;
+    g_fnTankClass          = reinterpret_cast<FnStaticClass>(g_base + prof->aBaseTankStaticClass);
+    g_fnBaseVehicleClass   = reinterpret_cast<FnStaticClass>(g_base + prof->aBaseVehicleStaticClass);
+    g_fnReconClass         = reinterpret_cast<FnStaticClass>(g_base + prof->aBaseReconStaticClass);
+    g_fnHalftrackClass     = reinterpret_cast<FnStaticClass>(g_base + prof->aBaseHalftrackStaticClass);
+    g_fnTruckClass         = reinterpret_cast<FnStaticClass>(g_base + prof->aBaseTruckStaticClass);
+    g_fnJeepClass          = reinterpret_cast<FnStaticClass>(g_base + prof->aBaseJeepStaticClass);
+    g_fnSpgClass           = reinterpret_cast<FnStaticClass>(g_base + prof->aSpgStaticClass);
+    g_fnOutpostClass       = reinterpret_cast<FnStaticClass>(g_base + prof->aOutpostStaticClass);
+    g_fnWeapProjClass      = reinterpret_cast<FnStaticClass>(g_base + prof->armourWeapProjStaticClass);
+    g_fnWeapHowitzerClass  = reinterpret_cast<FnStaticClass>(g_base + prof->armourWeapHowitzerStaticClass);
+    g_fnWeapBallisticClass = reinterpret_cast<FnStaticClass>(g_base + prof->armourWeapBallisticStaticClass);
+    g_fnVehicleMgCtrlClass = reinterpret_cast<FnStaticClass>(g_base + prof->vehicleMgCtrlStaticClass);
+    g_fnSpaProjClass       = reinterpret_cast<FnStaticClass>(g_base + prof->aSpaProjStaticClass);
+    g_fnBotClass           = reinterpret_cast<FnStaticClass>(g_base + prof->botStaticClass);
+    g_fnCharClass          = reinterpret_cast<FnStaticClass>(g_base + prof->charStaticClass);
+    g_fnPSClass            = reinterpret_cast<FnStaticClass>(g_base + prof->psStaticClass);
+    g_fnServerUpdate       = reinterpret_cast<FnServerUpdateState>(g_base + prof->serverUpdateStateImpl);
+    g_fnGetFwdSpeed        = reinterpret_cast<FnFloat1>(g_base + prof->getForwardSpeed);
+    g_fnGetEngineRpm       = reinterpret_cast<FnFloat1>(g_base + prof->getEngineRotSpeed);
+    g_fnTurretUpdate       = reinterpret_cast<FnTurretUpdateRot>(g_base + prof->turret2UpdateRotation);
+    g_fnTurretInterp       = reinterpret_cast<FnTurretInterp>(g_base + prof->turret2InterpTurret);
+    g_fnWeapLoad           = reinterpret_cast<FnArmourWeapLoad>(g_base + prof->armourWeapLoad);
+    g_fnWeapUnload         = reinterpret_cast<FnArmourWeapLoad>(g_base + prof->armourWeapUnload);
+    g_fnWeapSimFire        = reinterpret_cast<FnVoid1>(g_base + prof->armourWeapSimFire);
+    g_fnWeapStopSimFire    = reinterpret_cast<FnVoid1>(g_base + prof->armourWeapStopSimFire);
+    g_fnWeapFire           = reinterpret_cast<FnArmourWeapFire>(g_base + prof->armourWeapFire);
+    g_fnWeapHowitzerFire   = reinterpret_cast<FnArmourWeapFire>(g_base + prof->armourWeapHowitzerFire);
+    g_fnWeapBallisticFire  = reinterpret_cast<FnArmourWeapBallisticFire>(g_base + prof->armourWeapBallisticFire);
+    g_fnUpdateHullMgRot    = reinterpret_cast<FnUpdateHullMgRot>(g_base + prof->driverSeatUpdateHullMg);
+    g_fnPrimSetPhysLinVel  = reinterpret_cast<FnPrimSetPhysVel>(g_base + prof->primSetPhysLinVel);
+    g_fnPrimSetPhysAngVel  = reinterpret_cast<FnPrimSetPhysVel>(g_base + prof->primSetPhysAngVelRad);
+    g_fnPrimGetPhysLinVel  = reinterpret_cast<FnPrimGetPhysVel>(g_base + prof->primGetPhysLinVel);
+    g_fnPrimGetPhysAngVel  = reinterpret_cast<FnPrimGetPhysVel>(g_base + prof->primGetPhysAngVelRad);
+    g_fnPrimWakeAllBodies  = reinterpret_cast<FnVoid1>(g_base + prof->primWakeAllBodies);
+    g_fnOnRepEngine        = reinterpret_cast<FnVoid1>(g_base + prof->aBaseTankOnRepEngine);
+    g_fnVehOnRepEngine     = reinterpret_cast<FnVoid1>(g_base + prof->aBaseVehicleOnRepEngine);
+    g_fnOnRepSeat         = reinterpret_cast<FnVoid1>(g_base + prof->aBaseTankOnRepSeat);
+    g_fnEnterSeat         = reinterpret_cast<FnEnterSeat>(g_base + prof->aHllSeatEnterSeat);
+    g_fnArmourForceKill   = reinterpret_cast<FnArmourForceKill>(g_base + prof->armourHealthForceKill);
+    g_fnLineTrace         = reinterpret_cast<FnLineTrace>(g_base + prof->lineTrace);
+    g_defaultRespParam    = reinterpret_cast<const void*>(g_base + prof->defaultRespParam);
+    g_fnSetActorLoc       = reinterpret_cast<FnK2SetActorLoc>(g_base + prof->k2SetActorLocation);
+    g_fnSetActorLocRot    = CheckSig(prof->k2SetActorLocationAndRot, kSig_K2SetActorLocAndRot, sizeof(kSig_K2SetActorLocAndRot))
+                          ? reinterpret_cast<FnK2SetActorLocRot>(g_base + prof->k2SetActorLocationAndRot)
+                          : nullptr;
+    g_fnGetActorBounds    = reinterpret_cast<FnGetActorBounds>(g_base + prof->aActorGetActorBounds);
+    g_fnShooterProjClass  = reinterpret_cast<FnStaticClass>(g_base + prof->aShooterProjStaticClass);
+    g_fnProjMoveCompClass = reinterpret_cast<FnStaticClass>(g_base + prof->projMoveCompStaticClass);
+    g_fnSkelMeshClass     = reinterpret_cast<FnStaticClass>(g_base + prof->uSkelMeshCompStaticClass);
+    g_fnAudioSetVol       = reinterpret_cast<FnAudioSetVolume>(g_base + prof->audioSetVolume);
+    g_fnAudioSetUI        = reinterpret_cast<FnAudioSetUISound>(g_base + prof->audioSetUISound);
 
     g_ready = true;
+    if (g_log) g_log("HLLTank: PlatformInit OK (target=%s).", HLLBuild::TargetName(target));
     return true;
 }
 
@@ -301,16 +615,16 @@ uint32_t& GetRngState() { return g_rngState; }
 // Low-level UE4 Reflection / Object Helpers
 // ---------------------------------------------------------------------------
 bool IsValidUObject(const void* obj) {
-    if (!obj || !g_base) return false;
+    if (!obj || !g_base || !g_activeProfile) return false;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(obj);
-    if (addr < 0x10000ULL || (addr & 7ULL) != 0) return false;
+    if (addr < 0x10000ULL || addr > 0x00007FFFFFFF0000ULL || (addr & 7ULL) != 0) return false;
     const auto* b = reinterpret_cast<const uint8_t*>(obj);
     const uint32_t flags = *reinterpret_cast<const uint32_t*>(b + 0x08);
     if ((flags & 0x04000000u) != 0) return false; // RF_BeginDestroyed
     const int32_t idx = *reinterpret_cast<const int32_t*>(b + 0x0C);
-    const int32_t maxIdx = *reinterpret_cast<const int32_t*>(g_base + kRva_GUObjectCount);
+    const int32_t maxIdx = *reinterpret_cast<const int32_t*>(g_base + g_activeProfile->guObjectCount);
     if (idx < 0 || idx >= maxIdx) return false;
-    auto** chunks = *reinterpret_cast<uint8_t***>(g_base + kRva_GUObjectArray);
+    auto** chunks = *reinterpret_cast<uint8_t***>(g_base + g_activeProfile->guObjectArray);
     if (!chunks) return false;
     const uint8_t* chunk = chunks[idx >> 16];
     if (!chunk) return false;
@@ -375,12 +689,12 @@ bool GetActorLocationAndQuat(const void* actor, FVector& outPos, FQuat& outQuat)
 }
 
 bool ReadFNameByIdx(uint32_t cmpIdx, char* outBuf, size_t bufSize) {
-    if (!outBuf || bufSize < 4 || !g_base) return false;
+    if (!outBuf || bufSize < 4 || !g_base || !g_activeProfile) return false;
     outBuf[0] = '\0';
-    if (*reinterpret_cast<const uint8_t*>(g_base + kRva_bNamePoolInitialized) == 0) return false;
+    if (*reinterpret_cast<const uint8_t*>(g_base + g_activeProfile->bNamePoolInitialized) == 0) return false;
     const uint32_t blockIdx = cmpIdx >> 16;
     const uint32_t byteOff  = (cmpIdx & 0xFFFFu) * 2u;
-    const auto* pool = reinterpret_cast<const uint8_t*>(g_base + kRva_NamePoolData);
+    const auto* pool = reinterpret_cast<const uint8_t*>(g_base + g_activeProfile->namePoolData);
     const uint32_t curBlock = *reinterpret_cast<const uint32_t*>(pool + 0x08);
     if (blockIdx > curBlock || blockIdx >= 8192u) return false;
     const uint8_t* blk = *reinterpret_cast<const uint8_t* const*>(pool + 0x10 + blockIdx * sizeof(void*));
@@ -441,22 +755,253 @@ bool LineTraceSimple(void* world, const FVector& start, const FVector& end,
     return g_fnLineTrace(world, hitPtr, &start, &end, 0 /* ECC_WorldStatic */, &qp, g_defaultRespParam);
 }
 
+bool IsHitInfantryPawn(const FHitResult_UE425& hit) {
+    if (!g_base || !g_activeProfile || !g_fnCharClass) return false;
+    const int32_t objIdx = static_cast<int32_t>(hit.ActorWeak & 0xFFFFFFFFULL);
+    const int32_t maxIdx = *reinterpret_cast<const int32_t*>(g_base + g_activeProfile->guObjectCount);
+    if (objIdx < 0 || objIdx >= maxIdx) return false;
+    auto** chunks = *reinterpret_cast<uint8_t***>(g_base + g_activeProfile->guObjectArray);
+    if (!chunks) return false;
+    const uint8_t* chunk = chunks[objIdx >> 16];
+    if (!chunk) return false;
+    const uint8_t* item = chunk + static_cast<size_t>(objIdx & 0xFFFF) * 24u;
+    void* hitActor = *reinterpret_cast<void* const*>(item);
+    if (!IsValidUObject(hitActor)) return false;
+    void* charCls = g_fnCharClass();
+    return charCls && IsA(hitActor, charCls);
+}
+
+bool LineTraceObstacle(void* world, const FVector& start, const FVector& end,
+                       const void* ignore1, const void* ignore2, FHitResult_UE425* outHit) {
+    if (!world || !g_fnLineTrace || !g_defaultRespParam) return false;
+    const float dx = end.X - start.X;
+    const float dy = end.Y - start.Y;
+    const float dz = end.Z - start.Z;
+    const float totalLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (totalLen < 1.0f) return false;
+    const float invLen = 1.0f / totalLen;
+    const FVector dir{ dx * invLen, dy * invLen, dz * invLen };
+
+    // Dual-channel obstacle trace:
+    //   - ECC_Vehicle (6) catches Normandy hedgerows/bocage, vehicle blockers, stone embankments & wrecks
+    //     that allow ECC_Pawn infantry gaps while blocking tanks!
+    //   - ECC_Pawn (2) catches walls, buildings, fortifications, barbed wire, crates & props.
+    auto traceChannel = [&](uint8_t channel, FHitResult_UE425& chHit) -> bool {
+        FVector curStart = start;
+        float traveled = 0.0f;
+        for (int step = 0; step < 4; ++step) {
+            FCollisionQueryParams_UE425 qp{};
+            qp.bTraceComplex = 0;
+            if (ignore1) qp.AddIgnoredActor(ignore1);
+            if (ignore2) qp.AddIgnoredActor(ignore2);
+            FHitResult_UE425 localHit{};
+            if (!g_fnLineTrace(world, &localHit, &curStart, &end, channel, &qp, g_defaultRespParam)) {
+                return false;
+            }
+            if (IsHitInfantryPawn(localHit)) {
+                const float adv = std::max(55.0f, localHit.Distance + 45.0f);
+                traveled += adv;
+                if (traveled >= totalLen - 10.0f) return false;
+                curStart = { start.X + dir.X * traveled, start.Y + dir.Y * traveled, start.Z + dir.Z * traveled };
+                continue;
+            }
+            localHit.Distance += traveled;
+            chHit = localHit;
+            return true;
+        }
+        return false;
+    };
+
+    FHitResult_UE425 vehHit{};
+    FHitResult_UE425 pawnHit{};
+    FHitResult_UE425 staticHit{};
+    const bool hasVeh  = traceChannel(6 /* ECC_Vehicle */, vehHit);
+    const bool hasPawn = traceChannel(2 /* ECC_Pawn */,    pawnHit);
+    const bool vehSteep  = hasVeh  && ((vehHit.Flags  & 1u) != 0) && (vehHit.ImpactNormal.Z  < 0.84f);
+    const bool pawnSteep = hasPawn && ((pawnHit.Flags & 1u) != 0) && (pawnHit.ImpactNormal.Z < 0.84f);
+    bool hasStatic  = false;
+    bool staticSteep = false;
+    if (!vehSteep && !pawnSteep) {
+        hasStatic   = traceChannel(0 /* ECC_WorldStatic */, staticHit);
+        staticSteep = hasStatic && ((staticHit.Flags & 1u) != 0) && (staticHit.ImpactNormal.Z < 0.84f);
+    }
+    if (!hasVeh && !hasPawn && !hasStatic) return false;
+
+    const FHitResult_UE425* chosen = nullptr;
+    auto pickBetter = [&](const FHitResult_UE425& cand, bool candSteep) {
+        if (!chosen) { chosen = &cand; return; }
+        const bool chosenSteep = ((chosen->Flags & 1u) != 0) && (chosen->ImpactNormal.Z < 0.84f);
+        if (candSteep && !chosenSteep) {
+            chosen = &cand;
+        } else if (candSteep == chosenSteep && cand.Distance < chosen->Distance) {
+            chosen = &cand;
+        }
+    };
+    if (hasVeh)    pickBetter(vehHit,    vehSteep);
+    if (hasPawn)   pickBetter(pawnHit,   pawnSteep);
+    if (hasStatic) pickBetter(staticHit, staticSteep);
+    if (outHit && chosen) *outHit = *chosen;
+    return chosen != nullptr;
+}
+
 bool TeleportActor(void* actor, const FVector& newLoc) {
     if (!IsValidUObject(actor) || !g_fnSetActorLoc) return false;
     FHitResult_UE425 sweepHit{};
     return g_fnSetActorLoc(actor, &newLoc, false, &sweepHit, true);
 }
 
+bool TeleportActorWithYaw(void* actor, const FVector& newLoc, float yawDeg) {
+    if (!IsValidUObject(actor)) return false;
+    if (g_fnSetActorLocRot && std::isfinite(yawDeg)) {
+        const FRotator rot{ 0.0f, WrapDeg(yawDeg), 0.0f };
+        FHitResult_UE425 sweepHit{};
+        if (g_fnSetActorLocRot(actor, &newLoc, &rot, false, &sweepHit, true)) {
+            return true;
+        }
+    }
+    return TeleportActor(actor, newLoc);
+}
+
+bool RotateTankYawPreservingTilt(void* tank, const FVector& pos, const FQuat& curQuat, float deltaYawDeg) {
+    if (!IsValidUObject(tank) || !g_fnSetActorLocRot || !IsFiniteVec(pos) || !std::isfinite(deltaYawDeg)) {
+        return false;
+    }
+    if (std::fabs(deltaYawDeg) < 1e-4f) return false;
+    // Exact UE4 FQuat::Rotator() conversion so live ground pitch & roll remain 100% preserved!
+    const float x = curQuat.X, y = curQuat.Y, z = curQuat.Z, w = curQuat.W;
+    const float sing = z * x - w * y;
+    const float curYawDeg = std::atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z)) * kRadDeg;
+    float pitchDeg = 0.0f;
+    float rollDeg  = 0.0f;
+    if (sing < -0.4999995f) {
+        pitchDeg = -90.0f;
+        rollDeg  = -curYawDeg - 2.0f * std::atan2(x, w) * kRadDeg;
+    } else if (sing > 0.4999995f) {
+        pitchDeg = 90.0f;
+        rollDeg  = curYawDeg - 2.0f * std::atan2(x, w) * kRadDeg;
+    } else {
+        pitchDeg = std::asin(ClampF(2.0f * sing, -1.0f, 1.0f)) * kRadDeg;
+        rollDeg  = std::atan2(-2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y)) * kRadDeg;
+    }
+    const FRotator newRot{ pitchDeg, WrapDeg(curYawDeg + deltaYawDeg), rollDeg };
+    FHitResult_UE425 sweepHit{};
+    return g_fnSetActorLocRot(tank, &pos, &newRot, false, &sweepHit, true);
+}
+
 // ---------------------------------------------------------------------------
 // World / Tank Queries
 // ---------------------------------------------------------------------------
-void ScanWorldTanks(void* world, std::vector<void*>& outTankPtrs) {
+bool IsSpgModelName(const char* nameLower) {
+    if (!nameLower || !*nameLower) return false;
+    return StrContainsCI(nameLower, "bishop") ||
+           StrContainsCI(nameLower, "brummbar") ||
+           StrContainsCI(nameLower, "panzeriii") ||
+           StrContainsCI(nameLower, "sherman_105") ||
+           StrContainsCI(nameLower, "kv-2") ||
+           StrContainsCI(nameLower, "kv2") ||
+           StrContainsCI(nameLower, "churchill_avre");
+}
+
+bool IsReconVehicle(const void* actor) {
+    if (!IsValidUObject(actor) || !g_fnReconClass) return false;
+    void* reconCls = g_fnReconClass();
+    return reconCls && IsA(actor, reconCls);
+}
+
+bool IsBaseVehicle(const void* actor) {
+    if (!IsValidUObject(actor) || !g_fnBaseVehicleClass) return false;
+    void* vehCls = g_fnBaseVehicleClass();
+    return vehCls && IsA(actor, vehCls);
+}
+
+static int32_t GetUObjectPropSize(const void* obj) {
+    if (!IsValidUObject(obj)) return 0;
+    const void* cls = *reinterpret_cast<const void* const*>(reinterpret_cast<const uint8_t*>(obj) + 0x10);
+    if (!IsValidUObject(cls)) return 0;
+    return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(cls) + 0x58);
+}
+
+bool IsTankSpg(const void* tank, const void* mainCannon) {
+    if (IsValidUObject(mainCannon)) {
+        void* howCls = g_fnWeapHowitzerClass ? g_fnWeapHowitzerClass() : nullptr;
+        if (howCls && IsA(mainCannon, howCls)) return true;
+    }
+    if (!IsValidUObject(tank)) return false;
+    if (IsReconVehicle(tank)) return false;
+    void* spgCls = g_fnSpgClass ? g_fnSpgClass() : nullptr;
+    if (spgCls && IsA(tank, spgCls)) return true;
+    void* howCls = g_fnWeapHowitzerClass ? g_fnWeapHowitzerClass() : nullptr;
+    if (howCls) {
+        const auto* tb = reinterpret_cast<const uint8_t*>(tank);
+        void* gunSeat = *reinterpret_cast<void* const*>(tb + 0x470);
+        if (IsValidUObject(gunSeat) && GetUObjectPropSize(gunSeat) >= 0x9A0) {
+            const auto& weaps = *reinterpret_cast<const TArrayRaw<void*>*>(
+                reinterpret_cast<const uint8_t*>(gunSeat) + 0x990);
+            if (weaps.Data && weaps.Num > 0 && weaps.Num <= 16) {
+                for (int32_t i = 0; i < weaps.Num; ++i) {
+                    if (IsValidUObject(weaps.Data[i]) && IsA(weaps.Data[i], howCls)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    char clsName[96] = {};
+    void* tankClsObj = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x10);
+    if (IsValidUObject(tankClsObj) && ReadUObjectName(tankClsObj, clsName, sizeof(clsName))) {
+        if (IsSpgModelName(clsName)) return true;
+    }
+    return false;
+}
+
+TankWeightClass ClassifyTankWeightClass(const void* tank, bool isSpg) {
+    if (isSpg) return TankWeightClass::Spg;
+    if (!IsValidUObject(tank)) return TankWeightClass::Medium;
+
+    char nm[128] = {};
+    void* tankClsObj = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x10);
+    if (IsValidUObject(tankClsObj)) ReadUObjectName(tankClsObj, nm, sizeof(nm));
+
+    // Check explicit recon / light / heavy names first
+    if (StrContainsCI(nm, "puma") || StrContainsCI(nm, "greyhound") || StrContainsCI(nm, "m8") ||
+        StrContainsCI(nm, "ba10") || StrContainsCI(nm, "ba-10") || StrContainsCI(nm, "daimler") ||
+        StrContainsCI(nm, "luchs") || StrContainsCI(nm, "stuart") || StrContainsCI(nm, "t70") ||
+        StrContainsCI(nm, "t-70") || StrContainsCI(nm, "tetrarch") || StrContainsCI(nm, "recon") ||
+        StrContainsCI(nm, "light")) {
+        return TankWeightClass::ReconLight;
+    }
+    if (StrContainsCI(nm, "tiger") || StrContainsCI(nm, "panther") || StrContainsCI(nm, "jumbo") ||
+        StrContainsCI(nm, "sherman_76") || StrContainsCI(nm, "sherman76") || StrContainsCI(nm, "m4a3e2") ||
+        StrContainsCI(nm, "is1") || StrContainsCI(nm, "is-1") ||
+        StrContainsCI(nm, "churchill") || StrContainsCI(nm, "firefly") || StrContainsCI(nm, "heavy")) {
+        return TankWeightClass::Heavy;
+    }
+
+    // Fallback to ArmourHealth max HP tiers (Recon/Light <= 1800, Medium ~2400, Heavy >= 3000)
+    const uintptr_t ahOff = IsBaseVehicle(tank) ? uintptr_t(0x428) : uintptr_t(0x520);
+    void* ah = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + ahOff);
+    if (IsValidUObject(ah)) {
+        const auto* ahb = reinterpret_cast<const uint8_t*>(ah);
+        const uint32_t maxTot = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(ahb + 0xC8)) +
+                                static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(ahb + 0xCA)) +
+                                static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(ahb + 0xCC)) +
+                                static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(ahb + 0xCE));
+        if (maxTot > 0 && maxTot <= 1800u) return TankWeightClass::ReconLight;
+        if (maxTot >= 3000u) return TankWeightClass::Heavy;
+    }
+    return TankWeightClass::Medium;
+}
+
+void ScanWorldVehicles(void* world, std::vector<void*>& outTankPtrs, std::vector<void*>& outSoftVehPtrs) {
     outTankPtrs.clear();
-    void* tankClass = g_fnTankClass ? g_fnTankClass() : nullptr;
+    outSoftVehPtrs.clear();
+    void* tankClass      = g_fnTankClass      ? g_fnTankClass()      : nullptr;
+    void* reconClass     = g_fnReconClass     ? g_fnReconClass()     : nullptr;
+    void* halftrackClass = g_fnHalftrackClass ? g_fnHalftrackClass() : nullptr;
+    void* truckClass     = g_fnTruckClass     ? g_fnTruckClass()     : nullptr;
+    void* jeepClass      = g_fnJeepClass      ? g_fnJeepClass()      : nullptr;
     if (!IsValidUObject(world) || !tankClass) return;
 
-    // P1-3: Walk UWorld::Levels (+0x148) / PersistentLevel (+0x30) -> ULevel::Actors (+0x98)
-    // instead of scanning all 400k+ entries in GUObjectArray (~20ms -> <0.05ms!).
     const auto* wb = reinterpret_cast<const uint8_t*>(world);
     const auto& levelsArr = *reinterpret_cast<const TArrayRaw<void*>*>(wb + 0x148);
     void* fallbackLevel = *reinterpret_cast<void* const*>(wb + 0x30);
@@ -473,18 +1018,31 @@ void ScanWorldTanks(void* world, std::vector<void*>& outTankPtrs) {
         for (int32_t ai = 0; ai < actorsArr.Num; ++ai) {
             void* act = actorsArr.Data[ai];
             if (!act || !IsValidUObject(act)) continue;
-            if (!IsA(act, tankClass)) continue;
-            if (std::find(outTankPtrs.begin(), outTankPtrs.end(), act) == outTankPtrs.end()) {
-                outTankPtrs.push_back(act);
+            if (IsA(act, tankClass) || (reconClass && IsA(act, reconClass))) {
+                if (std::find(outTankPtrs.begin(), outTankPtrs.end(), act) == outTankPtrs.end()) {
+                    outTankPtrs.push_back(act);
+                }
+            } else if ((halftrackClass && IsA(act, halftrackClass)) ||
+                       (truckClass     && IsA(act, truckClass))     ||
+                       (jeepClass      && IsA(act, jeepClass))) {
+                if (std::find(outSoftVehPtrs.begin(), outSoftVehPtrs.end(), act) == outSoftVehPtrs.end()) {
+                    outSoftVehPtrs.push_back(act);
+                }
             }
         }
     }
 }
 
+void ScanWorldTanks(void* world, std::vector<void*>& outTankPtrs) {
+    std::vector<void*> ignoredSoft;
+    ScanWorldVehicles(world, outTankPtrs, ignoredSoft);
+}
+
 bool ReadTankHealth(const void* tank, uint32_t& outHullHp, uint32_t& outTotalHp) {
     outHullHp = 100; outTotalHp = 400;
     if (!IsValidUObject(tank)) return false;
-    void* ah = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x520);
+    const uintptr_t ahOff = IsBaseVehicle(tank) ? uintptr_t(0x428) : uintptr_t(0x520);
+    void* ah = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + ahOff);
     if (!IsValidUObject(ah)) return false;
     const auto* ahb = reinterpret_cast<const uint8_t*>(ah);
     const uint16_t maxHull = *reinterpret_cast<const uint16_t*>(ahb + 0xC8);
@@ -504,19 +1062,58 @@ bool IsTankAlive(const void* tank) {
     return hull > 0;
 }
 
+void SetTankWaterDepthCallback(FnTankWaterDepth fn) {
+    g_fnTankWaterDepth = fn;
+}
+
+bool QueryPointWaterDepth(void* world, float x, float y, float z, float& outDepthCm) {
+    outDepthCm = 0.0f;
+    if (!g_fnTankWaterDepth || !IsValidUObject(world)) return false;
+    return g_fnTankWaterDepth(world, x, y, z, outDepthCm);
+}
+
+bool QueryTankWaterSubmersion(void* world, const void* tank, const FVector& pos,
+                              float& outDepthCm, bool& outNativeUnderwater) {
+    outDepthCm          = 0.0f;
+    outNativeUnderwater = false;
+    if (!IsValidUObject(world) || !IsValidUObject(tank)) return false;
+    const bool inWater = QueryPointWaterDepth(world, pos.X, pos.Y, pos.Z, outDepthCm);
+    // Also check slightly above hull floor (+45cm) so deep hull immersion sets native-like underwater hint
+    if (inWater && outDepthCm >= 120.0f) {
+        float upperDepth = 0.0f;
+        if (QueryPointWaterDepth(world, pos.X, pos.Y, pos.Z + 80.0f, upperDepth) && upperDepth >= 40.0f) {
+            outNativeUnderwater = true;
+        }
+    }
+    return inWater;
+}
+
+bool ForceExplodeTank(void* tank) {
+    if (!IsValidUObject(tank) || !g_fnArmourForceKill) return false;
+    if (!IsTankAlive(tank)) return false;
+    const uintptr_t ahOff = IsBaseVehicle(tank) ? uintptr_t(0x428) : uintptr_t(0x520);
+    void* ah = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + ahOff);
+    if (!IsValidUObject(ah)) return false;
+    g_fnArmourForceKill(ah, nullptr, nullptr);
+    return true;
+}
+
 void BuildLiveTankSnapshot(const std::vector<void*>& tankPtrs, float now, std::vector<CachedTank>& outLive) {
     outLive.clear();
-    void* tankCls = g_fnTankClass ? g_fnTankClass() : nullptr;
+    void* tankCls  = g_fnTankClass  ? g_fnTankClass()  : nullptr;
+    void* reconCls = g_fnReconClass ? g_fnReconClass() : nullptr;
     if (!tankCls) return;
     outLive.reserve(tankPtrs.size());
 
     for (void* tk : tankPtrs) {
-        if (!IsValidUObject(tk) || !IsA(tk, tankCls)) continue;
+        if (!IsValidUObject(tk)) continue;
+        const bool isTank  = IsA(tk, tankCls);
+        const bool isRecon = !isTank && reconCls && IsA(tk, reconCls);
+        if (!isTank && !isRecon) continue;
         FVector pos{}; FQuat quat{};
         if (!GetActorLocationAndQuat(tk, pos, quat)) continue;
-        const uint8_t team = *(reinterpret_cast<const uint8_t*>(tk) + 0x570);
+        const uint8_t team = *(reinterpret_cast<const uint8_t*>(tk) + (isRecon ? 0x2E0 : 0x570));
 
-        // Update smoothed 3D velocity (clamped <= 1000 cm/s, discontinuity guard > 1800 cm/s)
         FVector vel{};
         auto vit = g_velMap.find(tk);
         if (vit == g_velMap.end()) {
@@ -554,17 +1151,105 @@ void BuildLiveTankSnapshot(const std::vector<void*>& tankPtrs, float now, std::v
         uint32_t hullHp = 100, totalHp = 400;
         const bool hpOk = ReadTankHealth(tk, hullHp, totalHp);
         const bool alive = !hpOk || (hullHp > 0);
-        outLive.push_back({ tk, team, pos, quat, vel, hullHp, totalHp, alive });
+        const bool isSpg = !isRecon && IsTankSpg(tk);
+        outLive.push_back({ tk, team, pos, quat, vel, hullHp, totalHp, alive, isSpg, isRecon });
+    }
+}
+
+void BuildLiveSoftVehicleSnapshot(const std::vector<void*>& softPtrs, float now, std::vector<CachedSoftVehicle>& outLive) {
+    outLive.clear();
+    void* halfCls  = g_fnHalftrackClass ? g_fnHalftrackClass() : nullptr;
+    void* truckCls = g_fnTruckClass     ? g_fnTruckClass()     : nullptr;
+    void* jeepCls  = g_fnJeepClass      ? g_fnJeepClass()      : nullptr;
+    outLive.reserve(softPtrs.size());
+
+    for (void* vh : softPtrs) {
+        if (!IsValidUObject(vh)) continue;
+        SoftVehicleKind kind = SoftVehicleKind::Truck;
+        if (halfCls && IsA(vh, halfCls))        kind = SoftVehicleKind::Halftrack;
+        else if (truckCls && IsA(vh, truckCls)) kind = SoftVehicleKind::Truck;
+        else if (jeepCls && IsA(vh, jeepCls))   kind = SoftVehicleKind::Jeep;
+        else continue;
+
+        FVector pos{}; FQuat quat{};
+        if (!GetActorLocationAndQuat(vh, pos, quat)) continue;
+        const auto* vb = reinterpret_cast<const uint8_t*>(vh);
+        const uint8_t team = *(vb + 0x2E0);
+        if (team != 1u && team != 2u) continue;
+
+        FVector vel{};
+        auto vit = g_velMap.find(vh);
+        if (vit == g_velMap.end()) {
+            g_velMap[vh] = { pos, {}, now };
+        } else {
+            auto& vs = vit->second;
+            const float vdt = now - vs.lastTime;
+            if (vdt > 1e-4f) {
+                if (vdt > 0.5f) {
+                    vs.vel = {};
+                } else {
+                    float vx = (pos.X - vs.lastPos.X) / vdt;
+                    float vy = (pos.Y - vs.lastPos.Y) / vdt;
+                    float vz = (pos.Z - vs.lastPos.Z) / vdt;
+                    const float spd = std::sqrt(vx * vx + vy * vy + vz * vz);
+                    if (spd > 2400.0f) {
+                        vs.vel.X *= 0.5f; vs.vel.Y *= 0.5f; vs.vel.Z *= 0.5f;
+                    } else {
+                        if (spd > 1500.0f) {
+                            const float sc = 1500.0f / spd;
+                            vx *= sc; vy *= sc; vz *= sc;
+                        }
+                        const float alpha = ClampF(vdt * 4.5f, 0.05f, 0.40f);
+                        vs.vel.X += (vx - vs.vel.X) * alpha;
+                        vs.vel.Y += (vy - vs.vel.Y) * alpha;
+                        vs.vel.Z += (vz - vs.vel.Z) * alpha;
+                    }
+                }
+                vs.lastPos  = pos;
+                vs.lastTime = now;
+            }
+            vel = vs.vel;
+        }
+
+        uint32_t hullHp = 100, totalHp = 100;
+        const bool hpOk = ReadTankHealth(vh, hullHp, totalHp);
+        const bool alive = !hpOk || (hullHp > 0);
+        if (!alive) continue;
+
+        bool occupied = false;
+        void* drvSeat = *reinterpret_cast<void* const*>(vb + 0x2E8);
+        if (IsValidUObject(drvSeat)) {
+            void* occ = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(drvSeat) + 0x7B8);
+            if (IsValidUObject(occ) && (*(reinterpret_cast<const uint8_t*>(occ) + 0xAB4) == 2)) occupied = true;
+        }
+        if (!occupied && kind == SoftVehicleKind::Truck) {
+            void* frontSeat = *reinterpret_cast<void* const*>(vb + 0x558);
+            if (IsValidUObject(frontSeat)) {
+                void* occ = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(frontSeat) + 0x7B8);
+                if (IsValidUObject(occ) && (*(reinterpret_cast<const uint8_t*>(occ) + 0xAB4) == 2)) occupied = true;
+            }
+        }
+        outLive.push_back({ vh, team, kind, pos, quat, vel, hullHp, alive, occupied });
     }
 
-    // Prune destroyed tanks from velocity tracker
     for (auto it = g_velMap.begin(); it != g_velMap.end(); ) {
-        bool found = false;
-        for (const auto& lt : outLive) {
-            if (lt.actor == it->first) { found = true; break; }
-        }
-        if (!found) it = g_velMap.erase(it);
+        if (!IsValidUObject(it->first) || (now - it->second.lastTime) > 3.0f) it = g_velMap.erase(it);
         else ++it;
+    }
+}
+
+void GetSoftVehicleAimCenter(const void* veh, const FVector& fallbackPos, SoftVehicleKind kind, FVector& outCenter) {
+    const float defaultZ = (kind == SoftVehicleKind::Jeep) ? 85.0f : 120.0f;
+    outCenter = { fallbackPos.X, fallbackPos.Y, fallbackPos.Z + defaultZ };
+    if (IsValidUObject(veh) && g_fnGetActorBounds) {
+        FVector orig{}, ext{};
+        g_fnGetActorBounds(veh, true, &orig, &ext, false);
+        if (IsFiniteVec(orig) && IsFiniteVec(ext) && ext.Z >= 20.0f && ext.Z <= 420.0f &&
+            Dist2D(orig, fallbackPos) < 420.0f && std::fabs(orig.Z - fallbackPos.Z) < 300.0f) {
+            outCenter = orig;
+            outCenter.Z = std::min(outCenter.Z, fallbackPos.Z + 145.0f);
+            return;
+        }
     }
 }
 
@@ -595,8 +1280,8 @@ void GetTankHullCenter(const void* tank, const FVector& fallbackPos, FVector& ou
 
     if (IsValidUObject(tank)) {
         const auto* tb = reinterpret_cast<const uint8_t*>(tank);
-        // 1. Hull armor collision box (+0x328, excludes protruding gun barrel)
-        void* bodyComp = *reinterpret_cast<void* const*>(tb + 0x328);
+        const uintptr_t bodyColOff = IsReconVehicle(tank) ? uintptr_t(0x558) : uintptr_t(0x328);
+        void* bodyComp = *reinterpret_cast<void* const*>(tb + bodyColOff);
         if (IsValidUObject(bodyComp)) {
             const auto* cb = reinterpret_cast<const uint8_t*>(bodyComp);
             if ((*(cb + 0x88) & 1u) != 0) {
@@ -673,11 +1358,12 @@ bool InspectTankSeats(void* tank, TankSeatInfo& outInfo) {
     if (!IsValidUObject(tank) || !botCls) return false;
 
     auto* tb = reinterpret_cast<uint8_t*>(tank);
+    const bool isRecon = IsReconVehicle(tank);
     outInfo.tm         = *reinterpret_cast<void**>(tb + 0x288);
-    outInfo.driverSeat = *reinterpret_cast<void**>(tb + 0x468);
-    outInfo.gunnerSeat = *reinterpret_cast<void**>(tb + 0x470);
-    outInfo.cmdrSeat   = *reinterpret_cast<void**>(tb + 0x478);
-    outInfo.turretComp = *reinterpret_cast<void**>(tb + 0x4C0);
+    outInfo.driverSeat = *reinterpret_cast<void**>(tb + (isRecon ? 0x2E8 : 0x468));
+    outInfo.gunnerSeat = *reinterpret_cast<void**>(tb + (isRecon ? 0x590 : 0x470));
+    outInfo.cmdrSeat   = *reinterpret_cast<void**>(tb + (isRecon ? 0x598 : 0x478));
+    outInfo.turretComp = *reinterpret_cast<void**>(tb + (isRecon ? 0x528 : 0x4C0));
 
     void* drvOcc = IsValidUObject(outInfo.driverSeat) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(outInfo.driverSeat) + 0x7B8) : nullptr;
     void* gunOcc = IsValidUObject(outInfo.gunnerSeat) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(outInfo.gunnerSeat) + 0x7B8) : nullptr;
@@ -695,27 +1381,71 @@ bool InspectTankSeats(void* tank, TankSeatInfo& outInfo) {
     outInfo.humanInGunOrCmd = (gunAlive && !outInfo.hasGunnerBot) || (cmdAlive && !IsA(cmdOcc, botCls));
     outInfo.hasHumanInside  = outInfo.humanInDriver || outInfo.humanInGunOrCmd;
 
-    // Resolve main cannon (AHLLArmourWeapon_Projectile) on GunnerSeat->OwnedWeapons (+0x990)
-    void* weapProjCls = g_fnWeapProjClass ? g_fnWeapProjClass() : nullptr;
-    if (IsValidUObject(outInfo.gunnerSeat) && weapProjCls) {
+    // Resolve main cannon (AHLLArmourWeapon_Projectile OR AHLLArmourWeapon_MountedHowitzer for SPGs)
+    // AND Coaxial MG (AHLLArmourWeapon_Ballistic) on GunnerSeat->OwnedWeapons (+0x990).
+    void* weapProjCls = g_fnWeapProjClass      ? g_fnWeapProjClass()      : nullptr;
+    void* weapHowCls  = g_fnWeapHowitzerClass  ? g_fnWeapHowitzerClass()  : nullptr;
+    void* weapBallCls = g_fnWeapBallisticClass ? g_fnWeapBallisticClass() : nullptr;
+    void* mgCtrlCls   = g_fnVehicleMgCtrlClass ? g_fnVehicleMgCtrlClass() : nullptr;
+
+    if (IsValidUObject(outInfo.gunnerSeat) && GetUObjectPropSize(outInfo.gunnerSeat) >= 0x9A0 &&
+        (weapProjCls || weapHowCls || weapBallCls)) {
         const auto& weaps = *reinterpret_cast<const TArrayRaw<void*>*>(
             reinterpret_cast<const uint8_t*>(outInfo.gunnerSeat) + 0x990);
         if (weaps.Data && weaps.Num > 0 && weaps.Num <= 16) {
             for (int32_t i = 0; i < weaps.Num; ++i) {
-                if (IsValidUObject(weaps.Data[i]) && IsA(weaps.Data[i], weapProjCls)) {
-                    outInfo.mainCannon = weaps.Data[i];
-                    break;
+                void* w = weaps.Data[i];
+                if (!IsValidUObject(w)) continue;
+                if (!outInfo.mainCannon && weapHowCls && IsA(w, weapHowCls)) {
+                    outInfo.mainCannon        = w;
+                    outInfo.isMountedHowitzer = true;
+                } else if (!outInfo.mainCannon && weapProjCls && IsA(w, weapProjCls)) {
+                    outInfo.mainCannon        = w;
+                    outInfo.isMountedHowitzer = false;
+                } else if (!outInfo.coaxMg && weapBallCls && IsA(w, weapBallCls)) {
+                    outInfo.coaxMg    = w;
+                    outInfo.hasCoaxMg = true;
                 }
             }
         }
     }
+
+    // Resolve Driver Hull MG (AHLLArmourWeapon_Ballistic in DriverSeat+0x990) AND UVehicleMGController (+0xA10).
+    // Strictly guard with !isRecon AND PropertiesSize >= 0xA18 (ABaseReconVehicle uses AHLLDriverSeat which is smaller than ATankDriverSeat!).
+    if (!isRecon && IsValidUObject(outInfo.driverSeat) && GetUObjectPropSize(outInfo.driverSeat) >= 0xA18 &&
+        weapBallCls && mgCtrlCls) {
+        const auto* dsb = reinterpret_cast<const uint8_t*>(outInfo.driverSeat);
+        void* mgCtrl = *reinterpret_cast<void* const*>(dsb + 0xA10);
+        if (IsValidUObject(mgCtrl) && IsA(mgCtrl, mgCtrlCls)) {
+            const auto& dweaps = *reinterpret_cast<const TArrayRaw<void*>*>(dsb + 0x990);
+            if (dweaps.Data && dweaps.Num > 0 && dweaps.Num <= 16) {
+                for (int32_t i = 0; i < dweaps.Num; ++i) {
+                    void* w = dweaps.Data[i];
+                    if (IsValidUObject(w) && IsA(w, weapBallCls)) {
+                        outInfo.hullMg     = w;
+                        outInfo.hullMgCtrl = mgCtrl;
+                        outInfo.hasHullMg  = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    outInfo.isSpg = outInfo.isMountedHowitzer || IsTankSpg(tank, outInfo.mainCannon);
     return true;
 }
 
 bool HasAnyLivingOccupant(const void* tank) {
     if (!IsValidUObject(tank)) return false;
     const auto* tb = reinterpret_cast<const uint8_t*>(tank);
-    for (uintptr_t off : { uintptr_t(0x468), uintptr_t(0x470), uintptr_t(0x478) }) {
+    const bool isRecon = IsReconVehicle(tank);
+    const uintptr_t seatOffs[3] = {
+        isRecon ? uintptr_t(0x2E8) : uintptr_t(0x468),
+        isRecon ? uintptr_t(0x590) : uintptr_t(0x470),
+        isRecon ? uintptr_t(0x598) : uintptr_t(0x478)
+    };
+    for (uintptr_t off : seatOffs) {
         void* s = *reinterpret_cast<void* const*>(tb + off);
         if (!IsValidUObject(s)) continue;
         void* occ = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(s) + 0x7B8);
@@ -724,11 +1454,14 @@ bool HasAnyLivingOccupant(const void* tank) {
     return false;
 }
 
-bool HasAnyUnseatedTankSlot(const std::vector<CachedTank>& liveTanks) {
+bool HasAnyUnseatedTankSlot(const std::vector<CachedTank>& liveTanks, bool tanksEnabled, bool spgEnabled) {
     for (const auto& lt : liveTanks) {
         if (!lt.alive || !IsValidUObject(lt.actor)) continue;
+        if (lt.isSpg ? !spgEnabled : !tanksEnabled) continue;
         const auto* tb = reinterpret_cast<const uint8_t*>(lt.actor);
-        for (uintptr_t off : { uintptr_t(0x468), uintptr_t(0x470) }) { // driver & gunner seats
+        const uintptr_t drvOff = lt.isRecon ? uintptr_t(0x2E8) : uintptr_t(0x468);
+        const uintptr_t gunOff = lt.isRecon ? uintptr_t(0x590) : uintptr_t(0x470);
+        for (uintptr_t off : { drvOff, gunOff }) {
             void* s = *reinterpret_cast<void* const*>(tb + off);
             if (!IsValidUObject(s)) continue;
             if (*reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(s) + 0x7B8) == nullptr) {
@@ -740,45 +1473,67 @@ bool HasAnyUnseatedTankSlot(const std::vector<CachedTank>& liveTanks) {
 }
 
 void SeatUnseatedTankerBots(void* gameState, const std::vector<CachedTank>& liveTanks, float now,
-                            bool (*isEvictedFn)(const void*)) {
+                            bool (*isEvictedFn)(const void*), bool tanksEnabled, bool spgEnabled,
+                            bool spgUnlimited) {
     if (!g_fnEnterSeat || liveTanks.empty() || !gameState) return;
     void* psCls  = g_fnPSClass  ? g_fnPSClass()  : nullptr;
     void* botCls = g_fnBotClass ? g_fnBotClass() : nullptr;
     if (!psCls || !botCls) return;
 
+    void* activeTeamSpg[3] = { nullptr, nullptr, nullptr };
+    if (!spgUnlimited) {
+        for (const auto& lt : liveTanks) {
+            if (!lt.alive || !lt.isSpg || (lt.team != 1 && lt.team != 2) || !IsValidUObject(lt.actor)) continue;
+            TankSeatInfo si{};
+            if (InspectTankSeats(lt.actor, si) && (si.hasDriverBot || si.hasGunnerBot)) {
+                if (!activeTeamSpg[lt.team]) activeTeamSpg[lt.team] = lt.actor;
+            }
+        }
+    }
+
     const auto* gs = reinterpret_cast<const uint8_t*>(gameState);
     const auto& pa = *reinterpret_cast<const TArrayRaw<void*>*>(gs + 0x238);
-    if (!pa.Data || pa.Num <= 0 || pa.Num > 512) return;
+    if (!pa.Data || pa.Num <= 0 || pa.Num > 16384) return;
 
     for (int32_t i = 0; i < pa.Num; ++i) {
         void* ps = pa.Data[i];
         if (!IsValidUObject(ps) || !IsA(ps, psCls)) continue;
         const auto* psb = reinterpret_cast<const uint8_t*>(ps);
-        if ((*(psb + 0x22A) & 0x08u) == 0) continue; // bots only
+        if ((*(psb + 0x22A) & 0x08u) == 0) continue;
         const uint8_t role = *(psb + 0x4B5);
-        if (role != 11 && role != 12) continue; // Crewman(11)=Driver, TankCommander(12)=Gunner
+        if (role != 11 && role != 12) continue;
         const uint8_t team = *(psb + 0x4B4);
+        if (team != 1 && team != 2) continue;
         void* pawn = *reinterpret_cast<void* const*>(psb + 0x280);
         if (!IsValidUObject(pawn) || !IsA(pawn, botCls)) continue;
         if (isEvictedFn && isEvictedFn(pawn)) continue;
         const auto* pb = reinterpret_cast<const uint8_t*>(pawn);
         if (*(pb + 0xAB4) != 2) continue;
-        if (*reinterpret_cast<void* const*>(pb + 0x1058) != nullptr) continue; // already seated
+        if (*reinterpret_cast<void* const*>(pb + 0x1058) != nullptr) continue;
         FVector bpos{}; FQuat bq{};
         if (!GetActorLocationAndQuat(pawn, bpos, bq)) continue;
 
-        void* bestSeat = nullptr;
-        float bestD = 1500.0f;
+        void* bestSeat  = nullptr;
+        void* bestActor = nullptr;
+        bool  bestIsSpg = false;
+        float bestD     = 1500.0f;
         for (const auto& lt : liveTanks) {
             if (lt.team != team || !lt.alive) continue;
+            if (lt.isSpg ? !spgEnabled : !tanksEnabled) continue;
+            if (!spgUnlimited && lt.isSpg && activeTeamSpg[team] != nullptr && activeTeamSpg[team] != lt.actor) continue;
             const float d = Dist2D(bpos, lt.pos);
             if (d >= bestD) continue;
             auto* tb = reinterpret_cast<uint8_t*>(lt.actor);
-            void* candSeat = *reinterpret_cast<void**>(tb + ((role == 11) ? 0x468 : 0x470));
+            const uintptr_t seatOff = lt.isRecon
+                ? ((role == 11) ? uintptr_t(0x2E8) : uintptr_t(0x590))
+                : ((role == 11) ? uintptr_t(0x468) : uintptr_t(0x470));
+            void* candSeat = *reinterpret_cast<void**>(tb + seatOff);
             if (!IsValidUObject(candSeat)) continue;
             if (*reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(candSeat) + 0x7B8) != nullptr) continue;
-            bestSeat = candSeat;
-            bestD = d;
+            bestSeat  = candSeat;
+            bestActor = lt.actor;
+            bestIsSpg = lt.isSpg;
+            bestD     = d;
         }
         if (bestSeat) {
             auto* sb = reinterpret_cast<uint8_t*>(bestSeat);
@@ -786,9 +1541,10 @@ void SeatUnseatedTankerBots(void* gameState, const std::vector<CachedTank>& live
             *(sb + 0x7E1) |= 0x20; // allow warmup entry
             const uint8_t okEnter = g_fnEnterSeat(bestSeat, pawn);
             if (okEnter) {
+                if (bestIsSpg && !activeTeamSpg[team]) activeTeamSpg[team] = bestActor;
                 if (g_log) {
-                    g_log("HLLTank: Native EnterSeat SUCCEEDED (role=%u team=%u seat=0x%p bot=0x%p)",
-                          role, team, bestSeat, pawn);
+                    g_log("HLLTank: Native EnterSeat SUCCEEDED (role=%u team=%u spg=%d seat=0x%p bot=0x%p)",
+                          role, team, bestIsSpg ? 1 : 0, bestSeat, pawn);
                 }
             } else if (g_log) {
                 uint64_t reasonName = 0;
@@ -815,6 +1571,12 @@ bool IsPawnAliveDamageable(const void* pawn, float* outHp) {
     const auto* pb = reinterpret_cast<const uint8_t*>(pawn);
     if (*(pb + 0xAB4) != 2) return false;
     if ((*(pb + 0x59) & 0x80u) == 0) return false; // bCanBeDamaged == false (e.g., God=1)
+    void* pCls = *reinterpret_cast<void* const*>(pb + 0x10);
+    if (IsValidUObject(pCls) &&
+        *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pCls) + 0x58) >= 0x1460 &&
+        ((*(pb + 0x1458)) & 1u) != 0u) {
+        return false; // Human in native OBS AdminCam: never target parked body
+    }
     if (outHp) {
         const float hp = *reinterpret_cast<const float*>(pb + 0xAA4);
         *outHp = (std::isfinite(hp) && hp > 0.0f) ? hp : 100.0f;
@@ -830,7 +1592,7 @@ void CollectFriendlyInfantryPositions(void* gameState, uint8_t team, std::vector
     if (!psCls || !charCls) return;
     const auto* gs = reinterpret_cast<const uint8_t*>(gameState);
     const auto& pa = *reinterpret_cast<const TArrayRaw<void*>*>(gs + 0x238);
-    if (!pa.Data || pa.Num <= 0 || pa.Num > 512) return;
+    if (!pa.Data || pa.Num <= 0 || pa.Num > 16384) return;
 
     for (int32_t i = 0; i < pa.Num; ++i) {
         void* ps = pa.Data[i];
@@ -847,9 +1609,23 @@ void CollectFriendlyInfantryPositions(void* gameState, uint8_t team, std::vector
     }
 }
 
-void CollectEnemyInfantryNear(void* gameState, uint8_t team, const FVector& origin,
-                              float minDistCm, float maxDistCm,
-                              std::vector<std::pair<void*, FVector>>& outEnemies) {
+bool IsAntiTankWeaponName(const char* weaponName) {
+    if (!weaponName || !weaponName[0]) return false;
+    return StrContainsCI(weaponName, "bazooka") ||
+           StrContainsCI(weaponName, "panzerschreck") ||
+           StrContainsCI(weaponName, "panzershreck") ||
+           StrContainsCI(weaponName, "piat") ||
+           StrContainsCI(weaponName, "panzerfaust") ||
+           StrContainsCI(weaponName, "ptrs") ||
+           StrContainsCI(weaponName, "boys") ||
+           StrContainsCI(weaponName, "satchel") ||
+           StrContainsCI(weaponName, "antitank") ||
+           StrContainsCI(weaponName, "atrifle");
+}
+
+void CollectEnemyInfantryDetailed(void* gameState, uint8_t team, const FVector& origin,
+                                  float minDistCm, float maxDistCm,
+                                  std::vector<EnemyInfantryInfo>& outEnemies) {
     outEnemies.clear();
     if (!gameState || (team != 1 && team != 2)) return;
     void* psCls   = g_fnPSClass   ? g_fnPSClass()   : nullptr;
@@ -857,26 +1633,116 @@ void CollectEnemyInfantryNear(void* gameState, uint8_t team, const FVector& orig
     if (!psCls || !charCls) return;
     const auto* gs = reinterpret_cast<const uint8_t*>(gameState);
     const auto& pa = *reinterpret_cast<const TArrayRaw<void*>*>(gs + 0x238);
-    if (!pa.Data || pa.Num <= 0 || pa.Num > 512) return;
+    if (!pa.Data || pa.Num <= 0 || pa.Num > 16384) return;
 
     const float minSq = minDistCm * minDistCm;
     const float maxSq = maxDistCm * maxDistCm;
     for (int32_t i = 0; i < pa.Num; ++i) {
         void* ps = pa.Data[i];
         if (!IsValidUObject(ps) || !IsA(ps, psCls)) continue;
-        const uint8_t t = *(reinterpret_cast<const uint8_t*>(ps) + 0x4B4);
+        const auto* psb = reinterpret_cast<const uint8_t*>(ps);
+        const uint8_t t = *(psb + 0x4B4);
         if (t == team || (t != 1 && t != 2)) continue;
-        void* pawn = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(ps) + 0x280);
+        void* pawn = *reinterpret_cast<void* const*>(psb + 0x280);
         if (!IsValidUObject(pawn) || !IsA(pawn, charCls)) continue;
         const auto* pb = reinterpret_cast<const uint8_t*>(pawn);
         if (*(pb + 0xAB4) != 2 || *reinterpret_cast<void* const*>(pb + 0x1058) != nullptr) continue;
         if ((*(pb + 0x59) & 0x80u) == 0) continue; // invincible
+        void* pCls = *reinterpret_cast<void* const*>(pb + 0x10);
+        if (IsValidUObject(pCls) &&
+            *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pCls) + 0x58) >= 0x1460 &&
+            ((*(pb + 0x1458)) & 1u) != 0u) continue; // Human in OBS AdminCam
         FVector ep{}; FQuat eq{};
         if (!GetActorLocationAndQuat(pawn, ep, eq)) continue;
         const float dx = ep.X - origin.X, dy = ep.Y - origin.Y;
         const float d2 = dx * dx + dy * dy;
-        if (d2 >= minSq && d2 <= maxSq) {
-            outEnemies.push_back({ pawn, ep });
+        if (d2 < minSq || d2 > maxSq) continue;
+
+        const uint8_t role = *(psb + 0x4B5);
+        bool isAt = (role == 7u); // EPlayerRole::AntiTank == 7
+        if (!isAt) {
+            void* curWeap = *reinterpret_cast<void* const*>(pb + 0x610);
+            if (IsValidUObject(curWeap)) {
+                char wnm[96] = {};
+                if (ReadUObjectName(curWeap, wnm, sizeof(wnm)) && IsAntiTankWeaponName(wnm)) {
+                    isAt = true;
+                } else {
+                    void* wcls = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(curWeap) + 0x10);
+                    if (IsValidUObject(wcls) && ReadUObjectName(wcls, wnm, sizeof(wnm)) && IsAntiTankWeaponName(wnm)) {
+                        isAt = true;
+                    }
+                }
+            }
+        }
+        outEnemies.push_back({ pawn, ep, role, isAt });
+    }
+}
+
+void CollectEnemyInfantryNear(void* gameState, uint8_t team, const FVector& origin,
+                              float minDistCm, float maxDistCm,
+                              std::vector<std::pair<void*, FVector>>& outEnemies) {
+    outEnemies.clear();
+    std::vector<EnemyInfantryInfo> detailed;
+    CollectEnemyInfantryDetailed(gameState, team, origin, minDistCm, maxDistCm, detailed);
+    outEnemies.reserve(detailed.size());
+    for (const auto& e : detailed) {
+        outEnemies.push_back({ e.pawn, e.pos });
+    }
+}
+
+void ScanEnemyOutposts(void* world, void* gameState, uint8_t team, const FVector& origin,
+                       float maxRangeCm, std::vector<EnemyOutpostInfo>& outOps) {
+    outOps.clear();
+    if ((team != 1 && team != 2) || maxRangeCm <= 100.0f) return;
+    void* outpostCls = g_fnOutpostClass ? g_fnOutpostClass() : nullptr;
+    if (!outpostCls) return;
+    const uint8_t oppTeam = (team == 1) ? 2 : 1;
+    const float maxSq = maxRangeCm * maxRangeCm;
+
+    auto tryAdd = [&](void* act) {
+        if (!IsValidUObject(act) || !IsA(act, outpostCls)) return;
+        const uint8_t opTeam = *(reinterpret_cast<const uint8_t*>(act) + 0x2A8); // ADynamicSpawn::m_OwningTeam
+        if (opTeam != oppTeam) return;
+        FVector opPos{}; FQuat opQ{};
+        if (!GetActorLocationAndQuat(act, opPos, opQ)) return;
+        const float dx = opPos.X - origin.X;
+        const float dy = opPos.Y - origin.Y;
+        if (dx * dx + dy * dy > maxSq) return;
+        for (const auto& ex : outOps) {
+            if (ex.actor == act) return;
+        }
+        outOps.push_back({ act, opPos });
+    };
+
+    // Fast path: AShooterGameState::RegisteredSpawns (+0x410 data, +0x418 num) tracks all live active OPs
+    if (IsValidUObject(gameState)) {
+        const auto* gs = reinterpret_cast<const uint8_t*>(gameState);
+        void* const* spData = *reinterpret_cast<void* const* const*>(gs + 0x410);
+        const int32_t spNum = *reinterpret_cast<const int32_t*>(gs + 0x418);
+        if (spData && spNum > 0 && spNum <= 4096) {
+            for (int32_t i = 0; i < spNum; ++i) {
+                tryAdd(spData[i]);
+            }
+            return;
+        }
+    }
+
+    // Fallback: UWorld::Levels (+0x148) -> ULevel::Actors (+0x98)
+    if (!IsValidUObject(world)) return;
+    const auto* wb = reinterpret_cast<const uint8_t*>(world);
+    const auto& levelsArr = *reinterpret_cast<const TArrayRaw<void*>*>(wb + 0x148);
+    void* fallbackLevel   = *reinterpret_cast<void* const*>(wb + 0x30);
+    const bool useLevels  = (levelsArr.Data != nullptr && levelsArr.Num > 0 && levelsArr.Num <= 256);
+    const int32_t levelCount = useLevels ? levelsArr.Num : 1;
+    void* const* levelPtrs   = useLevels ? levelsArr.Data : &fallbackLevel;
+    for (int32_t li = 0; li < levelCount; ++li) {
+        void* lvl = levelPtrs[li];
+        if (!IsValidUObject(lvl)) continue;
+        const auto& actorsArr = *reinterpret_cast<const TArrayRaw<void*>*>(
+            reinterpret_cast<const uint8_t*>(lvl) + 0x98);
+        if (!actorsArr.Data || actorsArr.Num <= 0 || actorsArr.Num > 65536) continue;
+        for (int32_t ai = 0; ai < actorsArr.Num; ++ai) {
+            tryAdd(actorsArr.Data[ai]);
         }
     }
 }
@@ -884,7 +1750,7 @@ void CollectEnemyInfantryNear(void* gameState, uint8_t team, const FVector& orig
 // ---------------------------------------------------------------------------
 // Weapon / Ballistics / Mesh / Inactivity
 // ---------------------------------------------------------------------------
-bool ReadShellBallistics(void* weapon, uint8_t ammoId, float defaultSpeedCm,
+bool ReadShellBallistics(void* weapon, uint8_t ammoId, bool isMountedHowitzer, float defaultSpeedCm,
                          float& outSpeedCm, float& outGravScale,
                          char* outClassName, size_t nameCap) {
     outSpeedCm   = defaultSpeedCm;
@@ -893,7 +1759,8 @@ bool ReadShellBallistics(void* weapon, uint8_t ammoId, float defaultSpeedCm,
     if (!IsValidUObject(weapon)) return false;
 
     const auto* wb = reinterpret_cast<const uint8_t*>(weapon);
-    const auto& projs = *reinterpret_cast<const TArrayRaw<void*>*>(wb + 0x5F8);
+    const uintptr_t arrayOff = isMountedHowitzer ? uintptr_t(0x630) : uintptr_t(0x5F8);
+    const auto& projs = *reinterpret_cast<const TArrayRaw<void*>*>(wb + arrayOff);
     if (!projs.Data || projs.Num <= 0 || projs.Num > 16 || ammoId >= static_cast<uint8_t>(projs.Num)) return false;
 
     void* projClass = projs.Data[ammoId];
@@ -901,9 +1768,12 @@ bool ReadShellBallistics(void* weapon, uint8_t ammoId, float defaultSpeedCm,
     if (outClassName && nameCap > 0) ReadUObjectName(projClass, outClassName, nameCap);
 
     void* shooterProjCls = g_fnShooterProjClass ? g_fnShooterProjClass() : nullptr;
+    void* spaProjCls     = g_fnSpaProjClass     ? g_fnSpaProjClass()     : nullptr;
     void* projMoveCls    = g_fnProjMoveCompClass ? g_fnProjMoveCompClass() : nullptr;
-    if (!shooterProjCls || !projMoveCls) return false;
-    if (!IsClassChildOf(projClass, shooterProjCls)) return false;
+    if (!projMoveCls) return false;
+    const bool validProjCls = (shooterProjCls && IsClassChildOf(projClass, shooterProjCls)) ||
+                              (spaProjCls     && IsClassChildOf(projClass, spaProjCls));
+    if (!validProjCls) return false;
 
     void* cdo = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(projClass) + 0x118);
     if (!IsValidUObject(cdo)) return false;
@@ -916,7 +1786,7 @@ bool ReadShellBallistics(void* weapon, uint8_t ammoId, float defaultSpeedCm,
     const float gravScale = *reinterpret_cast<const float*>(mcb + 0x10C);
 
     bool ok = false;
-    if (std::isfinite(initSpd) && initSpd >= 3000.0f && initSpd <= 300000.0f) {
+    if (std::isfinite(initSpd) && initSpd >= 1500.0f && initSpd <= 300000.0f) {
         outSpeedCm = initSpd;
         ok = true;
     }
@@ -926,22 +1796,29 @@ bool ReadShellBallistics(void* weapon, uint8_t ammoId, float defaultSpeedCm,
     return ok;
 }
 
-void ResolveWeaponAmmoIds(void* weapon, TankShellProfile& prof) {
+void ResolveWeaponAmmoIds(void* weapon, bool isMountedHowitzer, TankShellProfile& prof) {
     if (prof.ammoResolved || !weapon) return;
     prof.ammoResolved = true;
     prof.apAmmoId = 0;
-    prof.heAmmoId = 1;
+    prof.heAmmoId = isMountedHowitzer ? 0 : 1;
+    prof.hasDistinctAp = !isMountedHowitzer;
     const auto* wb = reinterpret_cast<const uint8_t*>(weapon);
-    const auto& projs = *reinterpret_cast<const TArrayRaw<void*>*>(wb + 0x5F8);
+    const uintptr_t arrayOff = isMountedHowitzer ? uintptr_t(0x630) : uintptr_t(0x5F8);
+    const auto& projs = *reinterpret_cast<const TArrayRaw<void*>*>(wb + arrayOff);
     if (!projs.Data || projs.Num <= 0 || projs.Num > 8) return;
 
-    int foundAp = -1, foundHe = -1, firstNonHe = -1;
+    int foundAp = -1, foundHe = -1, firstNonHe = -1, firstNonSmokeNonAp = -1;
     char nm[128];
     for (int32_t i = 0; i < projs.Num; ++i) {
         if (!IsValidUObject(projs.Data[i])) continue;
         if (!ReadUObjectName(projs.Data[i], nm, sizeof(nm))) continue;
         if (StrContainsCI(nm, "smoke")) continue;
         if (IsHeShellName(nm)) { foundHe = i; break; }
+        if (firstNonSmokeNonAp < 0 && !IsApShellName(nm)) firstNonSmokeNonAp = i;
+    }
+    // MountedHowitzer shells like BP_SPA_Shell_C / BP_SPA_Petard_C may omit "HE" in their class name
+    if (isMountedHowitzer && foundHe < 0 && firstNonSmokeNonAp >= 0) {
+        foundHe = firstNonSmokeNonAp;
     }
     for (int32_t i = 0; i < projs.Num; ++i) {
         if (i == foundHe || !IsValidUObject(projs.Data[i])) continue;
@@ -950,16 +1827,25 @@ void ResolveWeaponAmmoIds(void* weapon, TankShellProfile& prof) {
         if (firstNonHe < 0) firstNonHe = i;
         if (IsApShellName(nm)) { foundAp = i; break; }
     }
-    if (foundAp < 0 && firstNonHe >= 0) foundAp = firstNonHe;
-    if (foundAp >= 0) prof.apAmmoId = static_cast<uint8_t>(foundAp);
+    if (!isMountedHowitzer && foundAp < 0 && firstNonHe >= 0) foundAp = firstNonHe;
     if (foundHe >= 0) prof.heAmmoId = static_cast<uint8_t>(foundHe);
     else if (projs.Num == 1) prof.heAmmoId = 0;
     else if (prof.heAmmoId >= static_cast<uint8_t>(projs.Num)) prof.heAmmoId = static_cast<uint8_t>(projs.Num - 1);
+
+    if (foundAp >= 0) {
+        prof.apAmmoId      = static_cast<uint8_t>(foundAp);
+        prof.hasDistinctAp = (foundAp != static_cast<int>(prof.heAmmoId));
+    } else if (isMountedHowitzer) {
+        prof.apAmmoId      = prof.heAmmoId;
+        prof.hasDistinctAp = false;
+    } else {
+        prof.hasDistinctAp = (prof.apAmmoId != prof.heAmmoId);
+    }
 }
 
-void EnsureShellProfileResolved(void* tank, void* mainCannon, uint8_t team, TankShellProfile& prof) {
+void EnsureShellProfileResolved(void* tank, void* mainCannon, bool isMountedHowitzer, uint8_t team, TankShellProfile& prof) {
     if (!IsValidUObject(mainCannon)) return;
-    ResolveWeaponAmmoIds(mainCannon, prof);
+    ResolveWeaponAmmoIds(mainCannon, isMountedHowitzer, prof);
     TopUpAiTankAmmo(mainCannon);
     if (prof.ballisticsResolved) return;
     prof.ballisticsResolved = true;
@@ -968,27 +1854,124 @@ void EnsureShellProfileResolved(void* tank, void* mainCannon, uint8_t team, Tank
     void* tankClsObj = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x10);
     if (IsValidUObject(tankClsObj)) ReadUObjectName(tankClsObj, vehName, sizeof(vehName));
     char apName[64] = {}, heName[64] = {};
-    const bool apOk = ReadShellBallistics(mainCannon, prof.apAmmoId, 82000.0f, prof.apSpeedCm, prof.apGravScale, apName, sizeof(apName));
-    const bool heOk = ReadShellBallistics(mainCannon, prof.heAmmoId, 52000.0f, prof.heSpeedCm, prof.heGravScale, heName, sizeof(heName));
+    const bool apOk = ReadShellBallistics(mainCannon, prof.apAmmoId, isMountedHowitzer, 82000.0f, prof.apSpeedCm, prof.apGravScale, apName, sizeof(apName));
+    const bool heOk = ReadShellBallistics(mainCannon, prof.heAmmoId, isMountedHowitzer, 52000.0f, prof.heSpeedCm, prof.heGravScale, heName, sizeof(heName));
     if (g_log) {
-        g_log("HLLTank ballistics: team=%u veh=%s AP(id=%u ok=%d %s spd=%.0f g=%.2f) HE(id=%u ok=%d %s spd=%.0f g=%.2f)",
-              team, vehName[0] ? vehName : "?",
+        g_log("HLLTank ballistics: team=%u veh=%s spg=%d AP(id=%u ok=%d %s spd=%.0f g=%.2f) HE(id=%u ok=%d %s spd=%.0f g=%.2f)",
+              team, vehName[0] ? vehName : "?", isMountedHowitzer ? 1 : 0,
               static_cast<unsigned>(prof.apAmmoId), apOk ? 1 : 0, apName[0] ? apName : "?", prof.apSpeedCm, prof.apGravScale,
               static_cast<unsigned>(prof.heAmmoId), heOk ? 1 : 0, heName[0] ? heName : "?", prof.heSpeedCm, prof.heGravScale);
     }
 }
 
-void TopUpAiTankAmmo(void* weapon) {
-    if (!weapon) return;
-    auto* wb = reinterpret_cast<uint8_t*>(weapon);
-    auto& counts = *reinterpret_cast<TArrayRaw<int32_t>*>(wb + 0x280);
-    if (!counts.Data || counts.Num <= 0 || counts.Num > 8) return;
-    for (int32_t i = 0; i < counts.Num; ++i) {
-        if (counts.Data[i] < 12) counts.Data[i] = 30;
+bool ReadSpgBallisticsProfile(const void* tank, const void* turretComp, const void* mainCannon, SpgBallisticsProfile& outProf) {
+    outProf = SpgBallisticsProfile{};
+    if (!IsValidUObject(mainCannon)) return false;
+    void* howCls = g_fnWeapHowitzerClass ? g_fnWeapHowitzerClass() : nullptr;
+    if (!howCls || !IsA(mainCannon, howCls)) return false;
+
+    const auto* wb = reinterpret_cast<const uint8_t*>(mainCannon);
+    const float minR = *reinterpret_cast<const float*>(wb + 0x5F4);
+    const float maxR = *reinterpret_cast<const float*>(wb + 0x5F8);
+    const float invMinP = *reinterpret_cast<const float*>(wb + 0x5FC);
+    const float invMaxP = *reinterpret_cast<const float*>(wb + 0x600);
+    const float minPCalc = *reinterpret_cast<const float*>(wb + 0x604);
+    const float dropMult = *reinterpret_cast<const float*>(wb + 0x608);
+    const float maxGrad  = *reinterpret_cast<const float*>(wb + 0x610);
+    const bool  invMode  = (*(wb + 0x650) != 0);
+
+    if (std::isfinite(minR) && minR >= 500.0f && minR <= 150000.0f) outProf.minRangeCm = minR;
+    if (std::isfinite(maxR) && maxR > outProf.minRangeCm + 500.0f && maxR <= 250000.0f) outProf.maxRangeCm = maxR;
+    else outProf.maxRangeCm = std::max(outProf.minRangeCm + 15000.0f, 50000.0f);
+    if (std::isfinite(invMinP) && invMinP >= -30.0f && invMinP <= 85.0f) outProf.invMinPitchDeg = invMinP;
+    if (std::isfinite(invMaxP) && invMaxP >= -30.0f && invMaxP <= 85.0f) outProf.invMaxPitchDeg = invMaxP;
+    if (std::isfinite(minPCalc) && minPCalc >= -30.0f && minPCalc <= 85.0f) outProf.minPitchCalcDeg = minPCalc;
+    if (std::isfinite(dropMult) && dropMult >= 0.01f && dropMult <= 20.0f) outProf.dropOffMult = dropMult;
+    if (std::isfinite(maxGrad)  && maxGrad  >= 1.0f  && maxGrad  <= 45.0f) outProf.maxTerrainGrad = maxGrad;
+    outProf.invertedMode = invMode;
+
+    ReadTankPitchLimits(tank, outProf.turPitchMinDeg, outProf.turPitchMaxDeg, turretComp);
+    ReadTurretYawLimits(turretComp, outProf.clampYaw, outProf.yawLimitDeg);
+    outProf.valid = true;
+    return true;
+}
+
+void MaintainAiSpgRangeOrigin(void* tank, const FVector& pos) {
+    if (!IsValidUObject(tank)) return;
+    void* spgCls = g_fnSpgClass ? g_fnSpgClass() : nullptr;
+    if (!spgCls || !IsA(tank, spgCls)) return;
+    auto* tb = reinterpret_cast<uint8_t*>(tank);
+    const int32_t maxRange = *reinterpret_cast<const int32_t*>(tb + 0x714);
+    if (maxRange <= 0) return;
+    FVector startLoc{
+        *reinterpret_cast<const float*>(tb + 0x71C),
+        *reinterpret_cast<const float*>(tb + 0x720),
+        *reinterpret_cast<const float*>(tb + 0x724)
+    };
+    const float warnFrac = *reinterpret_cast<const float*>(tb + 0x718);
+    const float safeFrac = (std::isfinite(warnFrac) && warnFrac > 0.25f && warnFrac < 0.95f) ? (warnFrac * 0.85f) : 0.70f;
+    const float distFromStart = Dist2D(pos, startLoc);
+    if (distFromStart >= static_cast<float>(maxRange) * safeFrac) {
+        *reinterpret_cast<float*>(tb + 0x71C) = pos.X;
+        *reinterpret_cast<float*>(tb + 0x720) = pos.Y;
+        *reinterpret_cast<float*>(tb + 0x724) = pos.Z;
+        const float killDur = *reinterpret_cast<const float*>(tb + 0x70C);
+        if (std::isfinite(killDur) && killDur > 0.0f) {
+            *reinterpret_cast<float*>(tb + 0x72C) = killDur;
+        }
+        *(tb + 0x728) = 0; // clear bRangeWarningReached
     }
 }
 
-void KeepTankMeshBonesLive(void* tank, void* mainCannon) {
+void TopUpAiTankAmmo(void* weapon) {
+    if (!IsValidUObject(weapon)) return;
+    // Infinite RESERVE ammo ONLY (FAmmoSourceContainer::CurrentAmmo at +0x280);
+    // strictly never touches CurrentClip (+0x279) or bIsLoading (+0x27A) so native reload timing runs 100%!
+    auto* wb = reinterpret_cast<uint8_t*>(weapon);
+    auto& counts = *reinterpret_cast<TArrayRaw<uint32_t>*>(wb + 0x280);
+    if (!counts.Data || counts.Num <= 0 || counts.Num > 8) return;
+    for (int32_t i = 0; i < counts.Num; ++i) {
+        if (counts.Data[i] < 20u) counts.Data[i] = 50u;
+    }
+}
+
+void TopUpAiTankMgAmmo(void* mgWeapon) {
+    if (!IsValidUObject(mgWeapon)) return;
+    auto* wb = reinterpret_cast<uint8_t*>(mgWeapon);
+    if (*(wb + 0x601) == 0u) *(wb + 0x601) = 1u; // ensure FBallisticShotID non-zero so CanFire() succeeds
+    // Infinite RESERVE ammo ONLY (FAmmoSourceContainer::CurrentAmmo at +0x280);
+    // never modifies CurrentClip (+0x279), letting ShotFired decrement the belt naturally and triggering
+    // native Server_LoadWeapon_Implementation (MinLoadTime) belt reload when the belt empties!
+    auto& counts = *reinterpret_cast<TArrayRaw<uint32_t>*>(wb + 0x280);
+    if (counts.Data && counts.Num > 0 && counts.Num <= 8) {
+        for (int32_t i = 0; i < counts.Num; ++i) {
+            if (counts.Data[i] < 300u) counts.Data[i] = 800u;
+        }
+    }
+    const TankWeaponState ws = ReadWeaponState(mgWeapon);
+    if (ws.isLoaded == 0 && ws.isLoading == 0 && ws.isUnloading == 0) {
+        LoadWeaponAmmo(mgWeapon, ws.curAmmo);
+    }
+}
+
+uint8_t ReadWeaponClipSize(const void* weapon, uint8_t ammoId) {
+    if (!IsValidUObject(weapon)) return 0u;
+    const auto* wb = reinterpret_cast<const uint8_t*>(weapon);
+    // FAmmoSourceContainer::AmmoSources (+0x268), each FAmmoSource is 0xB0 bytes, ClipSize at +0x02
+    const auto& sources = *reinterpret_cast<const TArrayRaw<uint8_t>*>(wb + 0x268);
+    if (!sources.Data || sources.Num <= 0 || sources.Num > 8 || ammoId >= static_cast<uint8_t>(sources.Num)) {
+        return 0u;
+    }
+    return *(sources.Data + static_cast<size_t>(ammoId) * 0xB0u + 0x02u);
+}
+
+bool IsWeaponReloadingOrEmpty(void* weapon) {
+    if (!IsValidUObject(weapon)) return true;
+    const TankWeaponState ws = ReadWeaponState(weapon);
+    return (ws.isLoaded == 0) || (ws.isLoading != 0) || (ws.isUnloading != 0);
+}
+
+void KeepTankMeshBonesLive(void* tank, void* mainCannon, void* coaxMg, void* hullMg) {
     void* skelCls = g_fnSkelMeshClass ? g_fnSkelMeshClass() : nullptr;
     if (!skelCls) return;
     auto forceLive = [&](void* comp) {
@@ -998,19 +1981,24 @@ void KeepTankMeshBonesLive(void* tank, void* mainCannon) {
         *(cm + 0x598) &= static_cast<uint8_t>(~0x02u);  // bEnableUpdateRateOptimizations = false
         *(cm + 0x70B) &= static_cast<uint8_t>(~(0x80u | 0x40u));
     };
+    auto forceWeap = [&](void* weap) {
+        if (!IsValidUObject(weap)) return;
+        const auto* wb = reinterpret_cast<const uint8_t*>(weap);
+        forceLive(*reinterpret_cast<void* const*>(wb + 0x250));
+        forceLive(*reinterpret_cast<void* const*>(wb + 0x258));
+    };
     if (IsValidUObject(tank)) {
         forceLive(*reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x130));
     }
-    if (IsValidUObject(mainCannon)) {
-        const auto* wb = reinterpret_cast<const uint8_t*>(mainCannon);
-        forceLive(*reinterpret_cast<void* const*>(wb + 0x250));
-        forceLive(*reinterpret_cast<void* const*>(wb + 0x258));
-    }
+    forceWeap(mainCannon);
+    forceWeap(coaxMg);
+    forceWeap(hullMg);
 }
 
 void DisableTankInactivityMonitor(void* tank) {
     if (!IsValidUObject(tank)) return;
-    void* inact = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(tank) + 0x588);
+    const uintptr_t inactOff = IsBaseVehicle(tank) ? uintptr_t(0x460) : uintptr_t(0x588);
+    void* inact = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(tank) + inactOff);
     if (!IsValidUObject(inact)) return;
     auto* ic = reinterpret_cast<uint8_t*>(inact);
     *(ic + 0x3A) &= static_cast<uint8_t>(~0x01u); // PrimaryComponentTick.bTickEnabled = false
@@ -1045,9 +2033,23 @@ void EnsureTankEngineStarted(void* tank, void* tm, void* driverBot,
     auto* tmb = reinterpret_cast<uint8_t*>(tm);
     *reinterpret_cast<uint32_t*>(tmb + 0x198) &= ~1u; // clear bHasParkingGear
 
-    uint32_t& flags = *reinterpret_cast<uint32_t*>(tb + 0x430);
+    const bool isBaseVeh = IsBaseVehicle(tank);
     const bool driverChanged = (driverBot != lastDriverBot);
     lastDriverBot = driverBot;
+    if (isBaseVeh) {
+        uint32_t& flags = *reinterpret_cast<uint32_t*>(tb + 0x2FC);
+        if ((flags & 1u) == 0 || !enginePrimed || driverChanged) {
+            flags |= 1u;
+            if (g_fnVehOnRepEngine) {
+                HLLBotFix::ScopedSuppressBotLocalCtrl guard;
+                g_fnVehOnRepEngine(tank);
+            }
+            enginePrimed = true;
+        }
+        return;
+    }
+
+    uint32_t& flags = *reinterpret_cast<uint32_t*>(tb + 0x430);
     if ((flags & 1u) == 0 || !enginePrimed || driverChanged) {
         flags |= 1u;
         if (g_fnOnRepEngine) {
@@ -1109,6 +2111,38 @@ void ApplyFullTankBrake(void* tm) {
     ApplyTankDriveInputs(tm, 0.0f, 0.0f, 1.0f, 1.0f, 0, 1);
 }
 
+bool GetTankPhysicsVelocity(void* tank, FVector& outLinVel, FVector& outAngVelRad) {
+    outLinVel    = {};
+    outAngVelRad = {};
+    if (!IsValidUObject(tank) || !g_fnPrimGetPhysLinVel || !g_fnPrimGetPhysAngVel) return false;
+    void* root = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x130);
+    if (!IsValidUObject(root)) return false;
+    FVector lv{}, av{};
+    g_fnPrimGetPhysLinVel(root, &lv, 0ULL);
+    g_fnPrimGetPhysAngVel(root, &av, 0ULL);
+    if (!IsFiniteVec(lv) || !IsFiniteVec(av)) return false;
+    outLinVel    = lv;
+    outAngVelRad = av;
+    return true;
+}
+
+bool SetTankPhysicsVelocity(void* tank, const FVector& linVel, const FVector& angVelRad) {
+    if (!IsValidUObject(tank) || !g_fnPrimSetPhysLinVel || !g_fnPrimSetPhysAngVel) return false;
+    if (!IsFiniteVec(linVel) || !IsFiniteVec(angVelRad)) return false;
+    void* root = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x130);
+    if (!IsValidUObject(root)) return false;
+    g_fnPrimSetPhysLinVel(root, &linVel, 0u, 0ULL);
+    g_fnPrimSetPhysAngVel(root, &angVelRad, 0u, 0ULL);
+    return true;
+}
+
+void WakeTankPhysics(void* tank) {
+    if (!IsValidUObject(tank) || !g_fnPrimWakeAllBodies) return;
+    void* root = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(tank) + 0x130);
+    if (!IsValidUObject(root)) return;
+    g_fnPrimWakeAllBodies(root);
+}
+
 // ---------------------------------------------------------------------------
 // Turret & Cannon Primitives
 // ---------------------------------------------------------------------------
@@ -1117,31 +2151,58 @@ void EnsureTurretSeatBound(void* tank, void* gunnerSeat, void* turretComp, bool&
     auto* tcb = reinterpret_cast<uint8_t*>(turretComp);
     if (*reinterpret_cast<void**>(tcb + 0x4C8) != gunnerSeat) {
         *reinterpret_cast<void**>(tcb + 0x4C8) = gunnerSeat;
-        if (!seatRepPrimed && g_fnOnRepSeat) {
+        if (!seatRepPrimed && g_fnOnRepSeat && !IsBaseVehicle(tank)) {
             seatRepPrimed = true;
             HLLBotFix::ScopedSuppressBotLocalCtrl guard;
             g_fnOnRepSeat(tank);
             *reinterpret_cast<void**>(tcb + 0x4C8) = gunnerSeat;
         }
     }
-    *reinterpret_cast<float*>(tcb + 0x3C) = 0.0f; // TickInterval = 0 for crisp turret motion
+    *reinterpret_cast<float*>(tcb + 0x3C) = 0.0f;
 }
 
-void ReadTankPitchLimits(const void* tank, float& outPitchMin, float& outPitchMax) {
+void ReadTankPitchLimits(const void* tank, float& outPitchMin, float& outPitchMax, const void* turretComp) {
     outPitchMin = -8.0f;
     outPitchMax = 20.0f;
-    if (!IsValidUObject(tank)) return;
+    if (IsValidUObject(turretComp)) {
+        const auto* tcb = reinterpret_cast<const uint8_t*>(turretComp);
+        const float pMin = *reinterpret_cast<const float*>(tcb + 0xC4);
+        const float pMax = *reinterpret_cast<const float*>(tcb + 0xC8);
+        if (std::isfinite(pMin) && pMin >= -30.0f && pMin <= 30.0f) outPitchMin = pMin;
+        if (std::isfinite(pMax) && pMax >= 5.0f   && pMax <= 85.0f) outPitchMax = pMax;
+        return;
+    }
+    if (!IsValidUObject(tank) || IsBaseVehicle(tank)) return;
     const auto* tb = reinterpret_cast<const uint8_t*>(tank);
     const float pMin = *reinterpret_cast<const float*>(tb + 0x50C);
     const float pMax = *reinterpret_cast<const float*>(tb + 0x510);
-    if (std::isfinite(pMin) && pMin >= -30.0f && pMin <= 0.0f) outPitchMin = pMin;
-    if (std::isfinite(pMax) && pMax >= 5.0f   && pMax <= 60.0f) outPitchMax = pMax;
+    if (std::isfinite(pMin) && pMin >= -30.0f && pMin <= 30.0f) outPitchMin = pMin;
+    if (std::isfinite(pMax) && pMax >= 5.0f   && pMax <= 85.0f) outPitchMax = pMax;
+}
+
+void ReadTurretYawLimits(const void* turretComp, bool& outClampYaw, float& outYawLimitDeg) {
+    outClampYaw    = false;
+    outYawLimitDeg = 180.0f;
+    if (!IsValidUObject(turretComp)) return;
+    const auto* tcb = reinterpret_cast<const uint8_t*>(turretComp);
+    const bool clamp = ((*(tcb + 0xB4)) & 1u) != 0;
+    const float lim  = *reinterpret_cast<const float*>(tcb + 0xB8);
+    if (clamp && std::isfinite(lim) && lim > 0.5f && lim < 179.0f) {
+        outClampYaw    = true;
+        outYawLimitDeg = lim;
+    }
 }
 
 void ReadTankTurretRates(const void* tank, float& outYawRate, float& outPitchRate) {
     outYawRate   = 18.0f;
     outPitchRate = 10.0f;
     if (!IsValidUObject(tank)) return;
+    if (IsReconVehicle(tank)) {
+        outYawRate   = 24.0f;
+        outPitchRate = 14.0f;
+        return;
+    }
+    if (IsBaseVehicle(tank)) return;
     const auto* tb = reinterpret_cast<const uint8_t*>(tank);
     const float yr = *reinterpret_cast<const float*>(tb + 0x500);
     const float pr = *reinterpret_cast<const float*>(tb + 0x508);
@@ -1241,68 +2302,159 @@ bool TriggerCannonFireFX(void* mainCannon) {
     void* srcMesh = *reinterpret_cast<void* const*>(wb + 0x250);
     if (!IsValidUObject(srcMesh)) return false;
 
-    // Guard against divide-by-zero on uninitialized audio pools
+    // Guard against divide-by-zero / OOB on uninitialized audio pools (single-shot + looping MG mode +0x4C8==2)
     if (*reinterpret_cast<void* const*>(wb + 0x5A8) != nullptr) {
         if (*reinterpret_cast<void* const*>(wb + 0x5B0) == nullptr ||
             *reinterpret_cast<const int32_t*>(wb + 0x5B8) <= 0) {
             return false;
         }
     }
-    if (*reinterpret_cast<void* const*>(wb + 0x4D0) != nullptr ||
-        *reinterpret_cast<void* const*>(wb + 0x5D0) != nullptr) {
-        if (*reinterpret_cast<void* const*>(wb + 0x530) == nullptr ||
-            *reinterpret_cast<const int32_t*>(wb + 0x538) <= 0) {
+    const uint8_t audioMode = *(wb + 0x4C8);
+    const int32_t poolNum   = *reinterpret_cast<const int32_t*>(wb + 0x538);
+    void* const   poolPtr   = *reinterpret_cast<void* const*>(wb + 0x530);
+    if (audioMode == 2u) {
+        const int32_t needSlots = (*reinterpret_cast<void* const*>(wb + 0x4D8) != nullptr) ? 2 : 1;
+        if (poolPtr == nullptr || poolNum < needSlots) {
+            return false;
+        }
+    } else if (*reinterpret_cast<void* const*>(wb + 0x4D0) != nullptr ||
+               *reinterpret_cast<void* const*>(wb + 0x5D0) != nullptr) {
+        if (poolPtr == nullptr || poolNum <= 0) {
             return false;
         }
     }
-    if (*reinterpret_cast<void* const*>(wb + 0x4D8) != nullptr) {
+    if (audioMode != 2u && *reinterpret_cast<void* const*>(wb + 0x4D8) != nullptr) {
         if (*reinterpret_cast<void* const*>(wb + 0x540) == nullptr || *(wb + 0x4C9) == 0) {
             return false;
         }
     }
 
     // Native 3D/2D audio fix: suppress AShooterBot::IsLocallyControlled so AI-only tanks play
-    // 3D exterior distance-attenuated cannon boom while human-occupied tanks play interior thump!
+    // 3D exterior distance-attenuated cannon/MG fire while human-occupied tanks play interior audio!
     HLLBotFix::ScopedSuppressBotLocalCtrl guard;
     g_fnWeapSimFire(mainCannon);
     return true;
 }
 
-bool FireWeaponProjectile(void* mainCannon, const FVector& origin, const FVector& dir, bool& outSimFxPlayed) {
+void StopWeaponFireFX(void* weapon) {
+    if (!g_fnWeapStopSimFire || !IsValidUObject(weapon)) return;
+    auto* wb = reinterpret_cast<uint8_t*>(weapon);
+    *(wb + 0x38D) = 0u;
+    HLLBotFix::ScopedSuppressBotLocalCtrl guard;
+    g_fnWeapStopSimFire(weapon);
+}
+
+bool FireWeaponProjectile(void* mainCannon, bool isMountedHowitzer, const FVector& origin, const FVector& dir, bool& outSimFxPlayed) {
     outSimFxPlayed = false;
-    if (!g_fnWeapFire || !IsValidUObject(mainCannon)) return false;
+    FnArmourWeapFire fnFire = isMountedHowitzer ? g_fnWeapHowitzerFire : g_fnWeapFire;
+    if (!fnFire || !IsValidUObject(mainCannon)) return false;
     const auto* wb = reinterpret_cast<const uint8_t*>(mainCannon);
     const uint8_t cntBefore = *(wb + 0x38C);
-    g_fnWeapFire(mainCannon, &origin, &dir);
+    fnFire(mainCannon, &origin, &dir);
     if (*(wb + 0x38C) != cntBefore) {
         outSimFxPlayed = TriggerCannonFireFX(mainCannon);
     }
     return true;
 }
 
+float ReadBallisticFireInterval(const void* mgWeapon) {
+    if (!IsValidUObject(mgWeapon)) return 0.095f;
+    const float raw = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(mgWeapon) + 0x450);
+    if (std::isfinite(raw) && raw >= 0.04f && raw <= 0.35f) {
+        return ClampF(raw, 0.065f, 0.18f);
+    }
+    return 0.095f;
+}
+
+bool FireWeaponBallistic(void* mgWeapon, const FVector& origin, const FVector& dir, bool triggerSimFx, bool& outSimFxPlayed) {
+    outSimFxPlayed = false;
+    if (!g_fnWeapBallisticFire || !IsValidUObject(mgWeapon)) return false;
+    auto* wb = reinterpret_cast<uint8_t*>(mgWeapon);
+    // Safe-increment FBallisticShotID (+0x601), skipping 0 so AHLLArmourWeapon_Ballistic::CanFire passes!
+    uint8_t shotId = *(wb + 0x601);
+    shotId = static_cast<uint8_t>(shotId + 1u);
+    if (shotId == 0u) shotId = 1u;
+    *(wb + 0x601) = shotId;
+
+    const uint8_t cntBefore = *(wb + 0x38C);
+    g_fnWeapBallisticFire(mgWeapon, shotId, &origin, &dir);
+    const bool fired = (*(wb + 0x38C) != cntBefore);
+    if (fired && triggerSimFx) {
+        outSimFxPlayed = TriggerCannonFireFX(mgWeapon);
+    }
+    return fired;
+}
+
+bool ReadHullMgLimits(const void* mgCtrl, HullMgLimits& outLimits) {
+    outLimits = HullMgLimits{};
+    if (!IsValidUObject(mgCtrl)) return false;
+    const auto* cb = reinterpret_cast<const uint8_t*>(mgCtrl);
+    const float maxY = *reinterpret_cast<const float*>(cb + 0xE0);
+    const float minP = *reinterpret_cast<const float*>(cb + 0xE8);
+    const float maxP = *reinterpret_cast<const float*>(cb + 0xEC);
+    const float curY = *reinterpret_cast<const float*>(cb + 0xF8);
+    const float curP = *reinterpret_cast<const float*>(cb + 0xFC);
+
+    if (std::isfinite(maxY) && maxY >= 5.0f && maxY <= 75.0f)   outLimits.maxYawDeg   = maxY;
+    if (std::isfinite(minP) && minP >= -45.0f && minP <= 10.0f) outLimits.minPitchDeg = minP;
+    if (std::isfinite(maxP) && maxP >= -5.0f && maxP <= 45.0f && maxP > outLimits.minPitchDeg + 1.0f) {
+        outLimits.maxPitchDeg = maxP;
+    }
+    if (std::isfinite(curY)) outLimits.curYawDeg   = ClampF(curY, -outLimits.maxYawDeg, outLimits.maxYawDeg);
+    if (std::isfinite(curP)) outLimits.curPitchDeg = ClampF(curP, outLimits.minPitchDeg, outLimits.maxPitchDeg);
+    outLimits.valid = true;
+    return true;
+}
+
+uint16_t PackHullMgPitchYaw(float yawDeg, float pitchDeg, const HullMgLimits& limits) {
+    const float maxY  = std::max(1.0f, limits.maxYawDeg);
+    const float spanY = 2.0f * maxY;
+    const float normY = ClampF((yawDeg + maxY) / spanY, 0.0f, 1.0f);
+    const uint8_t yByte = static_cast<uint8_t>(std::min(255, std::max(0, static_cast<int>(normY * 255.0f + 0.5f))));
+
+    const float spanP = std::max(1.0f, limits.maxPitchDeg - limits.minPitchDeg);
+    const float normP = ClampF((pitchDeg - limits.minPitchDeg) / spanP, 0.0f, 1.0f);
+    const uint8_t pByte = static_cast<uint8_t>(std::min(255, std::max(0, static_cast<int>(normP * 255.0f + 0.5f))));
+    return static_cast<uint16_t>((static_cast<uint16_t>(pByte) << 8) | static_cast<uint16_t>(yByte));
+}
+
+void UpdateHullMgRotation(void* driverSeat, void* mgCtrl, float yawDeg, float pitchDeg, const HullMgLimits& limits) {
+    if (!IsValidUObject(driverSeat) || !IsValidUObject(mgCtrl)) return;
+    const float cYaw = ClampF(yawDeg, -limits.maxYawDeg, limits.maxYawDeg);
+    const float cPit = ClampF(pitchDeg, limits.minPitchDeg, limits.maxPitchDeg);
+    const uint16_t packed = PackHullMgPitchYaw(cYaw, cPit, limits);
+    if (g_fnUpdateHullMgRot) {
+        g_fnUpdateHullMgRot(driverSeat, packed);
+    }
+    auto* cb = reinterpret_cast<uint8_t*>(mgCtrl);
+    *reinterpret_cast<float*>(cb + 0x100) = cYaw;
+    *reinterpret_cast<float*>(cb + 0x104) = cPit;
+}
+
 // ---------------------------------------------------------------------------
 // Native 3D/2D Audio Fix (Bug 3)
 // ---------------------------------------------------------------------------
-void UpdateTankAudioNative(void* tank, void* mainCannon, uint8_t team, bool hasHumanInside, TankAudioState& st) {
+void UpdateTankAudioNative(void* tank, void* mainCannon, uint8_t team, bool hasHumanInside, TankAudioState& st,
+                           void* coaxMg, void* hullMg) {
     if (!IsValidUObject(tank)) return;
     auto* tb = reinterpret_cast<uint8_t*>(tank);
     const bool wantMute = !hasHumanInside;
 
-    // 1. Suppress occupant-only reload sounds (+0x2A8/+0x5D8/+0x5C0) when !hasHumanInside
-    if (IsValidUObject(mainCannon)) {
-        auto* wb = reinterpret_cast<uint8_t*>(mainCannon);
-        if (st.audioCannonPtr != mainCannon) {
-            st.audioCannonPtr    = mainCannon;
-            st.savedLoadSound    = *reinterpret_cast<void**>(wb + 0x2A8);
-            st.savedAltLoadSound = *reinterpret_cast<void**>(wb + 0x5D8);
+    auto syncWeapReloadAudio = [&](void* weap, void*& trackedPtr, void*& savedLoad, void*& savedAlt) {
+        if (!IsValidUObject(weap)) return;
+        auto* wb = reinterpret_cast<uint8_t*>(weap);
+        if (trackedPtr != weap) {
+            trackedPtr = weap;
+            savedLoad  = *reinterpret_cast<void**>(wb + 0x2A8);
+            savedAlt   = *reinterpret_cast<void**>(wb + 0x5D8);
         }
         if (wantMute) {
             if (*reinterpret_cast<void**>(wb + 0x2A8) != nullptr) {
-                st.savedLoadSound = *reinterpret_cast<void**>(wb + 0x2A8);
+                savedLoad = *reinterpret_cast<void**>(wb + 0x2A8);
                 *reinterpret_cast<void**>(wb + 0x2A8) = nullptr;
             }
             if (*reinterpret_cast<void**>(wb + 0x5D8) != nullptr) {
-                st.savedAltLoadSound = *reinterpret_cast<void**>(wb + 0x5D8);
+                savedAlt = *reinterpret_cast<void**>(wb + 0x5D8);
                 *reinterpret_cast<void**>(wb + 0x5D8) = nullptr;
             }
             void* reloadAc = *reinterpret_cast<void**>(wb + 0x5C0);
@@ -1311,11 +2463,11 @@ void UpdateTankAudioNative(void* tank, void* mainCannon, uint8_t team, bool hasH
                 if (rv > 0.02f) g_fnAudioSetVol(reloadAc, 0.0f);
             }
         } else {
-            if (st.savedLoadSound && *reinterpret_cast<void**>(wb + 0x2A8) == nullptr) {
-                *reinterpret_cast<void**>(wb + 0x2A8) = st.savedLoadSound;
+            if (savedLoad && *reinterpret_cast<void**>(wb + 0x2A8) == nullptr) {
+                *reinterpret_cast<void**>(wb + 0x2A8) = savedLoad;
             }
-            if (st.savedAltLoadSound && *reinterpret_cast<void**>(wb + 0x5D8) == nullptr) {
-                *reinterpret_cast<void**>(wb + 0x5D8) = st.savedAltLoadSound;
+            if (savedAlt && *reinterpret_cast<void**>(wb + 0x5D8) == nullptr) {
+                *reinterpret_cast<void**>(wb + 0x5D8) = savedAlt;
             }
             void* reloadAc = *reinterpret_cast<void**>(wb + 0x5C0);
             if (IsValidUObject(reloadAc) && g_fnAudioSetVol) {
@@ -1323,12 +2475,21 @@ void UpdateTankAudioNative(void* tank, void* mainCannon, uint8_t team, bool hasH
                 if (rv < 0.98f) g_fnAudioSetVol(reloadAc, 1.0f);
             }
         }
-    }
+    };
 
-    // 2. Check YawAudio (+0x4D0) & PitchAudio (+0x4C8): mute if !hasHumanInside and non-spatialized/UI
-    static constexpr uintptr_t kTurretAudioOffs[2] = { 0x4D0, 0x4C8 };
+    // 1. Suppress occupant-only reload sounds (+0x2A8/+0x5D8/+0x5C0) on cannon, Coax MG & Hull MG when !hasHumanInside
+    syncWeapReloadAudio(mainCannon, st.audioCannonPtr, st.savedLoadSound, st.savedAltLoadSound);
+    syncWeapReloadAudio(coaxMg,     st.audioCoaxPtr,   st.savedCoaxLoadSnd, st.savedCoaxAltSnd);
+    syncWeapReloadAudio(hullMg,     st.audioHullMgPtr, st.savedHullLoadSnd, st.savedHullAltSnd);
+
+    // 2. Check YawAudio & PitchAudio: ABaseTank (+0x4D0/+0x4C8), ABaseReconVehicle (+0x538/+0x530)
+    const bool isRecon = IsReconVehicle(tank);
+    const uintptr_t turretAudioOffs[2] = {
+        isRecon ? uintptr_t(0x538) : uintptr_t(0x4D0),
+        isRecon ? uintptr_t(0x530) : uintptr_t(0x4C8)
+    };
     if (wantMute) {
-        for (uintptr_t off : kTurretAudioOffs) {
+        for (uintptr_t off : turretAudioOffs) {
             void* ac = *reinterpret_cast<void**>(tb + off);
             if (!IsValidUObject(ac)) continue;
             const auto* acb = reinterpret_cast<const uint8_t*>(ac);
@@ -1341,7 +2502,7 @@ void UpdateTankAudioNative(void* tank, void* mainCannon, uint8_t team, bool hasH
             }
         }
     } else if (st.yawPitchMuted) {
-        for (uintptr_t off : kTurretAudioOffs) {
+        for (uintptr_t off : turretAudioOffs) {
             void* ac = *reinterpret_cast<void**>(tb + off);
             if (!IsValidUObject(ac) || !g_fnAudioSetVol) continue;
             const float curVol = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(ac) + 0x230);
@@ -1351,23 +2512,23 @@ void UpdateTankAudioNative(void* tank, void* mainCannon, uint8_t team, bool hasH
     }
 
     // 3. One-time-per-tank (and on humanIn state change) audio audit log for Bug 3 QA verification.
-    //    Wait until engine has started (or fallback after 90 ticks) AND at least 15 ticks elapsed so
-    //    ABaseTank::Tick -> UpdateAudioVolumes has settled under ScopedSuppressBotLocalCtrl.
     if (st.auditLogged && st.lastAuditHumanIn != hasHumanInside) {
         st.auditLogged    = false;
         st.auditTicksLeft = 12;
     }
     if (!st.auditLogged) {
-        const bool engineStarted = ((*reinterpret_cast<const uint32_t*>(tb + 0x430)) & 1u) != 0;
+        const bool engineStarted = isRecon
+            ? (((*reinterpret_cast<const uint32_t*>(tb + 0x2FC)) & 1u) != 0)
+            : (((*reinterpret_cast<const uint32_t*>(tb + 0x430)) & 1u) != 0);
         st.auditTicksLeft--;
         if ((st.auditTicksLeft <= 0 && engineStarted) || st.auditTicksLeft <= -90) {
             st.auditLogged      = true;
             st.lastAuditHumanIn = hasHumanInside;
             if (g_log) {
-                const float intVol = ReadAudioCompVol(tb, 0x400); // InteriorAudio
-                const float extVol = ReadAudioCompVol(tb, 0x3F8); // EngineAudio
-                const float trkVol = ReadAudioCompVol(tb, 0x410); // TracksAudio
-                const float yawVol = ReadAudioCompVol(tb, 0x4D0); // YawAudio
+                const float intVol = ReadAudioCompVol(tb, isRecon ? 0x3D8 : 0x400);
+                const float extVol = ReadAudioCompVol(tb, isRecon ? 0x3D0 : 0x3F8);
+                const float trkVol = isRecon ? -1.0f : ReadAudioCompVol(tb, 0x410);
+                const float yawVol = ReadAudioCompVol(tb, isRecon ? 0x538 : 0x4D0);
                 g_log("HLLTank audioAudit: team=%u humanIn=%d intVol=%.2f extVol=%.2f trkVol=%.2f yawVol=%.2f",
                       static_cast<unsigned>(team), hasHumanInside ? 1 : 0,
                       intVol, extVol, trkVol, yawVol);
