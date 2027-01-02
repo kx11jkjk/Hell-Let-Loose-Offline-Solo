@@ -2775,6 +2775,633 @@ local function roleValue(key)
     end)
     return id
 end
+local updateHullCompass=(function()
+-- Included in HLLoffline_start's existing 33 ms game-thread callback.
+-- Angles clockwise from the view. Never set any seat, weapon or camera property.
+local panel, skip, registered = nil, 0, false
+local turretClass = "/Script/HLL.TurretControllerComponent2"
+local function log(s) appendBotFixLog("[SOLO-COMPASS] "..s) end
+local function try(f, ...)
+    local ok, v = pcall(f, ...)
+    if ok then return v end
+end
+local function valid(o) return o and o:IsValid() end
+local function same(a,b)
+    return valid(a) and valid(b) and a:GetAddress() == b:GetAddress()
+end
+local function field(o,k) return o[k] end
+local function wrap(a) return (a+180)%360-180 end
+local function angle(a) return type(a)=="number" and math.abs(a)<=3600 end
+local function vec(x,y) return {X=x,Y=y} end
+local function col(r,g,b,a) return {R=r,G=g,B=b,A=a or 1} end
+local function gray(v,a) return col(v,v,v,a) end
+local ink, steel, white = gray(.007), gray(.32), gray(1)
+
+local function canvasOf(hud)
+    local root = try(function() return hud.WidgetTree.RootWidget end)
+    if valid(root) and root:IsA("/Script/UMG.CanvasPanel") then return root end
+    local node = try(field,hud,"WorldWidgetPanel")
+    local canvas
+    for i=1,12 do
+        if not valid(node) then break end
+        if node:IsA("/Script/UMG.CanvasPanel") then canvas=node end
+        node=node:GetParent()
+    end
+    return canvas
+end
+
+local function draw(s,canvas)
+    local tree = canvas:GetOuter()
+    local image = StaticFindObject("/Script/UMG.Image")
+    local layer = StaticFindObject("/Script/UMG.CanvasPanel")
+    local function add(parent,cls,x,y,w,h)
+        local o=StaticConstructObject(cls,tree)
+        o:SetVisibility(3) -- HitTestInvisible, including all children
+        local slot=parent:AddChildToCanvas(o)
+        slot:SetAlignment(vec(.5,.5))
+        slot:SetSize(vec(w,h))
+        slot:SetPosition(vec(x,y))
+        return o,slot
+    end
+    -- Construct off the HUD, then attach the completed dial in a single step.
+    local dial=StaticConstructObject(layer,tree)
+    s.dial=dial
+    dial:SetVisibility(3)
+    local function rect(parent,x,y,w,h,color,deg)
+        local o=add(parent,image,72+x,72+y,w,h)
+        o:SetColorAndOpacity(color)
+        if deg then o:SetRenderTransformAngle(deg) end
+    end
+    -- Optional 1:1 transparent layers, centered on the turret ring. Only import at mount.
+    local function load(parent,key)
+        local dir=findBotFixDir()
+        if not dir or not io or not io.open then return false end
+        local path=dir.."SoloCompass/"..key..".png"
+        local f=io.open(path,"rb")
+        if not f then return false end
+        f:close()
+        local krl=StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
+        local tex=krl:ImportFileAsTexture2D(s.vehicle,path)
+        if not valid(tex) then return false end
+        local img=add(parent,image,72,72,144,144)
+        local ok=pcall(function()
+            img:SetBrushFromTexture(tex,false)
+            img:SetColorAndOpacity(col(1,1,1))
+        end)
+        if not ok then img:RemoveFromParent() end
+        return ok
+    end
+    local function skin(parent,key)
+        local ok,applied=pcall(load,parent,key)
+        if not ok then log(key.." texture failed: "..tostring(applied)) end
+        if ok and applied then log("texture "..key);return true end
+        return false
+    end
+    if not skin(dial,"dial") then
+        local bg=gray(.002,.80)
+        for _,b in ipairs({{0,132,44},{26,124,8},{34,116,8},{41,106,6},{47,96,6},
+            {52,84,4},{56,74,4},{60,62,4},{64,44,4}}) do
+            rect(dial,0,b[1],b[2],b[3],bg)
+            if b[1]>0 then rect(dial,0,-b[1],b[2],b[3],bg) end
+        end
+        for i=0,35 do
+            local a=math.rad(i*10)
+            local major=i%9==0
+            rect(dial,math.sin(a)*59,-math.cos(a)*59,major and 3 or 1.5,
+                 major and 9 or (i%3==0 and 6 or 3),major and white or steel,i*10)
+        end
+    end
+    local hull=add(dial,layer,72,72,144,144)
+    s.hull=hull
+    if skin(hull,"hull") then
+        -- Shared across all tank models. The nose inherits hull yaw, never turret yaw.
+        if not skin(hull,"nose") then
+            for _,side in ipairs({-1,1}) do
+                rect(hull,side*4.6,-55.5,11,4,ink,side*32)
+                rect(hull,side*4.6,-55.5,10,2.5,white,side*32)
+            end
+        end
+    else
+        for _,side in ipairs({-1,1}) do
+            rect(hull,side*18,0,10,57,ink)
+            rect(hull,side*18,0,7,54,white)
+            for y=-18,18,9 do rect(hull,side*18,y,7,2,steel) end
+            rect(hull,side*8,-37,21,7,ink,side*32)
+        end
+        for _,side in ipairs({-1,1}) do rect(hull,side*8,-37,20,4,white,side*32) end
+        rect(hull,0,0,26,59,white)
+        rect(hull,0,0,22,54,steel)
+        rect(hull,0,-23,20,5,white)
+        for y=17,24,3 do rect(hull,0,y,17,2,ink) end
+    end
+    local gun=add(dial,layer,72,72,144,144)
+    s.gun=gun
+    if not skin(gun,"gun") then
+        rect(gun,0,-27,8,49,ink)
+        rect(gun,0,-27,4,47,white)
+        rect(gun,0,-48,9,6,white)
+        rect(gun,0,0,22,22,ink,45)
+        rect(gun,0,0,17,17,white,45)
+        rect(gun,0,0,10,10,ink,45)
+    end
+    local sight=add(dial,layer,72,72,144,144)
+    if not skin(sight,"sight") then
+        -- Fixed sight notch, hull nose, and muzzle occupy separate radii even at zero yaw.
+        rect(sight,0,-61,6,14,ink)
+        rect(sight,0,-61,3,14,white)
+        rect(sight,-7,-64,8,3,white,35)
+        rect(sight,7,-64,8,3,white,-35)
+    end
+    local slot=canvas:AddChildToCanvas(dial)
+    slot:SetAnchors({Minimum=vec(.5,1),Maximum=vec(.5,1)})
+    slot:SetAlignment(vec(.5,.5))
+    slot:SetSize(vec(144,144))
+    slot:SetPosition(vec(-284,-154))
+    slot:SetZOrder(30)
+end
+
+local function clear(travelling)
+    local s=panel
+    panel=nil
+    if s and not travelling then
+        try(function() if valid(s.dial) then s.dial:RemoveFromParent() end end)
+    end
+end
+
+local function vehicle(b)
+    local p=b.pc:K2_GetPawn()
+    if not valid(p) then return end
+    local v=b.soloLastVeh
+    if valid(v) then
+        local cmd=v.CommanderSeat
+        if valid(cmd) and (same(p,cmd) or same(p,cmd.CurrentOccupant) or same(p,v)) then return v end
+    end
+    -- Possession may be the seat itself or the seated character.
+    local seat=p:IsA("/Script/HLL.HLLSeat") and p or try(function() return p:GetCurrentSeat() end)
+    if not valid(seat) then return end
+    v=seat:GetSeatOwner()
+    if valid(v) and same(v.CommanderSeat,seat) then return v end
+end
+
+local function resolve(v)
+    local cls=StaticFindObject(turretClass)
+    if not valid(cls) then return nil,"turret class unavailable" end
+    local t
+    for _,k in ipairs({"TurretControllerComponent2","TurretController2","TurretControllerComponent","TurretController"}) do
+        local comp=try(field,v,k)
+        if valid(comp) and comp:IsA(cls) then t=comp;break end
+    end
+    if not t then
+        local all=try(function() return v:K2_GetComponentsByClass(cls) end)
+               or try(function() return v:GetComponentsByClass(cls) end)
+        if all and all:GetArrayNum()>1 then return nil,"ambiguous turret controllers" end
+        t=v:GetComponentByClass(cls)
+    end
+    if not valid(t) or not t:IsA(cls) or not same(t:GetOwner(),v) then return nil,"no turret on local vehicle" end
+    if not registered then
+        -- Same *current* local yaw used by HLLBotFix/src/tank_platform.cpp
+        -- ReadTurretLocalAngles. Never substitute the requested aim angle.
+        RegisterCustomProperty({Name="SoloCompassLocalYaw103",Type=PropertyTypes.FloatProperty,
+            BelongsToClass=turretClass,OffsetInternal=0xF0})
+        registered=true
+    end
+    return t
+end
+
+local function gunYaw(s,v)
+    if not valid(s.turret) then
+        if s.retry and s.retry>0 then s.retry=s.retry-1;return end
+        s.retry=90
+        local ok,t,why=pcall(resolve,v)
+        if not ok or not t then
+            if not s.warned then log("gun hidden: "..tostring(ok and why or t));s.warned=true end
+            return
+        end
+        s.turret=t
+    end
+    local a=try(field,s.turret,"SoloCompassLocalYaw103")
+    if angle(a) and math.abs(a)<=360.01 then return a end
+    if not s.warned then log("gun hidden: invalid turret yaw");s.warned=true end
+end
+
+local updateAmmo=(function()
+-- Inside updateHullCompass. Reads the gunner's two weapons, never the driver MG.
+local seatClass="/Script/HLL.HLLSeat"
+local armour="/Script/HLL.HLLArmourWeapon"
+local projectile,howitzer,ballistic=armour.."_Projectile",armour.."_MountedHowitzer",armour.."_Ballistic"
+local bound={}
+local function note(text) appendBotFixLog("[SOLO-AMMO] "..text) end
+local function isa(o,class)
+    return valid(o) and o:IsA(class)
+end
+-- HLLBotFix tank_platform.cpp: InspectTankSeats, ReadWeaponState,
+-- ResolveWeaponAmmoIds and FAmmoSourceContainer.CurrentAmmo. Read-only aliases
+-- scoped to their owning classes. Lua TArrays are 1-based, ammo IDs are 0-based.
+local function prop(o,class,key,offset,inner)
+    if not isa(o,class) then return end
+    local name="Solo104HUD_"..key
+    if not bound[name] then
+        local info={Name=name,BelongsToClass=class,OffsetInternal=offset,
+            Type=inner and PropertyTypes.ArrayProperty or PropertyTypes.Int8Property}
+        -- UE4SS 30afe5ff parses "ArrayProperty" (the bundled type hint differs).
+        if inner then info.ArrayProperty={Type=PropertyTypes[inner]} end
+        RegisterCustomProperty(info)
+        bound[name]=true
+    end
+    return o[name]
+end
+local function size(arr,limit)
+    if not arr then return 0 end
+    local n=arr:GetArrayNum()
+    if n<1 or n>limit or n>arr:GetArrayMax() then return 0 end
+    return n
+end
+local function lookup(v)
+    local seat=v.GunnerSeat
+    local list=try(field,seat,"OwnedWeapons")
+    if not list or not try(size,list,16) then list=prop(seat,seatClass,"GunnerWeapons",0x990,"ObjectProperty") end
+    local cannon,mg,mounted
+    for i=1,size(list,16) do
+        local w=list[i]
+        if not cannon and isa(w,howitzer) then cannon=w;mounted=true
+        elseif not cannon and isa(w,projectile) then cannon=w
+        elseif not mg and isa(w,ballistic) then mg=w end
+    end
+    return cannon,mg,mounted
+end
+local function classify(name)
+    local n=name:upper()
+    if n=="BP_SPA_PETARD_C" then return "BigEgg" end
+    if n:find("SMOKE") or n:find("_SMK") then return "SMK" end
+    if n:find("LUCHSSHELL") then return "20mm" end
+    if n:find("HEAT") then return "HEAT" end
+    if n:find("APHE") or n:find("AP_") or n:find("APSHELL") or n:find("_AP")
+        or n:find("HVAP") or n:find("SABOT") or n:find("CHURCHILLMKVIIP_SHELL") then return "AP" end
+    if n:find("HE_") or n:find("HESHELL") or n:find("HIGHEXPLOSIVE")
+        or n=="BP_SPA_SHELL_C" then return "HE" end
+end
+local function rounds(w,mounted)
+    if mounted then return prop(w,howitzer,"HowitzerRounds",0x630,"ObjectProperty") end
+    return prop(w,projectile,"GunRounds",0x5F8,"ObjectProperty")
+end
+local function shellName(arr,id)
+    local obj=arr[id+1]
+    if valid(obj) then return obj:GetFName():ToString() end
+end
+local function shellLabel(a,id,name)
+    local label=name and classify(name)
+    if not label then
+        local model=a.model:lower()
+        if model:find("luchs") then label="20mm"
+        -- The British and Canadian AVRE both have Petard in slot 1.
+        elseif not name and id==0 and (model:match("^bp_churchill_avre_c_?%d*$")
+            or model:match("^bp_churchill_avre_can_c_?%d*$")) then label="BigEgg"
+        elseif a.mounted then label=({[0]="HE","SMK","AP"})[id]
+        else label=({[0]="AP","HE","SMK"})[id] end
+        label=label or ("#"..(id+1))
+        note(("slot fallback vehicle=%s id=%d class=%s label=%s"):format(a.model,id,tostring(name),label))
+    end
+    return label
+end
+local function byte(w,key,offset)
+    local n=prop(w,armour,key,offset)
+    if type(n)=="number" then return n & 255 end
+end
+local function reserve(counts,id)
+    local n=counts[id+1]
+    if type(n)=="number" and n>=0 and n<=99999 then return n end
+end
+
+-- Use gunner slot IDs throughout, including zero-stock slots. Do not sort by
+-- label, quantity or selected round. Some howitzers have AP on key 3.
+local function slots(a,n,id)
+    local arr=try(rounds,a.cannon,a.mounted)
+    local total=try(size,arr,8) or 0
+    local result,description={},{}
+    local count=n>0 and n or total
+    for i=1,count do
+        local name
+        if i<=total then name=try(shellName,arr,i-1) end
+        if name or total==0 or i==id+1 or i>total then
+            local label=shellLabel(a,i-1,name)
+            result[#result+1]={id=i-1,label=label}
+            description[#description+1]=i.."="..label
+        end
+    end
+    if count==0 and id>=0 then result[1]={id=id,label=shellLabel(a,id)} end
+    note("gunner slots "..table.concat(description," "))
+    return result
+end
+
+local neutral, muted, mgText = gray(.625), gray(.39), gray(.835)
+local function tint(t,color)
+    t:SetColorAndOpacity({SpecifiedColor=color,ColorUseRule=0})
+end
+
+-- Times are estimates, never a reason to signal a chambered shell. Keep the
+-- last clean measurement for each weapon class and ammo slot across seat changes.
+local durations={}
+local function plausible(t) return type(t)=="number" and t>=.35 and t<=90 end
+local function configuredTime(w,id)
+    local t=try(field,w,"MinLoadTime")
+    if plausible(t) then return t end
+    for _,key in ipairs({"AmmoSourceContainer","AmmoManager","AmmoSource"}) do
+        local container=try(field,w,key)
+        if container then
+            local value=try(function() return container.AmmoSources[id+1].MinLoadTime end)
+            if plausible(value) then return value end
+        end
+    end
+end
+local function clock(b) return b.game:GetTimeSeconds(b.pc) end
+local function hideMeter(m)
+    if m.on then
+        m.fill:SetVisibility(1);m.track:SetVisibility(1)
+        m.on=false
+    end
+end
+local function meter(m,elapsed,total,unloading)
+    local x,width=10,146
+    if total then
+        width=math.max(2,math.floor(146*math.min(.97,elapsed/total)+.5))
+    else
+        -- Indeterminate sweep while timing the first cycle or unloading.
+        width=26
+        local fraction=(elapsed%1.4)/1.4
+        x=x+math.floor((unloading and 1-fraction or fraction)*120)
+    end
+    if m.width~=width then m.slot:SetSize(vec(width,3));m.width=width end
+    if m.x~=x then m.slot:SetPosition(vec(x,m.y));m.x=x end
+    if not m.on then
+        m.track:SetVisibility(3);m.fill:SetVisibility(3)
+        m.on=true
+    end
+end
+local function reload(m,w,id,flags,loaded,now,continuous)
+    local phase=flags and (flags & 3)
+    local state=m.state
+    if not phase or not now or not w then
+        m.state=nil;m.observed=false;hideMeter(m);return
+    end
+    if phase==0 then
+        if state and state.timed and continuous and loaded and loaded>0 then
+            local elapsed=now-state.start
+            local ref=state.total
+            if plausible(elapsed) and (not ref or (elapsed>=ref*.65 and elapsed<=ref*1.4)) then
+                durations[state.key]=elapsed
+                note(("reload complete %s %.2fs"):format(state.key,elapsed))
+            else
+                note(("reload sample ignored %s %.2fs"):format(state.key,elapsed))
+            end
+        end
+        m.state=nil;m.observed=true;hideMeter(m);return
+    end
+    if not state or state.phase~=phase or now<state.start then
+        local name=w:GetFName():ToString():gsub("_%d+$","")
+        local key=name.."/"..id
+        local total
+        if phase==1 then
+            total=durations[key] or (m.label=="BigEgg" and 16) or configuredTime(w,id)
+        end
+        state={key=key,phase=phase,start=now,total=total,
+               timed=phase==1 and continuous and m.observed}
+        m.state=state
+        note(("reload start %s phase=%d estimate=%s"):format(key,phase,total and ("%.2f"):format(total) or "sweep"))
+    elseif not continuous then
+        state.timed=false
+    end
+    m.observed=true
+    meter(m,now-state.start,state.total,phase~=1)
+end
+
+local function mount(a,dial,entries)
+    if a.panel then a.panel:RemoveFromParent() end
+    local tree=dial:GetOuter()
+    local function add(parent,kind,x,y,w,h)
+        local o=StaticConstructObject(StaticFindObject("/Script/UMG."..kind),tree)
+        o:SetVisibility(3)
+        local slot=parent:AddChildToCanvas(o)
+        slot:SetPosition(vec(x,y))
+        slot:SetSize(vec(w,h))
+        return o,slot
+    end
+    local height=(#entries+1)*34
+    local panel=add(dial,"CanvasPanel",-176,72-height/2,166,height)
+    a.panel=panel
+    a.last={};a.rows={};a.time=nil
+    local function box(x,y,w,h,tint)
+        local o=add(panel,"Image",x,y,w,h)
+        o:SetColorAndOpacity(tint)
+        return o
+    end
+    local function newMeter(y,label)
+        local m={y=y,label=label}
+        m.track=add(panel,"Image",10,y,146,3)
+        m.fill,m.slot=add(panel,"Image",10,y,2,3)
+        m.track:SetColorAndOpacity(gray(1,.23))
+        m.fill:SetColorAndOpacity(white)
+        m.on=true;hideMeter(m)
+        return m
+    end
+    box(0,0,166,height,gray(.001,.78))
+    local function text(x,y,w,right,tint)
+        local t=add(panel,"TextBlock",x,y,w,29)
+        t:SetJustification(right and 2 or 0)
+        t:SetColorAndOpacity({SpecifiedColor=tint,ColorUseRule=0})
+        try(function() local f=t.Font;f.Size=14;t:SetFont(f) end)
+        return t
+    end
+    for i,entry in ipairs(entries) do
+        local y=(i-1)*34
+        local row={id=entry.id,label=entry.label}
+        row.band=box(0,y,166,34,gray(1,.17))
+        row.bar=box(0,y+3,3,28,white)
+        row.key=text(11,y+4,20,false,muted)
+        row.key:SetText(FText(tostring(entry.id+1)))
+        local egg=entry.label=="BigEgg"
+        row.kind=text(egg and 30 or 36,y+4,egg and 71 or 59,false,neutral)
+        row.kind:SetText(FText(entry.label))
+        row.amount=text(egg and 103 or 92,y+4,egg and 53 or 64,true,neutral)
+        row.meter=newMeter(y+30,entry.label)
+        a.rows[i]=row
+    end
+    local y=#entries*34
+    if y>0 then box(9,y,148,1,gray(1,.32)) end
+    box(0,y+4,3,26,gray(1,.45))
+    a.coax=text(36,y+4,56,false,mgText)
+    a.belt=text(94,y+4,62,true,mgText)
+    a.coax:SetText(FText("MG"))
+    a.mgMeter=newMeter(y+30,"MG")
+end
+local function write(a,key,value)
+    if a.last[key]~=value then
+        a[key]:SetText(FText(value))
+        a.last[key]=value
+    end
+end
+local function show(n) return n~=nil and tostring(n) or "--" end
+local function setRow(row,active,loaded,stock)
+    local changed=row.active~=active or row.loaded~=loaded or row.stock~=stock
+    if not changed then return false end
+    row.loaded,row.stock=loaded,stock
+    if row.active~=active then
+        row.band:SetVisibility(active and 3 or 1)
+        row.bar:SetVisibility(active and 3 or 1)
+        tint(row.key,active and white or muted)
+        tint(row.kind,active and white or neutral)
+        tint(row.amount,active and white or neutral)
+        row.active=active
+    end
+    local value=show(loaded).."/"..show(stock)
+    if value~=row.value then row.amount:SetText(FText(value));row.value=value end
+    return true
+end
+local function update(s,a,b)
+    if a.wait>0 then a.wait=a.wait-1;return end
+    a.wait=2 -- ~10 Hz, independent of the compass angle refresh
+    local cannon,mg,mounted=lookup(s.vehicle)
+    if not cannon and not mg then
+        if a.panel then a.panel:SetVisibility(1) end
+        if not a.waiting then note("waiting for GunnerSeat.OwnedWeapons on "..a.model);a.waiting=true end
+        a.wait=29;return
+    end
+    local changed=a.waiting or (cannon and not same(cannon,a.cannon)) or (mg and not same(mg,a.mg))
+        or (not cannon and a.cannon) or (not mg and a.mg)
+    if changed then
+        a.cannon,a.mg,a.mounted=cannon,mg,mounted
+        a.waiting,a.id,a.active=false,nil,nil
+        note(("vehicle=%s cannon=%s coax=%s"):format(a.model,
+            cannon and cannon:GetFName():ToString() or "-",mg and mg:GetFName():ToString() or "-"))
+    end
+    local id,clip,flags,counts,belt,mgFlags
+    if cannon then
+        id=try(byte,cannon,"AmmoId",0x278)
+        if id and id>=8 then id=nil end
+        clip=try(byte,cannon,"Clip",0x279)
+        flags=try(byte,cannon,"LoadFlags",0x27A)
+        counts=try(prop,cannon,armour,"Reserve",0x280,"IntProperty")
+    end
+    if mg then
+        belt=try(byte,mg,"Clip",0x279)
+        mgFlags=try(byte,mg,"LoadFlags",0x27A)
+    end
+    local n=try(size,counts,8) or 0
+    if changed or not a.panel or a.n~=n or (n==0 and a.id~=id) then
+        local entries=cannon and slots(a,n,id or -1) or {}
+        mount(a,s.dial,entries)
+        a.n=n
+    end
+    -- A pending selection is not a round in the breech. A loading or
+    -- unloading weapon can still report the previous clip for one tick.
+    local ready=id~=nil and clip~=nil and clip>0 and flags~=nil and (flags & 3)==0
+    local active=ready and id or nil
+    local now=try(clock,b)
+    local continuous=now and a.time and now>=a.time and now-a.time<.75
+    a.time=now
+    local dirty=changed or a.id~=id or a.active~=active or a.flags~=flags or a.mgFlags~=mgFlags
+    for _,row in ipairs(a.rows) do
+        local stock
+        if row.id<n then stock=try(reserve,counts,row.id) end
+        local loaded=0
+        if id==nil then loaded=nil
+        elseif row.id==id and (flags==nil or (flags & 3)==0) then loaded=clip end
+        dirty=setRow(row,row.id==active,loaded,stock) or dirty
+        reload(row.meter,cannon,row.id,row.id==id and flags or nil,clip,now,continuous)
+    end
+    reload(a.mgMeter,mg,0,mgFlags,belt,now,continuous)
+    if show(belt)~=a.last.belt then a.beltPending=true end
+    write(a,"belt",show(belt))
+    if dirty or (a.beltPending and now and now>=(a.logAt or 0)) then
+        local rows={}
+        for _,row in ipairs(a.rows) do
+            rows[#rows+1]=("%d:%s=%s"):format(row.id+1,row.label,row.value)
+        end
+        note(("id=%s chamber=%s clip=%s flags=%s belt=%s mgFlags=%s highlight=%s %s"):format(
+            show(id),show(active),show(clip),show(flags),show(belt),show(mgFlags),
+            active and tostring(active+1) or "--",table.concat(rows," ")))
+        a.beltPending=false;a.logAt=(now or 0)+1
+    end
+    a.id,a.active,a.flags,a.mgFlags=id,active,flags,mgFlags
+end
+return function(s,enabled,b)
+    if not enabled then
+        if s.ammo then
+            try(function() s.ammo.panel:RemoveFromParent() end)
+            s.ammo=nil
+        end
+        return
+    end
+    if not s.ammo then s.ammo={wait=0,last={},model=try(function() return s.vehicle:GetFName():ToString() end) or "?"} end
+    local a=s.ammo
+    local ok,err=pcall(update,s,a,b)
+    if not ok then
+        try(function() a.panel:RemoveFromParent() end)
+        a.panel=nil;a.last={};a.wait=90
+        if a.error~=err then a.error=err;note("panel error: "..tostring(err)) end
+    end
+end
+end)()
+
+local function step(x)
+    local b=x and x.units
+    local mode=b and b.opt and b.opt.SoloTankMode
+    if (mode~=1 and mode~=2) or b.opt.SoloHullCompass==0 or x.client or x.leaving
+        or x.unitError or x.explorer or not x.active or x.active~=x.expected or not x.round
+        or b.locked or b.foreign or not valid(b.pc) then clear();return end
+    local pc=b.pc
+    if not panel and skip>0 then skip=skip-1;return end
+    local v=vehicle(b)
+    if not valid(v) or not valid(v.GunnerSeat) or not pc:IsLocalController() then
+        clear();skip=5;return
+    end
+    local hud=pc:GetHUD()
+    local hw=valid(hud) and hud.m_hudWidget
+    if not hw or not valid(hw) then clear();skip=8;return end
+    if panel and (not same(panel.vehicle,v) or not same(panel.hw,hw)
+        or not valid(panel.dial) or not valid(panel.dial:GetParent())) then clear() end
+    if pc.bShowMouseCursor or pc:IsDeploymentScreenVisible() or hud:IsDeploymentMapOpen()
+        or b.game:IsGamePaused(pc) or try(field,hud,"bShowHUD")==false or not hw:IsVisible() then
+        if panel and not panel.hidden then panel.dial:SetVisibility(1);panel.hidden=true end
+        return
+    end
+    local view=pc.PlayerCameraManager:GetCameraRotation().Yaw
+    local body=v:K2_GetActorRotation().Yaw
+    if not angle(view) or not angle(body) then clear();return end
+    if not panel then
+        local canvas=canvasOf(hw)
+        assert(valid(canvas),"HUD canvas unavailable")
+        panel={vehicle=v,hw=hw}
+        draw(panel,canvas)
+        log(("attached v1.0.5 mode=%d vehicle=%s"):format(mode,v:GetFName():ToString()))
+    end
+    local s=panel
+    if s.hidden then s.dial:SetVisibility(3);s.hidden=false end
+    updateAmmo(s,b.opt.SoloTankAmmoHUD~=0,b)
+    local rel=wrap(body-view)
+    local yaw=gunYaw(s,v)
+    if rel~=s.body then s.hull:SetRenderTransformAngle(rel);s.body=rel end
+    if s.shown~=(yaw~=nil) then
+        s.shown=yaw~=nil
+        s.gun:SetVisibility(s.shown and 3 or 1)
+        if s.shown then log(("live view=%.1f hull=%.1f gunLocal=%.1f"):format(view,body,yaw)) end
+    end
+    if yaw then
+        local gun=wrap(rel+yaw)
+        if gun~=s.barrel then s.gun:SetRenderTransformAngle(gun);s.barrel=gun end
+    end
+end
+
+local lastError
+return function(x,travelling)
+    if not x then clear(travelling);skip=0;return end
+    local ok,err=pcall(step,x)
+    if not ok then
+        clear();skip=150
+        if lastError~=err then lastError=err;log("paused: "..tostring(err)) end
+    end
+end
+end)()
+
 local LocalUnits=(function()
 -- Local infantry: session-owned actors only. Never call a player controller to drive an NPC.
 local BUILD="Solo-2.0"
@@ -10193,7 +10820,7 @@ local Ops=(function()
         WS_Binoculars=10,WS_Grenade=11
     }
     local defaults={Friendly=25,Enemy=25,Difficulty=140,BotFireRate=100,BotHealth=100,BotRespawn=5,PlayerSpeed=100,God=0,PlayerTankGod=0,Ammo=1,TankAmmo=0,BotAmmo=1,AtAmmo=1,ForbidAiAtWeapons=0,FreeTeamSwitch=1,InstantFreeBuild=1,FreeSatchelPlace=1,Warfare=0,Offensive=0,Skirmish=0,Capture=0,
-        TanksEnabled=1,SpgEnabled=1,TankAutoCrew=1,SoloTankMode=0,Armor=1,TankRange=300,TankSpawnDist=360,TankIgnoreArmor=0,TankRespawnSec=120,MaxTanksPerTeam=2,MaxTanksGlobal=4,TankTier=0,
+        TanksEnabled=1,SpgEnabled=1,TankAutoCrew=1,SoloTankMode=0,SoloHullCompass=1,SoloTankAmmoHUD=1,Armor=1,TankRange=300,TankSpawnDist=360,TankIgnoreArmor=0,TankRespawnSec=120,MaxTanksPerTeam=2,MaxTanksGlobal=4,TankTier=0,
         DynamicWeather=0,DynamicWeatherCycleMin=5,
         OffFlankGR=1,OffFlankGRSec=300,DefSpGrRespawn=1,DefSpGrRespawnSec=120,AllowBombTankDestroyGR=1,DefRearGrDist=100,
         QuickLaunchEnabled=1,SkipIntroMovies=1,FactionTeam1=0,FactionTeam2=0,
@@ -15866,6 +16493,7 @@ local function tick(x)
     end
 end
 local function teardown(x,skipDestroy)
+    pcall(updateHullCompass,nil,skipDestroy)
     if ModHost then pcall(ModHost.teardown,skipDestroy and "world_switch" or "teardown") end
     if not x then return end
     x.leaving=true
@@ -17606,6 +18234,7 @@ local function update()
         safe(LocalUnits.tick,session)
         safe(LocalKit.tick,session)
     end
+    safe(updateHullCompass,session)
     updateEnlist(due)
 end
 safe(setLeavingFlag,false)
