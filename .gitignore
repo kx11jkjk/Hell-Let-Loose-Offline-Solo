@@ -1,0 +1,47 @@
+# Compiled binaries & release artifacts (distribute prebuilt packages via GitHub Releases)
+*.dll
+*.exe
+*.o
+*.obj
+*.pdb
+*.lib
+*.exp
+*.zip
+*.7z
+*.rar
+
+# Runtime logs, IPC files & generated caches
+*.log
+*.bak
+*.tmp
+*.flag
+*.navcache
+imgui.ini
+commands.txt
+fleet.txt
+score.tsv
+status.txt
+loaded.txt
+asset-paths.tsv
+packages.tsv
+armor_balance.txt
+armor_redeploy.txt
+flank_gr_req.txt
+quick_launch.txt
+lan_join.txt
+pve_map.txt
+__pycache__/
+*.pyc
+CloudHub/releases/
+
+# Local folders & OS/IDE artifacts
+BotBackups/
+Logs/
+dist/
+build/
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

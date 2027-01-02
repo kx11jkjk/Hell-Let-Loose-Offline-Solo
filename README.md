@@ -4,7 +4,7 @@
 
 **A complete offline single-player & co-op PvE sandbox for *Hell Let Loose* (unified Steam & Epic Games Store support): native C++17 Recast/Detour 3D navigation with ledge/steep-slope drop-down links, autonomous AI tank crews & armor director, full loadout & cosmetics/DLC unlock, built-in cloud relay lobby, and auto-updater.**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.2-brightgreen.svg)](#quick-start-prebuilt-release)
+[![Version](https://img.shields.io/badge/Version-v1.0.3-brightgreen.svg)](#quick-start-prebuilt-release)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Steam%20%2B%20Epic%20Win64-0078D6.svg)](#quick-start-prebuilt-release)
 [![Engine](https://img.shields.io/badge/Core-C%2B%2B17%20%2B%20Lua%205.4%20%2B%20C%23-green.svg)](#project-structure)
@@ -22,7 +22,12 @@
 
 ---
 
-## Highlights (v1.0.2 — Unified Steam & Epic Build)
+## Highlights (v1.0.3 — Unified Steam & Epic Build)
+
+- **War Thunder-Style Solo Tank Control (`SoloTankMode=2`) & Zero-Shake Camera**: Board any tank alone and automatically switch to Commander Seat on Frame 1 with zero boarding shake (independent world-space mouse orbit + `StopAllCameraShakes` + critically-damped pivot). Drive via `WASD` auto-transmission, toggle `E` engine, press **`RMB` or `Shift`** for an instant 0ms WWII Gunner Optical Sight with real ballistic drop ticks and bidirectional scroll zoom (without native periscope mask bleed), `LMB` main cannon, **`Space` full-auto coaxial MG**, `1/2/3` live shell switching (`AP` / `HE` / `Smoke`), and a crisp 8-language tactical HUD that auto-clears cleanly on Pause/Map/Main Menu.
+- **2-Crew AI Tank Auto-Fill (`TankAutoCrew=1`)**: When boarding an AI-crewed tank, AI crew automatically fills the missing seat (player drives -> AI gunners; player guns -> AI drives; player commands -> AI drives & shoots). Empty HQ / player-spawned empty tanks remain purely empty.
+- **Dynamic Weather & Full Retail Map Unlock**: Optional in-match dynamic weather cycling (`DynamicWeather`) and automatic discovery/unlocking of all official retail maps and layers.
+- **Infantry AI & Bridge/Offensive Overhaul**: Eliminated wallhack firing through solid cover and low-difficulty headlock (difficulty-tiered dispersion and body-first aiming), eliminated locomotion crab-running/sliding (`0.00%`), systematic complex-terrain unstuck & cover actions, balanced Offensive post-capture spawn pacing, and permanent Remagen Ludendorff Bridge railway bridgehead Garrisons that survive sector flips.
 
 - **Unified Steam & Epic Support**: Single package auto-detects both Steam (`HLL-Win64-Shipping.exe`) and Epic Games Store (`HLLEpicGamesStore-Win64-Shipping.exe`) with full Unicode/Chinese path support.
 - **Offline Engagement Bypass**: Eliminates "A network error has occurred" on Epic/offline Press-Any-Button and fixes the `Couldn't spawn player: EosId is empty` travel assert.
@@ -30,6 +35,7 @@
 - **3D Recast/Detour Navigation (v7 Cache) + Ledge & Steep-Slope Descent**: Adds dedicated `POLYAREA_DROP_DOWN` off-mesh links (up to 3.2m ledges and 44°–68° slopes) with `bCanWalkOffLedges` enabled for infantry AI, while strictly excluding tanks from cliffs.
 - **Autonomous AI Tanks, SPGs & Custom Factions**: Simplified stable AI tank locomotion, front-armor facing, coax/hull MG infantry suppression, HE cover/OP bombardment, custom cross-theater & civil-war faction matchups (infantry + vehicles + commander abilities).
 - **Co-op PvE Lobby & Cloud Auto-Updater**: Built-in server browser + UDP cloud relay hosting (`CloudHub/hll_hub.py`), 1-for-1 human-replaces-AI balance, automatic startup version check against `/api/version` with ignore/update dialog, and 8-language in-game overlay (`F8` / `Insert`).
+- **Drop-In Multi-Mod Launcher (`Mods\`)**: MO2/r2modman-style stackable mod manager with one-click ZIP import, ▲/▼ load ordering, conflict analysis, transactional `.pak` & UE4SS plugin staging, and clean vanilla rollback. Supports skin mods (`.pak`, PNG+Lua, DX11 3D `.obj`), built-in dynamic MP3/WAV/FLAC/M4A BGM playlists, external companion-app + UE4SS bridge mods (e.g. `HLL_RO2_BGM`), and campaign overhauls — see [`docs/MOD_DEV_GUIDE.md`](docs/MOD_DEV_GUIDE.md).
 
 ---
 
@@ -65,6 +71,9 @@ See [`CloudHub/部署说明.md`](CloudHub/部署说明.md) — zero-dependency P
 
 ```text
 ├── build_all.bat                           # One-click build for C++ core, shim/launcher, and C# console
+├── Mods/README.txt                         # Drop-in external Mod packs directory guide
+├── docs/MOD_DEV_GUIDE.md                   # Mod Pack v2 developer guide & manifest specification
+├── tools/                                  # Mod pack validation & ZIP packaging tools
 ├── CloudHub/                               # Zero-dependency Lobby + UDP Relay + Auto-Update HTTP server
 │   ├── hll_hub.py
 │   ├── version.json
@@ -74,7 +83,9 @@ See [`CloudHub/部署说明.md`](CloudHub/部署说明.md) — zero-dependency P
     ├── UE4SS-settings.ini
     └── Mods/
         ├── mods.txt
-        ├── HLLoffline_start/Scripts/main.lua
+        ├── HLLoffline_start/Scripts/
+        │   ├── main.lua
+        │   └── mod_host.lua                # Drop-in Mod Host runtime (reskins, scene overrides, audio)
         └── HLLBotFix/
             ├── solo.ini / bays.tsv / vehicles.tsv / ability_assets.tsv
             └── src/
@@ -82,6 +93,10 @@ See [`CloudHub/部署说明.md`](CloudHub/部署说明.md) — zero-dependency P
                 ├── binary_profile.h        # Runtime Steam/Epic binary detector
                 ├── ai_engine.{h,cpp}       # Infantry AI combat, drop-down locomotion & director
                 ├── nav_recast.{h,cpp}      # 3D Recast/Detour tiled navmesh (v7 + DROP_DOWN)
+                ├── solo_tank_control.{h,cpp}# War Thunder 3P/Optic solo tank control & zero-shake camera
+                ├── mesh_renderer.{h,cpp}   # D3D11 2D/3D overlay renderer (8-lang tank HUD + Mod 3D props)
+                ├── mod_loader.{h,cpp}      # Mod pack manifest parser & runtime loader
+                ├── mod_audio.{h,cpp}       # Built-in dynamic BGM / radio audio mixer
                 ├── tank_*.{h,cpp}          # AI tank driving, FCS, HE bombardment & crew coordination
                 ├── armor_director.{h,cpp}  # Armor balance director
                 ├── faction_override.{h,cpp}# Custom faction & commander ability overrides

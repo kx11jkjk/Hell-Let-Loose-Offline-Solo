@@ -4,7 +4,7 @@
 
 **面向《人间地狱（Hell Let Loose）》的完整离线单机与多人协作 PvE 沙盒：Steam & Epic 双平台单包通用、原生 C++ Recast/Detour 3D 寻路与高低落差/陡坡导航、全自动坦克与装甲导演、全兵种套装与服饰/DLC 解锁、云中转在线联机大厅与自动检查更新。**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.2-brightgreen.svg)](#快速上手使用-releases-整合包)
+[![Version](https://img.shields.io/badge/Version-v1.0.3-brightgreen.svg)](#快速上手使用-releases-整合包)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Steam%20%2B%20Epic%20Win64-0078D6.svg)](#快速上手使用-releases-整合包)
 [![Engine](https://img.shields.io/badge/Core-C%2B%2B17%20%2B%20Lua%205.4%20%2B%20C%23-green.svg)](#项目结构)
@@ -22,7 +22,13 @@
 
 ---
 
-## 核心特性（v1.0.2 Steam & Epic 通用版）
+## 核心特性（v1.0.3 Steam & Epic 通用版）
+
+### 战雷单人坦克操控、双人补位、动态天气与全地图解锁
+- **战雷模式单人操控坦克（`SoloTankMode=2`）**：上车首帧自动切换至车长位，**4 层彻底消除刚上车镜头晃动**；支持第三人称越肩视角（`V` 切换 3P / 车长 1P）、**`右键 / Shift` 瞬切战雷风格圆形炮镜**（真实弹道密位刻度 + 滚轮双向无黑边缩放）、`WASD` 自动档驾驶、`E` 引擎开关、`左键` 主炮、**`空格` 按住同轴机枪连发**、`1/2/3` 实时切弹与高亮指示；底部配备 **8 国语言清晰标注战术 HUD**，暂停 / 地图 / 退出主菜单自动零残留清理。
+- **双人 AI 坦克自动补位（`TankAutoCrew=1`）**：登上 AI 坦克时 AI 车组自动补齐空位（玩家开车 AI 打炮、玩家打炮 AI 开车、玩家坐车长位 AI 自动驾控与开火）；HQ 空载与玩家手动刷出的空载严格保持无人，不塞 AI。
+- **动态天气 & 正式版全地图解锁**：支持在控制台开启局内动态天气循环（`DynamicWeather`），并自动扫描解锁正式版全部地图与图层。
+- **步兵 AI 拟真战斗与雷马根大桥治理**：彻底修复隔墙透视开火；按难度分档散布与瞄准部位（低难度大散布、中难度优先躯干、最高难度精准爆头）；彻底消除步兵奔跑滑步/蟹行（`crabRun = 0.00%`）；系统性治理复杂地形卡死并新增找掩体战术动作；优化攻防模式掉点刷点节奏；雷马根鲁登道夫大桥南北桥头高架铁轨部署永久 GR（掉点 1 秒自动原地重建，步兵直接沿铁轨冲桥零下水）。
 
 ### Steam + Epic 单包双平台原生兼容
 - **自动识别双版本**：自动适配 Steam (`HLL-Win64-Shipping.exe`) 与 Epic Games Store (`HLLEpicGamesStore-Win64-Shipping.exe`)，完整支持中文/空格安装路径。
@@ -42,6 +48,7 @@
 - **联机大厅（真人+BOT vs 全BOT）**：内置在线服务器列表与云中转建房（同时支持局域网直连），支持 PvE 同阵营锁定、进 1 真人自动踢 1 友军 AI（退出自动补回）及一键 PvE 挂机服。
 - **启动器云端自动检查更新**：每次打开 `单机控制台.exe` 后台静默向服务端（`CloudHub/hll_hub.py` 的 `/api/version`）检查版本；发现新版时弹窗展示更新日志，玩家可自由选择「立即更新（支持自动下载覆盖并保留 `solo.ini`）」「浏览器下载」「忽略此版本」或「稍后再说」，并内置「检查更新」手动入口。
 - **8 语言局内实时悬浮控制台（`F8` / `Insert`）**：支持中/繁/英/日/韩/德/法/俄 8 语言，兼容 NVIDIA `Alt+Z` 录屏。
+- **即插即用多 Mod 扩展启动器（`Mods\`）**：支持一键安全导入 ZIP、多 Mod 勾选叠加与 ▲/▼ 优先级排序、冲突检测、事务式部署与一键还原纯净原版；全面兼容社区皮肤包（`.pak` / 零 SDK PNG+Lua / DX11 3D `.obj` 挂件）、内置多状态动态 BGM 曲库（直接播放 MP3/WAV/FLAC/M4A）以及外部伴侣程序 + UE4SS 桥接插件（如 `HLL_RO2_BGM`）。开发者规范见 [`docs/MOD_DEV_GUIDE.md`](docs/MOD_DEV_GUIDE.md)。
 
 > 问题反馈交流群：**QQ 群 `1127988475`**
 
@@ -89,6 +96,9 @@ build_all.bat
 ```text
 ├── build_all.bat                           # 一键编译 C++ 核心、离线启动器与 C# 控制台
 ├── 局域网联机与PvE自建服教程.md              # 局域网 / 云中转联机与 PvE 建房教程
+├── Mods/README.txt                         # 即插即用 Mod 扩展目录说明
+├── docs/MOD_DEV_GUIDE.md                   # Mod Pack v2 开发者规范文档
+├── tools/                                  # Mod 包校验与打包工具脚本
 ├── CloudHub/                               # 零依赖云端大厅 + UDP 中转 + 自动更新服务端
 │   ├── hll_hub.py                          # 大厅 API + UDP 隧道 + /api/version + /download/
 │   ├── version.json                        # 在线版本配置（热读取，无需重启服务）
@@ -99,7 +109,9 @@ build_all.bat
     └── Mods/
         ├── mods.txt                        # 启用 HLLBotFix 与 HLLoffline_start
         ├── HLLoffline_start/
-        │   └── Scripts/main.lua            # 对局编排、OP/GR、小队编制、装甲车队与 PvE 联机逻辑
+        │   └── Scripts/
+        │       ├── main.lua                # 对局编排、OP/GR、小队编制、装甲车队与 PvE 联机逻辑
+        │       └── mod_host.lua            # 即插即用 Mod 宿主运行时（材质换肤/场景扩展/音频）
         └── HLLBotFix/
             ├── solo.ini                    # 实时热重载默认配置
             ├── bays.tsv / vehicles.tsv / ability_assets.tsv
@@ -108,6 +120,10 @@ build_all.bat
                 ├── binary_profile.h        # Steam / Epic 运行时目标识别
                 ├── ai_engine.{h,cpp}       # 步兵战斗、落差/陡坡下行与战术导演
                 ├── nav_recast.{h,cpp}      # Recast/Detour 3D 导航（v7 缓存 + DROP_DOWN 链接）
+                ├── solo_tank_control.{h,cpp}# 战雷风格单人坦克操控、零晃动镜头与滚轮/机枪接管
+                ├── mesh_renderer.{h,cpp}   # D3D11 2D/3D 渲染器（8 语言坦克 HUD + Mod 3D 挂件）
+                ├── mod_loader.{h,cpp}      # Mod 清单解析与运行时加载器
+                ├── mod_audio.{h,cpp}       # 内置动态 BGM / 电台音频引擎
                 ├── tank_*.{h,cpp}          # AI 坦克驾驶、火控、HE 溅射与车组协同
                 ├── armor_director.{h,cpp}  # 装甲平衡导演
                 ├── faction_override.{h,cpp}# 跨阵营自定义对战与指挥官技能替换

@@ -35,6 +35,7 @@ if not defined CSC (
 echo [INFO] Using C# compiler: %CSC%
 "%CSC%" /nologo /codepage:65001 /optimize+ /warn:4 /warnaserror /target:winexe ^
     /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll ^
+    /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll ^
     /out:"%ROOT%单机控制台.exe" "%SRC%\FieldPanel.cs"
 if errorlevel 1 (
     echo [ERROR] C# compilation failed.
