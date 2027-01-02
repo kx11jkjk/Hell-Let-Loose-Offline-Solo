@@ -4,7 +4,7 @@
 
 **A complete offline single-player & co-op PvE sandbox for *Hell Let Loose* (unified Steam & Epic Games Store support): native C++17 Recast/Detour 3D navigation with ledge/steep-slope drop-down links, autonomous AI tank crews & armor director, full loadout & cosmetics/DLC unlock, built-in cloud relay lobby, and auto-updater.**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.4-brightgreen.svg)](#quick-start-prebuilt-release)
+[![Version](https://img.shields.io/badge/Version-v1.0.5-brightgreen.svg)](#quick-start-prebuilt-release)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Steam%20%2B%20Epic%20Win64-0078D6.svg)](#quick-start-prebuilt-release)
 [![Engine](https://img.shields.io/badge/Core-C%2B%2B17%20%2B%20Lua%205.4%20%2B%20C%23-green.svg)](#project-structure)
